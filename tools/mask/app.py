@@ -20,6 +20,7 @@ import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
 from mask_tool import OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
+from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB
@@ -115,6 +116,13 @@ def render_pages():
     if not file:
         return jsonify({"pages": [], "total": 0})
     pdf_bytes = file.read()
+
+    # 画像ファイル単体: 1枚として表示し、座標は実際の画素（向きを直した後）で扱う
+    if Path(file.filename or "").suffix.lower() in IMAGE_SUFFIXES:
+        try:
+            return jsonify({"pages": [render_image_preview(pdf_bytes)], "total": 1, "text_lines": []})
+        except ImageNotSupported as e:
+            return jsonify({"pages": [], "total": 0, "text_lines": [], "error": str(e)})
 
     try:
         import fitz
@@ -237,10 +245,12 @@ def process():
     # 形式マスク: チェックした候補を形式パターンに汎化して全ページ照合
     generalize = request.form.get("generalize") == "on"
 
-    if not rules and not image_xrefs and not image_parts and not regions and not candidate_texts:
+    suffix = Path(file.filename).suffix.lower()
+    is_image = suffix in IMAGE_SUFFIXES
+    # 画像は範囲が無くても埋め込み情報を取り除いて返す（その旨は警告で表示する）
+    if not is_image and not rules and not image_xrefs and not image_parts and not regions and not candidate_texts:
         return jsonify({"error": "有効なマスクルールがありません。値を入力するか自動パターンをONにしてください"}), 400
 
-    suffix = Path(file.filename).suffix.lower()
     tmp_dir = tempfile.mkdtemp()
     tmp_in = Path(tmp_dir) / ("input" + suffix)
     out_suffix = output_suffix(file.filename)  # 旧形式は新形式で出力する
@@ -250,7 +260,7 @@ def process():
     try:
         warnings = process_file(tmp_in, tmp_out, rules,
                      image_xrefs if suffix == ".pdf" else None,
-                     regions if suffix == ".pdf" else None,
+                     regions if (suffix == ".pdf" or is_image) else None,
                      candidate_texts if suffix == ".pdf" else None,
                      generalize,
                      image_parts=image_parts if out_suffix in (".xlsx", ".pptx") else None)

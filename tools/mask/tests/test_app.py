@@ -97,7 +97,7 @@ def test_pdf_selected_image(client, tmp_path, secrets, secret_map):
     assert pixels == {b"\x00\x00\x00"}
 
 
-@pytest.mark.parametrize("name", ["memo.rtf", "doc.odt", "photo.png", "archive.zip", "slides.key"])
+@pytest.mark.parametrize("name", ["memo.rtf", "doc.odt", "archive.zip", "slides.key"])
 def test_unsupported_format_rejected(client, tmp_path, secrets, name):
     """非対応形式は原本を「マスク済み」として返さない（中身が丸ごと残るため）"""
     src = tmp_path / name

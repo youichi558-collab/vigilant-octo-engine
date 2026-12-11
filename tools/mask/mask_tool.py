@@ -924,6 +924,8 @@ def audit_file(filename: str, raw: bytes, literal_texts: list[str] | None = None
         return audit_pptx(io.BytesIO(raw), literal_texts, regex_rules, generalize)
     elif suffix in TEXT_SUFFIXES or suffix == "":
         return audit_text_file(raw, literal_texts, regex_rules, generalize)
+    elif suffix in IMAGE_SUFFIXES:
+        return audit_image(raw, literal_texts)
     return []
 
 
@@ -2530,8 +2532,12 @@ TEXT_SUFFIXES = {".txt", ".md", ".csv", ".log", ".ini", ".json", ".xml", ".html"
 # 旧形式は Microsoft Office で新形式に変換してから処理する（legacy_office.py）
 from legacy_office import LEGACY_TO_MODERN, LegacyConversionError, convert_legacy_bytes
 
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".pptx"} | TEXT_SUFFIXES | set(LEGACY_TO_MODERN)
-SUPPORTED_LABEL = "PDF・DOCX・XLSX・PPTX・旧形式(DOC/XLS/PPT)・テキスト"
+# 画像ファイル単体は画面で囲んだ範囲を黒塗りし、埋め込み情報を取り除く（image_mask.py）
+from image_mask import IMAGE_SUFFIXES, ImageNotSupported, audit_image, mask_image
+
+SUPPORTED_SUFFIXES = ({".pdf", ".docx", ".xlsx", ".pptx"} | TEXT_SUFFIXES | set(LEGACY_TO_MODERN)
+                      | IMAGE_SUFFIXES)
+SUPPORTED_LABEL = "PDF・DOCX・XLSX・PPTX・旧形式(DOC/XLS/PPT)・画像(PNG/JPEG等)・テキスト"
 
 
 def is_supported(filename: str) -> bool:
@@ -2581,6 +2587,14 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     elif suffix == ".pptx":
         count = mask_pptx(input_path, output_path, rules, image_parts)
         print(f"  [PPTX]  {count:4d}箇所 ラベル置換 → {output_path.name}")
+    elif suffix in IMAGE_SUFFIXES:
+        try:
+            count, image_warnings = mask_image(input_path, output_path, regions)
+        except ImageNotSupported as e:
+            raise UnsupportedFormatError(str(e)) from e
+        for w in image_warnings:
+            _warn(w)
+        print(f"  [IMG ]  {count:4d}範囲 黒塗り  → {output_path.name}")
     else:
         count = mask_text_file(input_path, output_path, rules)
         print(f"  [TEXT]  {count:4d}箇所 ラベル置換 → {output_path.name}")

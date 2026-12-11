@@ -103,3 +103,58 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
     finally:
         doc.close()
     return found
+
+
+# ---------- 画像ファイル単体 ----------
+# ツールは Pillow で読み直して書き出すので、検査は Pillow を使わず
+# ファイルのバイト列とチャンク/セグメント構造を直接調べる。
+
+def _byte_forms(s: str) -> list[bytes]:
+    forms = [s.encode("utf-8"), s.encode("utf-16-le"), s.encode("utf-16-be")]
+    try:
+        forms.append(s.encode("cp932"))
+    except UnicodeEncodeError:
+        pass
+    return forms
+
+
+def image_metadata_blocks(path: Path) -> list[str]:
+    """画素以外の情報を持つブロック名の一覧（PNGのチャンク・JPEGのAPPn/COM・末尾の余分なデータ）"""
+    data = Path(path).read_bytes()
+    found = []
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        pos = 8
+        allowed = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"}
+        while pos + 8 <= len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind = data[pos + 4:pos + 8]
+            if kind not in allowed:
+                found.append("PNG:" + kind.decode("latin-1"))
+            pos += 12 + length
+            if kind == b"IEND":
+                break
+        if data[pos:].strip(b"\x00"):
+            found.append("PNG:末尾データ")
+    elif data.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 4 <= len(data):
+            if data[pos] != 0xFF:
+                break
+            marker = data[pos + 1]
+            if marker == 0xD9:
+                break
+            length = int.from_bytes(data[pos + 2:pos + 4], "big")
+            if marker == 0xFE or (0xE1 <= marker <= 0xEF):  # COM, APP1..APP15（APP0=JFIFは可）
+                found.append(f"JPEG:{marker:02X}")
+            if marker == 0xDA:  # 画素データ開始。EOIまで飛ばす
+                end = data.rfind(b"\xff\xd9")
+                if end != -1 and data[end + 2:].strip(b"\x00"):
+                    found.append("JPEG:末尾データ")
+                break
+            pos += 2 + length
+    return found
+
+
+def image_leaks(path: Path, secrets: list[str]) -> list[str]:
+    data = Path(path).read_bytes()
+    return [s for s in secrets if any(f in data for f in _byte_forms(s))]
