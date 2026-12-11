@@ -180,3 +180,50 @@ def test_audit_and_scan_see_hidden_places(tmp_path, secrets, secret_map):
     assert (2, "注釈") in where
     text_values = {c["value"] for c in scan_pdf_candidates(src.read_bytes())}
     assert any(secrets[0] in v for v in text_values)
+
+
+def test_form_fields(tmp_path, rules, secrets):
+    """フォームの入力値"""
+    path = tmp_path / "in.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    w = fitz.Widget()
+    w.field_name = "customer"
+    w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    w.field_value = secrets[3]
+    w.rect = fitz.Rect(72, 72, 300, 92)
+    page.add_widget(w)
+    doc.save(str(path))
+    doc.close()
+    out = tmp_path / "out.pdf"
+    mask_pdf(path, out, rules)
+    assert pdf_leaks(out, secrets) == {}
+
+
+def test_link_uri(tmp_path):
+    """リンク先（mailto・URL）"""
+    from app import build_literal_rules
+    mail = "suzuki@yamada-kogyo.example"
+    path = tmp_path / "in.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "contact", fontname="helv")
+    page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 60, 150, 76), "uri": f"mailto:{mail}"})
+    doc.save(str(path))
+    doc.close()
+    out = tmp_path / "out.pdf"
+    mask_pdf(path, out, build_literal_rules([(mail, "《マスク》")]))
+    assert pdf_leaks(out, [mail]) == {}
+
+
+def test_embedded_files_removed(tmp_path, rules, secrets, secret_map):
+    """添付ファイルは中身を検査・マスクできないため取り除く"""
+    src = make_pdf(tmp_path / "in.pdf", secret_map)
+    with fitz.open(str(src)) as doc:
+        doc.embfile_add("memo.txt", f"{secrets[0]} 打合せメモ".encode("utf-8"))
+        doc.saveIncr()
+    out = tmp_path / "out.pdf"
+    mask_pdf(src, out, rules)
+    assert pdf_leaks(out, secrets) == {}
+    with fitz.open(str(out)) as doc:
+        assert doc.embfile_count() == 0

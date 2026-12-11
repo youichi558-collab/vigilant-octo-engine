@@ -254,3 +254,46 @@ def test_audit_sees_hyperlink_and_inserted_text(tmp_path, secrets):
         f'<w:ins w:id="1" w:author="x" w:date="2026-01-01T00:00:00Z"><w:r><w:t>{secrets[1]}</w:t></w:r></w:ins></w:p>'))
     found = " ".join(h for f in audit_docx(str(path), secrets) for h in f["hits"])
     assert secrets[0] in found and secrets[1] in found
+
+
+def test_custom_properties(tmp_path, rules, secrets):
+    """ユーザー設定の文書プロパティ（docProps/custom.xml）"""
+    from builders import add_custom_props
+    doc = Document()
+    doc.add_paragraph("本文")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    add_custom_props(path, secrets[0])
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+
+
+def test_hyperlink_target_and_field_code(tmp_path, rules):
+    """リンク先（mailto）とフィールドコード（w:instrText / w:fldSimple）"""
+    from app import build_literal_rules
+    mail = "suzuki@yamada-kogyo.example"
+    rules = build_literal_rules([(mail, "《マスク》")])
+    doc = Document()
+    para = doc.add_paragraph("連絡 ")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    body = (
+        '<w:p><w:hyperlink r:id="rIdMail" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<w:r><w:t>メール</w:t></w:r></w:hyperlink>'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        f'<w:r><w:instrText xml:space="preserve"> HYPERLINK "mailto:{mail}" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>問合せ</w:t></w:r>'
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f'<w:fldSimple w:instr=" HYPERLINK &quot;mailto:{mail}&quot; "><w:r><w:t>窓口</w:t></w:r></w:fldSimple></w:p>'
+    )
+    rewrite_zip(path, {
+        "word/document.xml": lambda x: x.replace("<w:sectPr", body + "<w:sectPr", 1),
+        "word/_rels/document.xml.rels": lambda x: x.replace(
+            "</Relationships>",
+            f'<Relationship Id="rIdMail" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="mailto:{mail}" TargetMode="External"/></Relationships>'),
+    })
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    assert ooxml_leaks(out, [mail]) == {}
+    Document(str(out))  # 開けること

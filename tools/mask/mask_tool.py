@@ -42,6 +42,10 @@ except ImportError:
 class MaskRule(NamedTuple):
     pattern: re.Pattern
     label: str
+    # 値そのもの（入力した値・チェックした候補）を消すルールなら True。
+    # 書式パターン（電話番号の形等）と違い、ファイル内部のどこに現れても機密なので、
+    # OOXMLの全パートを掃除する最終処理(_sweep_ooxml_literals)にも使う。
+    literal: bool = False
 
 
 # ハイフン・ダッシュ類（全角/半角・長音記号を含む）。表記ゆれ許容パターンと
@@ -53,6 +57,34 @@ _DIGIT_CLASS = "[0-9０-９]"
 # 空白文字とは別扱いされるため、単純な\sだけでは拾えない）
 SPACE_CHARS = " 　"
 _SPACE_CLASS = "[ 　]"
+
+
+# ---- 警告の収集 ----
+# 「マスクできなかった」ことは黙って通さない。処理中の警告はコンソールに出すと同時に
+# 集めておき、画面（app.py）が利用者に表示する。画面は複数のリクエストを並行して
+# 処理しうるため、スレッドごとに分けて持つ。
+import threading
+
+_warning_state = threading.local()
+
+
+def _warn(message: str):
+    print(f"  警告: {message}")
+    items = getattr(_warning_state, "items", None)
+    if items is not None:
+        items.append(message)
+
+
+def _reset_warnings():
+    _warning_state.items = []
+
+
+def collected_warnings() -> list[str]:
+    return list(getattr(_warning_state, "items", None) or [])
+
+
+class UnsupportedFormatError(ValueError):
+    """マスクに対応していない形式。原本をコピーすると未マスクのまま出力に混ざるため、処理しない"""
 
 
 def tolerant_pattern(value: str) -> str:
@@ -98,7 +130,7 @@ def load_rules(config_path: str) -> list[MaskRule]:
             except re.error as e:
                 print(f"警告: 正規表現エラー ({m['pattern']}): {e} — スキップします")
         elif "value" in m:
-            value_rules.append(MaskRule(pattern=re.compile(tolerant_pattern(m["value"])), label=label))
+            value_rules.append(MaskRule(pattern=re.compile(tolerant_pattern(m["value"])), label=label, literal=True))
         else:
             print(f"警告: 'value' または 'pattern' がないエントリをスキップ: {m}")
 
@@ -122,9 +154,10 @@ def _decode_text_bytes(raw: bytes) -> str:
 # Office文書は本文とは別に「作成者」「最終更新者」「会社名」等をZIP内のXMLに保持する。
 # 画面上のどこにも現れないため見落とされやすいが、客先で作成された文書を
 # そのまま社外に出すと担当者名・客先社名がここから丸ごと漏れる。
-# core.xml : 作成者・最終更新者・タイトル・件名・キーワード・コメント
-# app.xml  : 会社名・管理者名・テンプレート名
-_OOXML_PROPERTY_PARTS = ("docProps/core.xml", "docProps/app.xml")
+# core.xml   : 作成者・最終更新者・タイトル・件名・キーワード・コメント
+# app.xml    : 会社名・管理者名・テンプレート名
+# custom.xml : ユーザー設定のプロパティ（ファイル→情報→プロパティ→詳細設定）
+_OOXML_PROPERTY_PARTS = ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml")
 
 # 人が入力した文字列を持つプロパティ項目だけを対象にする（名前空間の接頭辞を除いた
 # タグ名で判定）。ページ数・編集時間・アプリのバージョンといった内部値まで拾うと、
@@ -137,6 +170,8 @@ _OOXML_PROPERTY_TAGS = {
     "Company", "Manager", "Template",
     # 文書タイトル・シート名の控え（app.xml の TitlesOfParts 内の文字列ベクタ）
     "lpstr",
+    # ユーザー設定のプロパティ（docProps/custom.xml。「客先」「担当者」等を自由に作れる）
+    "lpwstr", "bstr",
 }
 
 # 開始タグと終了タグに挟まれたテキストだけを取り出す。タグ名・属性・名前空間宣言には
@@ -206,6 +241,126 @@ def _mask_ooxml_properties(path: Path, rules: list[MaskRule]) -> int:
         for info, data in new_items:
             z.writestr(info, data)
     return total
+
+
+# ---- OOXML 全パートの最終掃除 ----
+# 個別の処理（本文・表・コメント・図形・プロパティ等）は場所ごとに書いているため、
+# 想定していない場所（リンク先、フィールドコード、名前の定義、入力規則、グラフの
+# キャッシュ、未知の拡張パート等）に値が残りうる。最後にZIP内の全XMLパートの
+# 文字と属性値に「値そのもの」のルールを適用して、どこに置かれていても消す。
+# 書式パターン（電話番号の形等）は使わない。日付・ID・数値に誤って一致して
+# ファイルを壊すおそれがあるため。
+
+_OOXML_TEXT_SEGMENT = re.compile(r">([^<]+)<")
+_OOXML_ATTR_VALUE = re.compile(r'(\s[\w:.\-]+=)("([^"]*)"|\'([^\']*)\')')
+
+
+def _is_ooxml_text_part(name: str) -> bool:
+    return name.lower().endswith((".xml", ".rels", ".vml"))
+
+
+def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """XML文字列の文字（タグの間）と属性値にルールを適用する。タグ名・属性名には触れない"""
+    import html
+    from xml.sax.saxutils import escape
+    total = 0
+
+    def text_repl(m):
+        nonlocal total
+        raw = m.group(1)
+        new, n = apply_rules(html.unescape(raw), rules)
+        if not n:
+            return m.group(0)
+        total += n
+        return ">" + escape(new) + "<"
+
+    def attr_repl(m):
+        nonlocal total
+        quote = m.group(2)[0]
+        raw = m.group(3) if m.group(3) is not None else m.group(4)
+        new, n = apply_rules(html.unescape(raw), rules)
+        if not n:
+            return m.group(0)
+        total += n
+        return m.group(1) + quote + escape(new, {'"': "&quot;", "'": "&apos;"}) + quote
+
+    # 属性はタグの中だけを対象にする（文字の中の「x="..."」に誤って反応しない）
+    def tag_repl(m):
+        return _OOXML_ATTR_VALUE.sub(attr_repl, m.group(0))
+
+    xml = re.sub(r"<[^<>!?][^<>]*>", tag_repl, xml)
+    xml = _OOXML_TEXT_SEGMENT.sub(text_repl, xml)
+    return xml, total
+
+
+def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
+    """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
+    import zipfile
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    try:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, z.read(info.filename)) for info in z.infolist()]
+    except (zipfile.BadZipFile, OSError):
+        return 0
+
+    total = 0
+    new_items = []
+    for info, data in items:
+        if _is_ooxml_text_part(info.filename):
+            try:
+                xml = data.decode("utf-8")
+            except UnicodeDecodeError:
+                new_items.append((info, data))
+                continue
+            new_xml, n = _sweep_xml_text(xml, literal_rules)
+            if n:
+                data = new_xml.encode("utf-8")
+                total += n
+        new_items.append((info, data))
+
+    if total:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in new_items:
+                z.writestr(info, data)
+    return total
+
+
+def _iter_ooxml_all_part_texts(source):
+    """全XMLパートの文字と属性値を (パート名, 文字列) で列挙する（マスク後検査の安全網）"""
+    import html
+    import zipfile
+    if hasattr(source, "seek"):
+        source.seek(0)
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if not _is_ooxml_text_part(name):
+                    continue
+                xml = z.read(name).decode("utf-8", "replace")
+                texts = [html.unescape(t) for t in _OOXML_TEXT_SEGMENT.findall(xml)]
+                for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
+                    for m in _OOXML_ATTR_VALUE.finditer(tag):
+                        texts.append(html.unescape(m.group(3) if m.group(3) is not None else m.group(4)))
+                # タグで分割された値も見つかるよう、文字は連結しても調べる
+                yield name, "\n".join(texts) + "\n" + "".join(_OOXML_TEXT_SEGMENT.findall(xml))
+    except (zipfile.BadZipFile, OSError):
+        return
+
+
+def _audit_ooxml_parts(source, literals: list[str], gen_pats: list[re.Pattern]) -> list[dict]:
+    """全パートを対象に、値そのもの（と形式マスク）の残りを探す。
+
+    場所ごとの検査が知らない場所に残った値も、ここで「内部データ(パート名)」として出る。
+    書式パターンは使わない（XMLの日付・IDに一致して誤検出だらけになるため）。
+    """
+    flagged = []
+    for name, text in _iter_ooxml_all_part_texts(source):
+        hits = _collect_hits(text, literals, gen_pats, None)
+        if hits:
+            flagged.append({"location": f"内部データ({name})", "hits": sorted(set(hits))})
+    return flagged
 
 
 def apply_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
@@ -701,6 +856,7 @@ def audit_docx(source, literal_texts: list[str] | None = None,
         hits = _collect_hits(text, literals, gen_pats, regex_rules)
         if hits:
             flagged.append({"location": where, "hits": sorted(set(hits))})
+    flagged += _audit_ooxml_parts(source, literals, gen_pats)
     return flagged
 
 
@@ -862,7 +1018,7 @@ def _literal_rules(values: list[str] | None, label: str = "《マスク》") -> 
     """値の一覧を、表記ゆれを許容する完全一致ルールに変換する（長い値から適用）"""
     rules = []
     for v in sorted({v for v in (values or []) if v.strip()}, key=len, reverse=True):
-        rules.append(MaskRule(pattern=re.compile(tolerant_pattern(v)), label=label))
+        rules.append(MaskRule(pattern=re.compile(tolerant_pattern(v)), label=label, literal=True))
     return rules
 
 
@@ -929,6 +1085,16 @@ def _iter_pdf_hidden_texts(doc):
             kind, rc = doc.xref_get_key(annot.xref, "RC")
             if kind == "string" and rc.strip():
                 yield i + 1, "注釈", _xmp_text(rc)
+        for widget in page.widgets() or []:
+            for attr in ("field_value", "field_label", "field_name"):
+                val = getattr(widget, attr, None)
+                if isinstance(val, str) and val.strip():
+                    yield i + 1, "フォーム", val
+        for link in page.get_links():
+            if isinstance(link.get("uri"), str) and link["uri"].strip():
+                yield i + 1, "リンク先", link["uri"]
+    for name in doc.embfile_names():
+        yield 0, "添付ファイル", name
 
 
 def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
@@ -963,8 +1129,55 @@ def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
             try:
                 annot.update()
             except Exception as e:
-                print(f"  警告: 注釈の表示を更新できませんでした (p.{page.number + 1}): {e}")
+                _warn(f"注釈の表示を更新できませんでした (p.{page.number + 1}): {e}")
     return total
+
+
+def _mask_pdf_widgets_and_links(page, rules: list[MaskRule]) -> int:
+    """フォームの入力値・項目名と、リンク先(URI)にルールを適用する（黒塗りより先に呼ぶ）"""
+    total = 0
+    for widget in page.widgets() or []:
+        changed = False
+        for attr in ("field_value", "field_label", "field_name"):
+            val = getattr(widget, attr, None)
+            if isinstance(val, str) and val:
+                new_val, n = apply_rules(val, rules)
+                if n:
+                    setattr(widget, attr, new_val)
+                    total += n
+                    changed = True
+        if changed:
+            try:
+                widget.update()
+            except Exception as e:
+                _warn(f"フォーム項目の表示を更新できませんでした (p.{page.number + 1}): {e}")
+    for link in page.get_links():
+        uri = link.get("uri")
+        if isinstance(uri, str) and uri:
+            new_uri, n = apply_rules(uri, rules)
+            if n:
+                link["uri"] = new_uri
+                page.update_link(link)
+                total += n
+    return total
+
+
+def _remove_pdf_attachments(doc) -> int:
+    """添付ファイルを取り除く。中身は任意の形式で検査もマスクもできないため、
+    残すと未マスクの資料がそのまま渡ってしまう（取り除いたことは警告で知らせる）"""
+    import fitz
+    removed = 0
+    for name in list(doc.embfile_names()):
+        doc.embfile_del(name)
+        removed += 1
+    for page in doc:
+        for annot in list(page.annots(types=[fitz.PDF_ANNOT_FILE_ATTACHMENT]) or []):
+            page.delete_annot(annot)
+            removed += 1
+    if removed:
+        _warn(f"添付ファイル {removed} 件を取り除きました（中身をマスクできないため）。"
+              "必要なら元の添付ファイルを別途マスクしてください")
+    return removed
 
 
 def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
@@ -1029,8 +1242,9 @@ def mask_pdf(
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
     for i, page in enumerate(doc):
-        # 注釈（黒塗りより先に。理由は _mask_pdf_annots を参照）
+        # 注釈・フォーム・リンク先（黒塗りより先に。理由は _mask_pdf_annots を参照）
         total += _mask_pdf_annots(doc, page, hidden_rules)
+        total += _mask_pdf_widgets_and_links(page, hidden_rules)
 
         # テキスト黒塗り
         page_text = page.get_text()
@@ -1051,7 +1265,7 @@ def mask_pdf(
                 try:
                     bbox = page.get_image_bbox(img)
                 except Exception as e:
-                    print(f"  警告: 画像の位置を特定できず黒塗りできませんでした (xref {xref}): {e}")
+                    _warn(f"画像の位置を特定できず黒塗りできませんでした (xref {xref}): {e}")
                     continue
                 page.add_redact_annot(bbox, fill=(0, 0, 0))
                 total += 1
@@ -1082,6 +1296,9 @@ def mask_pdf(
 
     # XMP・しおり。画面で選んだ候補文字列も完全一致ルールとして使う
     total += _mask_pdf_hidden_texts(doc, hidden_rules)
+
+    # 添付ファイル（マスクできないので取り除く）
+    total += _remove_pdf_attachments(doc)
 
     doc.save(str(output_path), garbage=4, deflate=True)
     doc.close()
@@ -1405,6 +1622,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
+
+    # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
+    total += _sweep_ooxml_literals(output_path, rules)
     return total
 
 
@@ -1821,11 +2041,16 @@ def _iter_xlsx_all_texts(source):
             for row in ws.iter_rows():
                 for cell in row:
                     if _is_formula_cell(cell):
-                        if ws_cached is None:
-                            continue
-                        cached_val = ws_cached[cell.coordinate].value
+                        cached_val = ws_cached[cell.coordinate].value if ws_cached is not None else None
                         if isinstance(cached_val, str) and cached_val.strip():
                             yield ws.title, cell.coordinate, cached_val, True
+                        # 数式の文字そのものと、文字列定数を連結したもの
+                        # （キャッシュが無くても数式の中に書かれた値は見つかる）
+                        if isinstance(cell.value, str):
+                            yield ws.title, cell.coordinate, cell.value, True
+                            joined = _formula_string_literals(cell.value)
+                            if joined.strip():
+                                yield ws.title, cell.coordinate, joined, True
                     else:
                         val = cell.value
                         if isinstance(val, str) and val.strip():
@@ -1863,6 +2088,47 @@ def scan_xlsx_candidates(source, extra_patterns: list[dict] | None = None) -> li
     return scan_text_candidates(extract_xlsx_text(source), extra_patterns)
 
 
+# ---- 数式セル ----
+
+_FORMULA_STRING = re.compile(r'"((?:[^"]|"")*)"')
+
+
+def _formula_string_literals(formula: str) -> str:
+    """数式中の文字列定数を連結したもの（="山田"&"工業株式会社" → 山田工業株式会社）"""
+    return "".join(m.group(1).replace('""', '"') for m in _FORMULA_STRING.finditer(formula))
+
+
+def _mask_formula_cell(cell, ws_cached, rules: list[MaskRule]) -> int:
+    """数式セルをマスクする。機密を数式経由で再現させないことを、数式を保つことより優先する。
+
+    1. 計算結果（Excelが保存したキャッシュ）が一致 → マスク後の文字列で数式ごと置き換える
+    2. 数式の文字列定数を連結すると一致（="山田"&"工業株式会社" のように分割、かつ
+       一度も計算・保存されておらずキャッシュが無い） → 連結結果をマスクした文字列で置き換える
+    3. 数式の文字に値がそのまま書かれている（=IF(A1="山田工業株式会社",...)）
+       → 数式の中の値だけを置き換え、数式は残す
+    """
+    formula = cell.value if isinstance(cell.value, str) else None
+    cached_val = ws_cached[cell.coordinate].value if ws_cached is not None else None
+    if isinstance(cached_val, str) and cached_val:
+        new_val, n = apply_rules(cached_val, rules)
+        if n:
+            cell.value = new_val
+            return n
+    if formula is None:
+        return 0
+    joined = _formula_string_literals(formula)
+    new_formula, n = apply_rules(formula, rules)
+    if n:
+        cell.value = new_formula
+        return n
+    if joined:
+        new_joined, n = apply_rules(joined, rules)
+        if n:
+            cell.value = new_joined
+            return n
+    return 0
+
+
 def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     try:
@@ -1880,18 +2146,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
         for row in ws.iter_rows():
             for cell in row:
                 if _is_formula_cell(cell):
-                    # 数式セル: キャッシュ済み計算結果がルールに一致する場合のみ、
-                    # マスク後の文字列で数式ごと置き換える（機密情報を数式経由で
-                    # 再現させないことを、数式を保つことより優先する）
-                    if ws_cached is None:
-                        continue
-                    cached_val = ws_cached[cell.coordinate].value
-                    if not isinstance(cached_val, str) or not cached_val:
-                        continue
-                    new_val, n = apply_rules(cached_val, rules)
-                    if n:
-                        cell.value = new_val
-                        total += n
+                    total += _mask_formula_cell(cell, ws_cached, rules)
                 else:
                     val = cell.value
                     if isinstance(val, str) and val:
@@ -1953,10 +2208,13 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     blacked, failed = _blacken_xlsx_images(output_path, image_parts)
     total += blacked
     for part in failed:
-        print(f"  警告: 画像を塗りつぶせませんでした（対応していない形式）: {part}")
+        _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
+
+    # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
+    total += _sweep_ooxml_literals(output_path, rules)
     return total
 
 
@@ -1975,6 +2233,7 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
         if hits:
             loc = f"{sheet_name}!{coord}" + ("(数式)" if is_formula else "")
             flagged.append({"location": loc, "hits": sorted(set(hits))})
+    flagged += _audit_ooxml_parts(source, literals, gen_pats)
     return flagged
 
 
@@ -1982,8 +2241,23 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
 
 TEXT_SUFFIXES = {".txt", ".md", ".csv", ".log", ".ini", ".json", ".xml", ".html", ".htm"}
 
-def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None):
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx"} | TEXT_SUFFIXES
+
+
+def is_supported(filename: str) -> bool:
+    suffix = Path(filename).suffix.lower()
+    return suffix in SUPPORTED_SUFFIXES or suffix == ""
+
+
+def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None) -> list[str]:
+    """1ファイルをマスクする。戻り値は処理中の警告（マスクできなかった箇所等）。
+    非対応形式は UnsupportedFormatError（コピーもしない）。"""
     suffix = input_path.suffix.lower()
+    if not is_supported(input_path.name):
+        raise UnsupportedFormatError(
+            f"このファイル形式（{suffix}）には対応していないため処理できません。"
+            "対応形式: PDF・DOCX・XLSX・テキスト")
+    _reset_warnings()
     if suffix == ".pdf":
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
         print(f"  [PDF ]  {count:4d}箇所 黒塗り  → {output_path.name}")
@@ -1993,13 +2267,18 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     elif suffix == ".xlsx":
         count = mask_xlsx(input_path, output_path, rules, image_parts)
         print(f"  [XLSX]  {count:4d}箇所 ラベル置換 → {output_path.name}")
-    elif suffix in TEXT_SUFFIXES or suffix == "":
+    else:
         count = mask_text_file(input_path, output_path, rules)
         print(f"  [TEXT]  {count:4d}箇所 ラベル置換 → {output_path.name}")
-    else:
-        # 非対応形式はコピーのみ
-        shutil.copy2(input_path, output_path)
-        print(f"  [SKIP]  非対応形式のためコピーのみ → {output_path.name}")
+    return collected_warnings()
+
+
+def _process_cli(f: Path, out: Path, rules: list[MaskRule]):
+    try:
+        process_file(f, out, rules)
+    except UnsupportedFormatError:
+        # 未マスクの原本を出力先に置かない（フォルダごと社外に渡されると漏れる）
+        print(f"  [SKIP]  非対応形式のため出力しません: {f.name}")
 
 
 # ---------- メイン ----------
@@ -2038,13 +2317,13 @@ def main():
             rel = f.relative_to(input_path)
             out = output_dir / rel
             out.parent.mkdir(parents=True, exist_ok=True)
-            process_file(f, out, rules)
+            _process_cli(f, out, rules)
     else:
         if args.output:
             output_path = Path(args.output)
         else:
             output_path = input_path.parent / (input_path.stem + args.suffix + input_path.suffix)
-        process_file(input_path, output_path, rules)
+        _process_cli(input_path, output_path, rules)
 
     print("完了")
 

@@ -176,3 +176,28 @@ def make_pdf(path: Path, secrets: dict, with_image: bool = True) -> Path:
     doc.save(str(path))
     doc.close()
     return path
+
+
+CUSTOM_PROPS_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+    'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+    '<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="客先">'
+    '<vt:lpwstr>{text}</vt:lpwstr></property></Properties>'
+)
+
+
+def add_custom_props(path: Path, text: str):
+    """ユーザー設定の文書プロパティ（docProps/custom.xml）を追加する"""
+    rewrite_zip(
+        path,
+        {
+            "_rels/.rels": lambda x: x.replace(
+                "</Relationships>",
+                '<Relationship Id="rIdCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/></Relationships>'),
+            "[Content_Types].xml": lambda x: x.replace(
+                "</Types>",
+                '<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>'),
+        },
+        add={"docProps/custom.xml": CUSTOM_PROPS_XML.format(text=text)},
+    )

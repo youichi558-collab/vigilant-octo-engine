@@ -92,3 +92,32 @@ def test_pdf_selected_image(client, tmp_path, secrets, secret_map):
         pm = doc[0].get_pixmap(clip=fitz.Rect(302, 62, 378, 98))
     pixels = {pm.samples[i:i + 3] for i in range(0, len(pm.samples), pm.n)}
     assert pixels == {b"\x00\x00\x00"}
+
+
+@pytest.mark.parametrize("name", ["slides.pptx", "old.doc", "old.xls", "photo.png", "archive.zip"])
+def test_unsupported_format_rejected(client, tmp_path, secrets, name):
+    """非対応形式は原本を「マスク済み」として返さない（中身が丸ごと残るため）"""
+    src = tmp_path / name
+    src.write_bytes(f"{secrets[0]}".encode("utf-8"))
+    resp = post(client, src, {"val_0": secrets[0]})
+    assert resp.status_code == 400
+    assert secrets[0].encode() not in resp.data
+    assert "対応していない" in resp.get_json()["error"]
+
+
+def test_warnings_returned(client, tmp_path, secrets, secret_map):
+    """処理中の警告（塗れなかった画像等）を画面に返す"""
+    import zipfile
+    src = make_xlsx(tmp_path / "in.xlsx", secret_map)
+    # 塗れない形式の画像として、PNGの中身を壊す
+    from builders import rewrite_zip
+    with zipfile.ZipFile(src) as z:
+        items = {n: z.read(n) for n in z.namelist()}
+    items["xl/media/image1.png"] = b"not an image"
+    with zipfile.ZipFile(src, "w") as z:
+        for n, d in items.items():
+            z.writestr(n, d)
+    resp = post(client, src, {"val_0": secrets[0], "img_part": "xl/media/image1.png"})
+    assert resp.status_code == 200
+    warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
+    assert any("image1.png" in w for w in warnings)

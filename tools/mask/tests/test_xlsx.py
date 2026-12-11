@@ -1,12 +1,13 @@
 """XLSX: セル以外（メモ・印刷ヘッダー・シート名・数式・図形・プロパティ・画像）も含めて残らないこと"""
 import io
+import re
 import zipfile
 
 import openpyxl
 import pytest
 from PIL import Image
 
-from builders import make_xlsx
+from builders import make_xlsx, rewrite_zip
 from leak_check import ooxml_leaks
 from mask_tool import mask_xlsx
 
@@ -74,8 +75,6 @@ def test_unselected_image_kept(tmp_path, rules, secret_map):
         assert a.read("xl/media/image1.png") == b.read("xl/media/image1.png")
 
 
-@pytest.mark.xfail(strict=True, reason="既知の制約: 一度も計算・保存されていない数式はキャッシュ値が無く、"
-                                       "結果の文字列を検出できない（HANDOVER.md §3）")
 def test_formula_without_cached_value(tmp_path, rules, secrets, secret_map):
     src = make_xlsx(tmp_path / "in.xlsx", secret_map, with_image=False, cached_formula=False)
     wb = openpyxl.load_workbook(str(src))
@@ -86,5 +85,94 @@ def test_formula_without_cached_value(tmp_path, rules, secrets, secret_map):
     out = tmp_path / "out.xlsx"
     mask_xlsx(src, out, rules)
     formula = openpyxl.load_workbook(str(out)).worksheets[0]["D1"].value
-    # 数式自体は "山田"&"工業株式会社" のように分割されているため文字列一致では見つからない
-    assert "山田" not in str(formula)
+    # 数式は "山田"&"工業株式会社" のように分割されているが、文字列定数を連結して照合する
+    assert formula == "《マスク》"
+    assert ooxml_leaks(out, secrets) == {}
+
+
+def test_formula_text_with_literal(tmp_path, rules, secrets):
+    """数式の中に値がそのまま書かれている（計算結果には出ない）"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "x"
+    ws["B1"] = f'=IF(A1="{secrets[0]}","○","×")'
+    src = tmp_path / "in.xlsx"
+    wb.save(str(src))
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+    assert openpyxl.load_workbook(str(out)).active["B1"].value == '=IF(A1="《マスク》","○","×")'
+
+
+def test_defined_names_and_validation(tmp_path, rules, secrets):
+    """名前の定義・入力規則のリスト"""
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    wb.defined_names["客先"] = DefinedName("客先", attr_text=f'"{secrets[0]}"')
+    dv = DataValidation(type="list", formula1=f'"{secrets[1]},その他"')
+    ws.add_data_validation(dv)
+    dv.add("A1")
+    src = tmp_path / "in.xlsx"
+    wb.save(str(src))
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+    openpyxl.load_workbook(str(out))
+
+
+def test_hyperlink_target(tmp_path):
+    """セルのリンク先（mailto・URL）"""
+    from app import build_literal_rules
+    mail = "suzuki@yamada-kogyo.example"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "担当へメール"
+    ws["A1"].hyperlink = f"mailto:{mail}"
+    src = tmp_path / "in.xlsx"
+    wb.save(str(src))
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, build_literal_rules([(mail, "《マスク》")]))
+    assert ooxml_leaks(out, [mail]) == {}
+
+
+def test_custom_properties(tmp_path, rules, secrets):
+    from builders import add_custom_props
+    wb = openpyxl.Workbook()
+    src = tmp_path / "in.xlsx"
+    wb.save(str(src))
+    add_custom_props(src, secrets[0])
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+
+
+def test_chart_cache_and_title(tmp_path, rules, secrets):
+    """グラフのタイトルと、系列名のキャッシュ（セルを消してもグラフ内に値が残る）"""
+    from openpyxl.chart import BarChart, Reference, Series
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = secrets[0]
+    ws["A2"] = 10
+    ws["A3"] = 20
+    chart = BarChart()
+    chart.title = f"{secrets[0]} 実績"
+    series = Series(Reference(ws, min_col=1, min_row=2, max_row=3), title_from_data=False)
+    from openpyxl.chart.series import SeriesLabel
+    from openpyxl.chart.data_source import StrRef
+    series.tx = SeriesLabel(strRef=StrRef("'Sheet'!$A$1"))
+    chart.series.append(series)
+    ws.add_chart(chart, "C1")
+    src = tmp_path / "in.xlsx"
+    wb.save(str(src))
+    cache = (f'<c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{secrets[0]}</c:v></c:pt></c:strCache>')
+    rewrite_zip(src, {"xl/charts/chart1.xml": lambda x: re.sub(
+        r"(<c:tx><c:strRef><c:f>[^<]*</c:f>)", lambda m: m.group(1) + cache, x, count=1)})
+    with zipfile.ZipFile(src) as z:
+        assert secrets[0] in z.read("xl/charts/chart1.xml").decode()
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+    with zipfile.ZipFile(out) as z:
+        assert "xl/charts/chart1.xml" in z.namelist()  # グラフ自体は残る

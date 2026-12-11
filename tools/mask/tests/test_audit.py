@@ -36,3 +36,62 @@ def test_audit_clean_after_mask(tmp_path, rules, secrets, secret_map):
             assert audit_pdf(out, secrets, rules) == []
         else:
             assert audit_file(name, out.read_bytes(), secrets, rules) == [], name
+
+
+def test_audit_reports_unknown_ooxml_part(tmp_path, secrets):
+    """場所ごとの検査が知らないパートに残った値も「内部データ」として指摘する"""
+    from builders import add_custom_props
+    from docx import Document
+    doc = Document()
+    doc.add_paragraph("本文")
+    path = tmp_path / "x.docx"
+    doc.save(str(path))
+    from builders import rewrite_zip
+    rewrite_zip(path, {}, add={"customXml/item9.xml": f"<root><v>{secrets[0]}</v></root>"})
+    flagged = audit_file("x.docx", path.read_bytes(), literal_texts=secrets)
+    assert any(f["location"] == "内部データ(customXml/item9.xml)" for f in flagged)
+
+
+def test_audit_xlsx_formula_without_cache(tmp_path, secrets):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = '="山田"&"工業株式会社"'
+    path = tmp_path / "x.xlsx"
+    wb.save(str(path))
+    flagged = audit_file("x.xlsx", path.read_bytes(), literal_texts=secrets)
+    assert any(f["location"].endswith("(数式)") for f in flagged)
+
+
+def test_audit_pdf_forms_links_attachments(tmp_path, secrets):
+    import fitz
+    path = tmp_path / "x.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    w = fitz.Widget()
+    w.field_name = "customer"
+    w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    w.field_value = secrets[3]
+    w.rect = fitz.Rect(72, 72, 300, 92)
+    page.add_widget(w)
+    page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 100, 150, 116),
+                      "uri": f"https://example.com/{secrets[3]}"})
+    doc.embfile_add(f"{secrets[3]}.txt", b"x")
+    doc.save(str(path))
+    doc.close()
+    flagged = audit_pdf(path, literal_texts=[secrets[3]])
+    kinds = {h.split("/")[0] for f in flagged for h in f["hits"]}
+    assert {"フォーム", "リンク先", "添付ファイル"} <= kinds
+
+
+def test_process_file_returns_warnings(tmp_path, rules, secrets, secret_map):
+    import fitz
+    from mask_tool import process_file
+    src = make_pdf(tmp_path / "in.pdf", secret_map)
+    with fitz.open(str(src)) as doc:
+        doc.embfile_add("memo.txt", b"x")
+        doc.saveIncr()
+    warnings = process_file(src, tmp_path / "out.pdf", rules)
+    assert any("添付ファイル" in w for w in warnings)
+    # 次のファイルの処理に前の警告が持ち越されない
+    src2 = make_pdf(tmp_path / "in2.pdf", secret_map)
+    assert process_file(src2, tmp_path / "out2.pdf", rules) == []

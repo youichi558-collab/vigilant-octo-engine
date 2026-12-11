@@ -41,3 +41,14 @@ def test_longer_value_applied_first(tmp_path):
 def test_cp932_input(tmp_path, rules, secrets):
     out = mask(tmp_path, f"納入先 {secrets[0]}", rules, encoding="cp932")
     assert find_in_text(out, secrets) == []
+
+
+def test_process_file_refuses_unsupported(tmp_path, rules):
+    """非対応形式はコピーせず、例外で知らせる（コピーすると未マスクのファイルが出力に混ざる）"""
+    import pytest
+    from mask_tool import UnsupportedFormatError, process_file
+    src = tmp_path / "a.pptx"
+    src.write_bytes(b"dummy")
+    with pytest.raises(UnsupportedFormatError):
+        process_file(src, tmp_path / "b.pptx", rules)
+    assert not (tmp_path / "b.pptx").exists()

@@ -416,7 +416,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v13 (2026-07-28)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v14 (2026-12-11)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -580,6 +580,10 @@
       </div>
       <div id="auditOkBox" style="display:none; margin-top:10px; padding:8px 12px; background:#f0fff4; border:1px solid #9fd9ae; border-radius:8px; font-size:12px; color:#1d7a3a;">
         ✅ 全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした
+      </div>
+      <div id="warnBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
+        <b>⚠ マスクできなかった・取り除いた箇所</b>（内容を確認してください）
+        <div id="warnList" style="margin-top:6px; line-height:1.8;"></div>
       </div>
     </div>
 
@@ -1225,6 +1229,22 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
 
     document.getElementById('resultSub').textContent = 'ファイル: ' + filename;
     document.getElementById('resultBox').classList.add('visible');
+
+    // 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）
+    const warnBox = document.getElementById('warnBox');
+    warnBox.style.display = 'none';
+    const warnHeader = response.headers.get('X-Mask-Warnings');
+    if (warnHeader) {
+      try {
+        const warnings = JSON.parse(new TextDecoder().decode(
+          Uint8Array.from(atob(warnHeader), c => c.charCodeAt(0))));
+        if (warnings.length > 0) {
+          document.getElementById('warnList').innerHTML = warnings
+            .map(w => `<div>${w.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</div>`).join('');
+          warnBox.style.display = 'block';
+        }
+      } catch (e) { /* 警告の解析失敗は無視 */ }
+    }
 
     // マスク後検査の結果表示
     const auditBox = document.getElementById('auditBox');

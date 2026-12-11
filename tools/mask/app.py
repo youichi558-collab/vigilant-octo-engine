@@ -8,6 +8,7 @@
   → ブラウザで http://localhost:5000 を開く
 """
 
+import base64
 import io
 import json
 import os
@@ -18,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import MaskRule, audit_file, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
+from mask_tool import MaskRule, UnsupportedFormatError, audit_file, is_supported, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB
@@ -98,7 +99,7 @@ def build_literal_rules(entries: list[tuple[str, str]]) -> list[MaskRule]:
         if val in seen:
             continue
         seen.add(val)
-        rules.append(MaskRule(pattern=re.compile(tolerant_pattern(val)), label=label))
+        rules.append(MaskRule(pattern=re.compile(tolerant_pattern(val)), label=label, literal=True))
     return rules
 
 
@@ -158,6 +159,12 @@ def process():
     file = request.files.get("file")
     if not file or not file.filename:
         return jsonify({"error": "ファイルが選択されていません"}), 400
+
+    if not is_supported(file.filename):
+        # 原本を「マスク済み」として返すと、中身が丸ごと残ったファイルが社外に出る
+        suffix = Path(file.filename).suffix.lower() or "(拡張子なし)"
+        return jsonify({"error": f"このファイル形式（{suffix}）には対応していないため処理できません。"
+                                 "対応形式: PDF・DOCX・XLSX・テキスト"}), 400
 
     config = parse_config(CONFIG_PATH)
 
@@ -232,17 +239,23 @@ def process():
     file.save(str(tmp_in))
 
     try:
-        process_file(tmp_in, tmp_out, rules,
+        warnings = process_file(tmp_in, tmp_out, rules,
                      image_xrefs if suffix == ".pdf" else None,
                      regions if suffix == ".pdf" else None,
                      candidate_texts if suffix == ".pdf" else None,
                      generalize,
                      image_parts=image_parts if suffix == ".xlsx" else None)
+    except UnsupportedFormatError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": f"処理エラー: {e}"}), 500
 
     output_name = Path(file.filename).stem + "_masked" + suffix
     response = send_file(str(tmp_out), as_attachment=True, download_name=output_name)
+
+    # 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）。画面に表示する
+    response.headers["X-Mask-Warnings"] = base64.b64encode(
+        json.dumps(warnings or [], ensure_ascii=False).encode()).decode()
 
     # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
     try:
@@ -251,7 +264,6 @@ def process():
         else:
             flagged = audit_file(file.filename, tmp_out.read_bytes(), candidate_texts, rules, generalize)
         audit_json = json.dumps(flagged[:50], ensure_ascii=False)
-        import base64
         response.headers["X-Mask-Audit"] = base64.b64encode(audit_json.encode()).decode()
     except Exception:
         pass
