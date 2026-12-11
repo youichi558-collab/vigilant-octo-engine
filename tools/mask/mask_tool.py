@@ -925,16 +925,18 @@ def mask_pdf(
                 page.add_redact_annot(rect, fill=(0, 0, 0))
                 total += 1
 
-        # 画像黒塗り
-        for img in page.get_images():
+        # 画像黒塗り（get_image_bbox は full=True の一覧の要素しか受け付けない。
+        # 既定の一覧を渡すと例外になり、選んだ画像が黙って素通りしていた）
+        for img in page.get_images(full=True):
             xref = img[0]
             if xref in xref_set:
                 try:
                     bbox = page.get_image_bbox(img)
-                    page.add_redact_annot(bbox, fill=(0, 0, 0))
-                    total += 1
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"  警告: 画像の位置を特定できず黒塗りできませんでした (xref {xref}): {e}")
+                    continue
+                page.add_redact_annot(bbox, fill=(0, 0, 0))
+                total += 1
 
         # 範囲指定黒塗り
         for rect in region_map.get(i, []):
@@ -1334,13 +1336,14 @@ def _restore_xlsx_drawings(input_path: Path, output_path: Path, rules: list[Mask
             f'<Relationship Id="{new_id}" Type="http://schemas.openxmlformats.org'
             f'{_RELS_DRAWING_TYPE}" Target="{target}"/></Relationships>')
 
-        if "xmlns:r=" not in sheet_xml:
-            sheet_xml = sheet_xml.replace(
-                "<worksheet ",
-                '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument'
-                '/2006/relationships" ', 1)
-        # <drawing> は </worksheet> の直前（スキーマ上ほぼ最後）に置く
-        sheet_xml = sheet_xml.replace("</worksheet>", f'<drawing r:id="{new_id}"/></worksheet>')
+        # <drawing> は </worksheet> の直前（スキーマ上ほぼ最後）に置く。
+        # r: 接頭辞は要素自身で宣言する。openpyxl はルートではなく各要素に xmlns:r を
+        # 書くため、取り除いた <drawing> の宣言に頼ると接頭辞が未定義になり、
+        # メモ付きシート（<legacyDrawing xmlns:r=...> が残る）で壊れたXMLを出力していた。
+        sheet_xml = sheet_xml.replace(
+            "</worksheet>",
+            '<drawing xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+            f' r:id="{new_id}"/></worksheet>')
 
         out_parts[sheet_path] = sheet_xml.encode("utf-8")
         out_parts[rels_path] = rels_xml.encode("utf-8")

@@ -14,6 +14,14 @@ python app.py          # → http://localhost:5000
 
 Windowsは `起動.bat`。
 
+テスト:
+
+```
+cd tools/mask
+pip install -r requirements.txt pytest
+python -m pytest
+```
+
 ## 部品カタログ
 
 - `database/parts_master/index.csv` — カタログPDFの該当ページを引くインデックス

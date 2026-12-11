@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # マスクツールの設定（実在の氏名・客先名が入るためコミットしない）
 tools/mask/*マスク設定*.json
