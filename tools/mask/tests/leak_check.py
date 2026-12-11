@@ -47,8 +47,12 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                 except zipfile.BadZipFile:
                     pass
             if not (name.endswith(".xml") or name.endswith(".rels") or name.endswith(".vml")):
-                # バイナリ（画像等）はUTF-8として読める範囲だけ見る
-                text = data.decode("utf-8", "ignore")
+                # バイナリ（画像等）。EMFはUTF-16、WMFはShift_JIS で文字を持つので、
+                # UTF-8・UTF-16(両方の並び)・Shift_JIS として読める範囲を全部見る
+                text = "\n".join([data.decode("utf-8", "ignore"),
+                                  data.decode("utf-16-le", "ignore"),
+                                  data[1:].decode("utf-16-le", "ignore"),
+                                  data.decode("cp932", "ignore")])
             else:
                 text = html.unescape(_TAG.sub("", data.decode("utf-8", "replace")))
                 # 属性値（name="..." descr="..." 等）にも値が入りうる

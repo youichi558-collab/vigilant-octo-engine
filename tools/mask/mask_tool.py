@@ -1961,8 +1961,19 @@ def _blacken_image_bytes(data: bytes) -> bytes | None:
     そのまま通る。形式を読み書きできない場合(EMF/WMF等のベクタ形式)は
     None を返し、呼び出し側で「塗れなかった」ものとして扱う。
     """
+    if data[:2] == b"\x1f\x8b":  # EMZ/WMZ（gzip で圧縮したEMF/WMF）
+        import gzip
+        try:
+            inner = _blacken_image_bytes(gzip.decompress(data))
+        except OSError:
+            return None
+        return gzip.compress(inner) if inner is not None else None
     if _looks_like_svg(data):
         return _black_svg(data)
+    if _vector_kind(data) == "EMF":
+        return _black_emf(data)
+    if _vector_kind(data) == "WMF":
+        return _black_wmf(data)
     try:
         from PIL import Image
     except ImportError:
@@ -1981,6 +1992,76 @@ def _blacken_image_bytes(data: bytes) -> bytes | None:
         return buf.getvalue()
     except Exception:
         return None
+
+
+# ---- EMF/WMF（Officeに貼ったExcelの表・Visio図などのベクタ画像） ----
+# Pillow では描けないので、同じ大きさの「黒い四角を1つ描くだけ」の画像を一から作る。
+# 元の文字・図形・説明文（EMFの見出しにはアプリ名や文書名が入ることがある）は引き継がない。
+
+def _vector_kind(data: bytes) -> str | None:
+    import struct
+    if len(data) >= 44 and struct.unpack("<I", data[:4])[0] == 1 and data[40:44] == b" EMF":
+        return "EMF"
+    if data[:4] == b"\xd7\xcd\xc6\x9a":  # placeable WMF
+        return "WMF"
+    if len(data) >= 18 and struct.unpack("<HHH", data[:6]) in ((1, 9, 0x0300), (2, 9, 0x0300), (1, 9, 0x0100), (2, 9, 0x0100)):
+        return "WMF"
+    return None
+
+
+def _black_emf(data: bytes) -> bytes | None:
+    import struct
+    try:
+        bounds = struct.unpack("<4i", data[8:24])
+        frame = struct.unpack("<4i", data[24:40])
+        device = struct.unpack("<2i", data[72:80])
+        mm = struct.unpack("<2i", data[80:88])
+    except struct.error:
+        return None
+    l, t, r, b = bounds
+    if r <= l or b <= t:  # 大きさが入っていなければ frame（0.01mm単位）から計算する
+        fl, ft, fr, fb = frame
+        if fr > fl and fb > ft and mm[0] > 0 and mm[1] > 0:
+            sx, sy = device[0] / (mm[0] * 100), device[1] / (mm[1] * 100)
+            l, t, r, b = int(fl * sx), int(ft * sy), int(fr * sx), int(fb * sy)
+        else:
+            l, t, r, b = 0, 0, 100, 100
+    select_brush = struct.pack("<III", 37, 12, 0x80000004)  # 黒い塗り（BLACK_BRUSH）
+    select_pen = struct.pack("<III", 37, 12, 0x80000007)    # 黒い線（BLACK_PEN）
+    rect = struct.pack("<II4i", 43, 24, l, t, r, b)
+    eof = struct.pack("<IIIII", 14, 20, 0, 16, 20)
+    body = select_brush + select_pen + rect + eof
+    header = struct.pack("<II4i4iIIIIHHIIIii ii", 1, 88, l, t, r, b, *frame,
+                         0x464D4520, 0x10000, 88 + len(body), 5, 1, 0, 0, 0, 0,
+                         device[0], device[1], mm[0], mm[1])
+    return header + body
+
+
+def _black_wmf(data: bytes) -> bytes | None:
+    import struct
+    if data[:4] == b"\xd7\xcd\xc6\x9a":
+        left, top, right, bottom, inch = struct.unpack("<hhhhH", data[6:16])
+    else:  # 見出しの無いWMF: 大きさが分からないので標準の大きさにする
+        left, top, right, bottom, inch = 0, 0, 1000, 1000, 1440
+    if right <= left or bottom <= top:
+        left, top, right, bottom = 0, 0, 1000, 1000
+    inch = inch or 1440
+    apm = struct.pack("<IHhhhhHI", 0x9AC6CDD7, 0, left, top, right, bottom, inch, 0)
+    chk = 0
+    for (w,) in struct.iter_unpack("<H", apm):
+        chk ^= w
+    apm += struct.pack("<H", chk)
+    records = [
+        struct.pack("<IHhh", 5, 0x020B, top, left),                        # SETWINDOWORG(y, x)
+        struct.pack("<IHhh", 5, 0x020C, bottom - top, right - left),       # SETWINDOWEXT(h, w)
+        struct.pack("<IHHIH", 7, 0x02FC, 0, 0x00000000, 0),               # 黒の塗り
+        struct.pack("<IHH", 4, 0x012D, 0),                                 # 塗りを選ぶ
+        struct.pack("<IHhhhh", 7, 0x041B, bottom, right, top, left),       # 四角
+        struct.pack("<IH", 3, 0x0000),                                     # 終わり
+    ]
+    body = b"".join(records)
+    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, 9 + len(body) // 2, 1, 7, 0)
+    return apm + header + body
 
 
 def _looks_like_svg(data: bytes) -> bool:
@@ -2097,10 +2178,18 @@ def extract_xlsx_images(source) -> list[dict]:
                 data = z.read(part)
                 entry = {"part": part, "width": 0, "height": 0,
                          "thumbnail": "", "maskable": False}
-                if _looks_like_svg(data):
-                    # SVG は Pillow で描けないので、塗れることだけ示す（画面では枠だけ出る）
-                    entry["maskable"] = _black_svg(data) is not None
-                    entry["format"] = "SVG"
+                plain = data
+                if data[:2] == b"\x1f\x8b":
+                    import gzip
+                    try:
+                        plain = gzip.decompress(data)
+                    except OSError:
+                        pass
+                vector = "SVG" if _looks_like_svg(plain) else _vector_kind(plain)
+                if vector:
+                    # SVG・EMF・WMF は Pillow で描けないので、塗れることだけ示す（画面では形式名の枠）
+                    entry["maskable"] = _blacken_image_bytes(data) is not None
+                    entry["format"] = vector
                     result.append(entry)
                     continue
                 try:
