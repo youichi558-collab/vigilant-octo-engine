@@ -1123,10 +1123,16 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule]) -> int:
     return total
 
 
-# ---- 校閲コメント・作成者名（ZIP内のパートを直接扱う） ----
-# コメントは word/comments.xml にあり、本文・表・ヘッダーのどこにも現れない。
-# python-docx の doc.comments はコメントの無い文書にも空のパートを作ってしまうため使わない。
-_DOCX_COMMENT_PARTS = ("word/comments.xml",)
+# ---- 校閲コメント・脚注・作成者名（ZIP内のパートを直接扱う） ----
+# コメント・脚注・文末脚注は本文とは別のパートにあり、python-docx の本文・表・ヘッダーの
+# どこにも現れない。python-docx の doc.comments はコメントの無い文書にも空のパートを
+# 作ってしまうため使わない（脚注は python-docx に読み書きの手段が無い）。
+# {パート: (各項目の要素名, 場所の表示名)}
+_DOCX_NOTE_PARTS = {
+    "word/comments.xml": ("comment", "コメント"),
+    "word/footnotes.xml": ("footnote", "脚注"),
+    "word/endnotes.xml": ("endnote", "文末脚注"),
+}
 
 # 作成者名を持つ属性（名前空間を除いた名前）。コメントと変更履歴の w:author / w:initials、
 # 共同編集者一覧 word/people.xml の w15:author と w15:userId（メールアドレスのことがある）。
@@ -1144,7 +1150,7 @@ def _local_name(name: str) -> str:
 
 
 def _iter_docx_part_texts(source):
-    """コメント本文と作成者名を (場所の説明, 文字列) で列挙する（検査・候補検出用）"""
+    """コメント・脚注の本文と作成者名を (場所の説明, 文字列) で列挙する（検査・候補検出用）"""
     import zipfile
     from lxml import etree
     if hasattr(source, "seek"):
@@ -1152,16 +1158,16 @@ def _iter_docx_part_texts(source):
     try:
         with zipfile.ZipFile(source) as z:
             names = z.namelist()
-            for part in _DOCX_COMMENT_PARTS:
+            for part, (tag, label) in _DOCX_NOTE_PARTS.items():
                 if part not in names:
                     continue
                 root = etree.fromstring(z.read(part))
-                for c in root.iter(f"{{{_W_NS}}}comment"):
+                for c in root.iter(f"{{{_W_NS}}}{tag}"):
                     cid = c.get(f"{{{_W_NS}}}id", "?")
                     for i, p in enumerate(c.iter(f"{{{_W_NS}}}p"), 1):
                         text = _paragraph_text(p)
                         if text.strip():
-                            yield f"コメント{cid} 段落{i}", text
+                            yield f"{label}{cid} 段落{i}", text
             for part in _docx_xml_parts(names):
                 try:
                     root = etree.fromstring(z.read(part))
@@ -1178,7 +1184,7 @@ def _iter_docx_part_texts(source):
 
 
 def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
-    """保存済みDOCXのコメント本文と、全パートの作成者名の属性をマスクする"""
+    """保存済みDOCXのコメント・脚注・文末脚注の本文と、全パートの作成者名の属性をマスクする"""
     import zipfile
     from lxml import etree
     try:
@@ -1199,7 +1205,7 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
                 new_items.append((info, data))
                 continue
             n = 0
-            if info.filename in _DOCX_COMMENT_PARTS:
+            if info.filename in _DOCX_NOTE_PARTS:
                 for p in root.iter(f"{{{_W_NS}}}p"):
                     nodes = _paragraph_text_nodes(p)
                     if nodes:
@@ -1273,7 +1279,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int
 
     doc.save(str(output_path))
 
-    # 校閲コメントと作成者名（コメント・変更履歴・共同編集者一覧）
+    # 校閲コメント・脚注・文末脚注と作成者名（コメント・変更履歴・共同編集者一覧）
     total += _mask_docx_parts(output_path, rules)
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える

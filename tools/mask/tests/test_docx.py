@@ -118,31 +118,60 @@ def test_audit_sees_comments_and_authors(tmp_path, secrets):
     assert secrets[0] in text and secrets[1] in text
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: 脚注・文末脚注 word/footnotes.xml 等をマスクしない")
-def test_footnotes(tmp_path, rules, secrets):
-    """脚注（word/footnotes.xml）"""
+NOTE_PARTS = {
+    "footnotes": ("footnote", "footnotes"),
+    "endnotes": ("endnote", "endnotes"),
+}
+
+
+def _docx_with_note(tmp_path, kind: str, text: str):
+    """脚注(footnotes)・文末脚注(endnotes)のパートを持つDOCXを作る"""
+    tag, rel = NOTE_PARTS[kind]
     doc = Document()
     doc.add_paragraph("本文")
     path = tmp_path / "in.docx"
     doc.save(str(path))
     ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
-    footnotes = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {ns}>'
-                 f'<w:footnote w:id="1"><w:p><w:r><w:t>出典 {secrets[0]}</w:t></w:r></w:p></w:footnote></w:footnotes>')
+    xml = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{kind} {ns}>'
+           f'<w:{tag} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:{tag}>'
+           f'<w:{tag} w:id="1"><w:p><w:r><w:t xml:space="preserve">出典 </w:t></w:r>'
+           f'<w:r><w:rPr><w:b/></w:rPr><w:t>{text}</w:t></w:r></w:p></w:{tag}></w:{kind}>')
     rewrite_zip(
         path,
         {
             "word/_rels/document.xml.rels": lambda x: x.replace(
                 "</Relationships>",
-                '<Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>'),
+                f'<Relationship Id="rIdN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{rel}" Target="{kind}.xml"/></Relationships>'),
             "[Content_Types].xml": lambda x: x.replace(
                 "</Types>",
-                '<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>'),
+                f'<Override PartName="/word/{kind}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/></Types>'),
         },
-        add={"word/footnotes.xml": footnotes},
+        add={f"word/{kind}.xml": xml},
     )
+    return path
+
+
+@pytest.mark.parametrize("kind", ["footnotes", "endnotes"])
+def test_footnotes(tmp_path, rules, secrets, kind):
+    """脚注（word/footnotes.xml）・文末脚注（word/endnotes.xml）"""
+    path = _docx_with_note(tmp_path, kind, secrets[0])
     out = tmp_path / "out.docx"
     mask_docx(path, out, rules)
     assert ooxml_leaks(out, secrets) == {}
+    with zipfile.ZipFile(out) as z:
+        xml = z.read(f"word/{kind}.xml").decode()
+    assert "出典 </w:t>" in xml and "<w:b/></w:rPr><w:t" in xml  # 前の文字・書式は残る
+    assert "《マスク》" in xml
+    assert "<w:separator/>" in xml  # 区切り線の定義は残る
+
+
+@pytest.mark.parametrize("kind", ["footnotes", "endnotes"])
+def test_audit_sees_footnotes(tmp_path, secrets, kind):
+    from mask_tool import audit_docx, extract_docx_text
+    path = _docx_with_note(tmp_path, kind, secrets[0])
+    flagged = audit_docx(str(path), secrets)
+    assert any("脚注" in f["location"] and secrets[0] in " ".join(f["hits"]) for f in flagged)
+    assert secrets[0] in extract_docx_text(str(path))
 
 
 def test_inline_image_kept_in_masked_paragraph(tmp_path, rules, secrets):
