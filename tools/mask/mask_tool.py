@@ -1013,9 +1013,12 @@ def _iter_docx_texts(source):
     doc = Document(source)
 
     def paragraphs_of(where, paragraphs):
+        # p.text はリンク・変更履歴・コンテンツコントロール内の文字を一部含まないため、
+        # マスク処理と同じ文字要素から組み立てる
         for i, p in enumerate(paragraphs, 1):
-            if p.text.strip():
-                yield f"{where} 段落{i}", p.text
+            text = _paragraph_text(p._p)
+            if text.strip():
+                yield f"{where} 段落{i}", text
 
     def texts_of_table(where, table):
         for r, row in enumerate(table.rows, 1):
@@ -1047,23 +1050,83 @@ def extract_docx_text(source) -> str:
     return "\n".join(text for _, text in _iter_docx_texts(source))
 
 
+# 段落の文字を持つ要素。w:delText は変更履歴で削除された文字で、画面には出ないが
+# ファイルには残っているため対象にする。
+_DOCX_TEXT_TAGS = ("t", "delText")
+
+
+def _paragraph_text_nodes(p_element) -> list:
+    """段落の文字要素(w:t / w:delText)を文書順に返す。
+
+    直下のrunだけでなく、ハイパーリンク・変更履歴(w:ins/w:del)・コンテンツコントロール
+    (w:sdt)等の内側のrunも含める。python-docx の para.runs / para.text はこれらの一部しか
+    返さないため、そこに頼ると値が残る。ただし段落内に置かれたテキストボックスの中身
+    (w:txbxContent)は別の段落として扱うので除く（二重に処理しない）。
+    """
+    from docx.oxml.ns import qn
+    txbx = qn("w:txbxContent")
+    tags = {qn(f"w:{t}") for t in _DOCX_TEXT_TAGS}
+    nodes = []
+    for el in p_element.iter(*tags):
+        parent = el.getparent()
+        while parent is not None and parent is not p_element and parent.tag != txbx:
+            parent = parent.getparent()
+        if parent is p_element:
+            nodes.append(el)
+    return nodes
+
+
+def _paragraph_text(p_element) -> str:
+    return "".join(n.text or "" for n in _paragraph_text_nodes(p_element))
+
+
+def _replace_in_text_nodes(nodes: list, rules: list[MaskRule]) -> int:
+    """文字要素の並びを1つの文字列とみなしてルールを適用し、変わった部分だけを書き戻す。
+
+    一致した値は「値の先頭がある要素」に1つのラベルとして入れ、後続の要素からは
+    値の残りの部分だけを取り除く。要素そのもの（run・書式・画像・リンク）には触れない。
+    従来は段落の全runを空にして先頭runに詰め直していたため、段落内の画像・図形が消え、
+    書式が先頭runに揃い、リンク内の文字は残ったまま段落の文字順が崩れていた。
+    """
+    from docx.oxml.ns import qn
+    texts = [n.text or "" for n in nodes]
+    total = 0
+    for rule in rules:
+        full = "".join(texts)
+        matches = [m for m in rule.pattern.finditer(full) if m.end() > m.start()]
+        if not matches:
+            continue
+        starts, pos = [], 0
+        for t in texts:
+            starts.append(pos)
+            pos += len(t)
+        # 後ろから置換する（前方の要素の位置がずれない）
+        for m in reversed(matches):
+            s, e = m.start(), m.end()
+            placed = False
+            for i, t in enumerate(texts):
+                a, b = starts[i], starts[i] + len(t)
+                if b <= s or a >= e or a == b:
+                    continue
+                head = t[:max(0, s - a)]
+                tail = t[e - a:] if e < b else ""
+                texts[i] = head + (rule.label if not placed else "") + tail
+                placed = True
+            total += 1
+    for n, t in zip(nodes, texts):
+        if (n.text or "") != t:
+            n.text = t
+            # 先頭・末尾の空白が消えないようにする
+            n.set(qn("xml:space"), "preserve")
+    return total
+
+
 def _process_paragraphs(paragraphs, rules: list[MaskRule]) -> int:
     count = 0
     for para in paragraphs:
-        full = para.text
-        if not full.strip():
-            continue
-        new_full, n = apply_rules(full, rules)
-        if n == 0:
-            continue
-        count += n
-        runs = para.runs
-        if not runs:
-            continue
-        # runs を先頭にまとめて置換（段落内インライン書式は先頭runの書式を引き継ぐ）
-        runs[0].text = new_full
-        for run in runs[1:]:
-            run.text = ""
+        nodes = _paragraph_text_nodes(para._p)
+        if nodes:
+            count += _replace_in_text_nodes(nodes, rules)
     return count
 
 

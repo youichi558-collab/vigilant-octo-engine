@@ -32,8 +32,6 @@ def test_output_opens_and_keeps_other_text(tmp_path, rules, secret_map):
     assert "担当: 《マスク》 様" in body  # run分割された値も1つのラベルになる
 
 
-@pytest.mark.xfail(strict=True, reason="不具合: 段落の置換が w:hyperlink 内のrunを扱わない。"
-                   "リンク内の値が残り、段落の文字順も崩れる（_process_paragraphs）")
 def test_hyperlink_text(tmp_path, rules, secrets):
     """ハイパーリンク内の文字（runがw:hyperlinkの子になる）"""
     doc = Document()
@@ -50,7 +48,7 @@ def test_hyperlink_text(tmp_path, rules, secrets):
     mask_docx(path, out, rules)
     assert ooxml_leaks(out, secrets) == {}
     text = "\n".join(p.text for p in Document(str(out)).paragraphs)
-    assert text.count("《マスク》") == 1, f"ラベルが重複・欠落している: {text!r}"
+    assert "連絡先 《マスク》 まで" in text, f"文字順が崩れている: {text!r}"
 
 
 @pytest.mark.xfail(strict=True, reason="未対応: 校閲コメント word/comments.xml をマスクしない")
@@ -93,8 +91,6 @@ def test_footnotes(tmp_path, rules, secrets):
     assert ooxml_leaks(out, secrets) == {}
 
 
-@pytest.mark.xfail(strict=True, reason="不具合: 値を置換した段落の画像・図形が消える。段落の全runの"
-                                       "中身を消して先頭runに文字を詰め直すため（_process_paragraphs）")
 def test_inline_image_kept_in_masked_paragraph(tmp_path, rules, secrets):
     doc = Document()
     para = doc.add_paragraph(f"納入先 {secrets[0]} ")
@@ -105,3 +101,73 @@ def test_inline_image_kept_in_masked_paragraph(tmp_path, rules, secrets):
     mask_docx(path, out, rules)
     assert ooxml_leaks(out, secrets) == {}
     assert len(Document(str(out)).inline_shapes) == 1
+
+
+def _docx_with_body_xml(tmp_path, body_xml: str):
+    """本文の末尾に任意の段落XMLを差し込んだDOCXを作る"""
+    doc = Document()
+    doc.add_paragraph("dummy")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    rewrite_zip(path, {"word/document.xml": lambda x: x.replace("<w:sectPr", body_xml + "<w:sectPr", 1)})
+    return path
+
+
+def test_run_formatting_kept(tmp_path, rules, secrets):
+    """値を含まないrunの書式は変えない（従来は段落全体が先頭runの書式になっていた）"""
+    doc = Document()
+    para = doc.add_paragraph("通常 ")
+    para.add_run("強調").bold = True
+    para.add_run(f" {secrets[0]} です")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    runs = Document(str(out)).paragraphs[0].runs
+    assert [(r.text, bool(r.bold)) for r in runs] == [("通常 ", False), ("強調", True), (" 《マスク》 です", False)]
+
+
+def test_value_split_across_formats_gets_first_runs_format(tmp_path, rules, secrets):
+    """書式の切れ目をまたぐ値は、値の先頭があるrunに1つのラベルとして入る"""
+    doc = Document()
+    para = doc.add_paragraph("担当 ")
+    para.add_run(secrets[1][:2]).bold = True
+    para.add_run(secrets[1][2:] + " 様")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    runs = Document(str(out)).paragraphs[0].runs
+    assert [(r.text, bool(r.bold)) for r in runs] == [("担当 ", False), ("《マスク》", True), (" 様", False)]
+
+
+def test_tracked_changes(tmp_path, rules, secrets):
+    """変更履歴の挿入(w:ins)・削除(w:delText)。削除した文字もファイルには残っている"""
+    path = _docx_with_body_xml(tmp_path, (
+        '<w:p><w:r><w:t xml:space="preserve">宛先 </w:t></w:r>'
+        f'<w:ins w:id="1" w:author="x" w:date="2026-01-01T00:00:00Z"><w:r><w:t>{secrets[0]}</w:t></w:r></w:ins>'
+        f'<w:del w:id="2" w:author="x" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>{secrets[1]}</w:delText></w:r></w:del>'
+        '</w:p>'))
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+
+
+def test_content_control(tmp_path, rules, secrets):
+    """コンテンツコントロール(w:sdt)内の文字（様式の入力欄でよく使われる）"""
+    path = _docx_with_body_xml(tmp_path, (
+        '<w:p><w:r><w:t xml:space="preserve">客先 </w:t></w:r>'
+        f'<w:sdt><w:sdtPr/><w:sdtContent><w:r><w:t>{secrets[0]}</w:t></w:r></w:sdtContent></w:sdt></w:p>'))
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+
+
+def test_audit_sees_hyperlink_and_inserted_text(tmp_path, secrets):
+    """マスク後検査もリンク内・変更履歴内の文字を見ている"""
+    from mask_tool import audit_docx
+    path = _docx_with_body_xml(tmp_path, (
+        f'<w:p><w:hyperlink w:anchor="x"><w:r><w:t>{secrets[0]}</w:t></w:r></w:hyperlink>'
+        f'<w:ins w:id="1" w:author="x" w:date="2026-01-01T00:00:00Z"><w:r><w:t>{secrets[1]}</w:t></w:r></w:ins></w:p>'))
+    found = " ".join(h for f in audit_docx(str(path), secrets) for h in f["hits"])
+    assert secrets[0] in found and secrets[1] in found
