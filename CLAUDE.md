@@ -11,7 +11,7 @@
 ## 対象範囲
 
 **開発の主対象はマスクツール（`tools/mask/`）。**
-客先名・氏名・設備番号等を隠して、社外共有用のファイル（PDF・DOCX・XLSX・PPTX・テキスト）を作るツール。
+客先名・氏名・設備番号等を隠して、社外共有用のファイル（PDF・DOCX・XLSX・PPTX・テキスト。旧形式 DOC/XLS/PPT は Office で変換して対応）を作るツール。
 
 副次的に、部品カタログの整理（`database/parts_master/index.csv` 等）も維持する。
 カタログ側は現状維持が基本で、指示があったときだけ手を入れる。
@@ -114,6 +114,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
   mask/            ← マスクツール（開発の主対象）
     app.py           ← 画面(Flask)
     mask_tool.py     ← マスク処理本体(PDF/DOCX/XLSX/PPTX/テキスト)・候補検出・マスク後検査
+    legacy_office.py ← 旧形式(.doc/.xls/.ppt)を Microsoft Office で新形式に変換(Windowsのみ)
     mask_config.yaml ← 既定の検出ルール
     templates/index.html
     tests/           ← 自動テスト(pytest)。builders.py=入力ファイル生成、leak_check.py=独立した残存チェック

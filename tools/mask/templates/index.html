@@ -416,7 +416,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v15 (2026-12-11)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v16 (2026-12-11)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -485,11 +485,11 @@
 
     <div class="drop-zone" id="dropZone">
       <input type="file" name="file" id="fileInput"
-             accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.html"
+             accept=".pdf,.docx,.xlsx,.pptx,.doc,.xls,.ppt,.txt,.md,.csv,.html"
              onchange="onFileSelect(this)">
       <div class="drop-icon">📄</div>
       <div class="drop-text">ファイルをドロップ、またはクリックして選択</div>
-      <div class="drop-sub">対応形式: PDF（黒塗り）・DOCX・XLSX・PPTX・TXT・MD・CSV</div>
+      <div class="drop-sub">対応形式: PDF（黒塗り）・DOCX・XLSX・PPTX・TXT・MD・CSV<br>旧形式 DOC・XLS・PPT は Microsoft Office で新形式に変換してから処理し、新形式で出力します</div>
     </div>
 
     <div class="selected-file" id="selectedFile">
@@ -592,7 +592,7 @@
       • 左の「置き換えリスト」に客先名・設備番号など<b>実際の値</b>を入力してください<br>
       • 入力しない項目はスキップされます（空欄OK）<br>
       • 自動検出パターンは不要なものをOFFにできます<br>
-      • <b>PDF</b> は黒塗り、<b>DOCX/XLSX/PPTX/TXT/MD</b> は《》ラベルに置換されます
+      • <b>PDF</b> は黒塗り、<b>DOCX/XLSX/PPTX/TXT/MD</b> は《》ラベルに置換されます（旧形式 DOC/XLS/PPT は新形式に変換して出力）
     </div>
 
   </div>
@@ -1035,6 +1035,8 @@ function onFileSelect(input) {
         const res = await fetch('/scan_candidates', { method: 'POST', body: fd });
         const data = await res.json();
         autoScanLoading.style.display = 'none';
+        // 旧形式を変換できない（Officeが無い等）場合は、実行前にここで理由を出す
+        if (data.error) showError(data.error);
         lastDetected = data.candidates || [];
         renderAutoScanList();
       } catch (e) {
@@ -1059,7 +1061,8 @@ function onFileSelect(input) {
 
   // 画像パネル（PDF・XLSX・PPTX。ロゴ・写真は文字ではないため置換では消えない）
   const lowerName = file ? file.name.toLowerCase() : '';
-  const isOoxmlWithImages = lowerName.endsWith('.xlsx') || lowerName.endsWith('.pptx');
+  // 旧形式の .xls/.ppt は新形式に変換した結果の画像を選ぶ
+  const isOoxmlWithImages = ['.xlsx', '.pptx', '.xls', '.ppt'].some(ext => lowerName.endsWith(ext));
   document.getElementById('imagePanel').style.display = (isPdf || isOoxmlWithImages) ? 'block' : 'none';
   if (isPdf || isOoxmlWithImages) loadImages(file);
 
@@ -1088,6 +1091,14 @@ async function loadImages(file) {
     const res = await fetch('/extract_images', { method: 'POST', body: fd });
     const data = await res.json();
     imageLoading.style.display = 'none';
+    if (data.error) {
+      imageGrid.innerHTML = '';
+      const msg = document.createElement('span');
+      msg.style.cssText = 'font-size:12px;color:#c0392b;';
+      msg.textContent = data.error;
+      imageGrid.appendChild(msg);
+      return;
+    }
     if (!data.images || data.images.length === 0) {
       imageGrid.innerHTML = '<span style="font-size:12px;color:#888;">画像なし</span>';
       return;

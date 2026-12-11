@@ -706,7 +706,9 @@ def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = N
 
 
 def scan_file_candidates(filename: str, raw: bytes, extra_patterns: list[dict] | None = None) -> list[dict]:
-    """ファイル種別を判定してマスク候補を検出して返す（PDF/DOCX/テキスト共通の入口）"""
+    """ファイル種別を判定してマスク候補を検出して返す（PDF/DOCX/テキスト共通の入口）。
+    旧形式は新形式に変換してから調べる（変換できなければ UnsupportedFormatError）"""
+    filename, raw = as_modern(filename, raw)
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
         return scan_pdf_candidates(raw, extra_patterns)
@@ -2525,12 +2527,35 @@ def audit_pptx(source, literal_texts: list[str] | None = None,
 
 TEXT_SUFFIXES = {".txt", ".md", ".csv", ".log", ".ini", ".json", ".xml", ".html", ".htm"}
 
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".pptx"} | TEXT_SUFFIXES
+# 旧形式は Microsoft Office で新形式に変換してから処理する（legacy_office.py）
+from legacy_office import LEGACY_TO_MODERN, LegacyConversionError, convert_legacy_bytes
+
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".pptx"} | TEXT_SUFFIXES | set(LEGACY_TO_MODERN)
+SUPPORTED_LABEL = "PDF・DOCX・XLSX・PPTX・旧形式(DOC/XLS/PPT)・テキスト"
 
 
 def is_supported(filename: str) -> bool:
     suffix = Path(filename).suffix.lower()
     return suffix in SUPPORTED_SUFFIXES or suffix == ""
+
+
+def output_suffix(filename: str) -> str:
+    """出力ファイルの拡張子。旧形式は変換後の新形式で出力する"""
+    suffix = Path(filename).suffix.lower()
+    return LEGACY_TO_MODERN.get(suffix, suffix)
+
+
+def as_modern(filename: str, raw: bytes) -> tuple[str, bytes]:
+    """旧形式なら新形式に変換した (ファイル名, 内容) を、そうでなければそのまま返す。
+    変換できなければ LegacyConversionError（UnsupportedFormatError の一種として扱う）"""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in LEGACY_TO_MODERN:
+        return filename, raw
+    try:
+        data = convert_legacy_bytes(raw, filename)
+    except LegacyConversionError as e:
+        raise UnsupportedFormatError(str(e)) from e
+    return str(Path(filename).with_suffix(LEGACY_TO_MODERN[suffix])), data
 
 
 def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None) -> list[str]:
@@ -2540,7 +2565,9 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     if not is_supported(input_path.name):
         raise UnsupportedFormatError(
             f"このファイル形式（{suffix}）には対応していないため処理できません。"
-            "対応形式: PDF・DOCX・XLSX・PPTX・テキスト")
+            f"対応形式: {SUPPORTED_LABEL}")
+    if suffix in LEGACY_TO_MODERN:
+        return _process_legacy(input_path, output_path, rules, image_parts)
     _reset_warnings()
     if suffix == ".pdf":
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
@@ -2560,12 +2587,29 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     return collected_warnings()
 
 
+def _process_legacy(input_path: Path, output_path: Path, rules: list[MaskRule],
+                    image_parts: list[str] | None) -> list[str]:
+    """旧形式: Microsoft Office で新形式に変換してからマスクする。出力は新形式"""
+    import tempfile
+    suffix = input_path.suffix.lower()
+    modern = LEGACY_TO_MODERN[suffix]
+    name, data = as_modern(input_path.name, input_path.read_bytes())
+    if output_path.suffix.lower() != modern:
+        output_path = output_path.with_suffix(modern)
+    with tempfile.TemporaryDirectory() as tmp:
+        converted = Path(tmp) / ("converted" + modern)
+        converted.write_bytes(data)
+        warnings = process_file(converted, output_path, rules, image_parts=image_parts)
+    return [f"旧形式（{suffix}）を Microsoft Office で {modern} に変換してからマスクしました。"
+            f"出力は {modern} 形式です"] + warnings
+
+
 def _process_cli(f: Path, out: Path, rules: list[MaskRule]):
     try:
         process_file(f, out, rules)
-    except UnsupportedFormatError:
+    except UnsupportedFormatError as e:
         # 未マスクの原本を出力先に置かない（フォルダごと社外に渡されると漏れる）
-        print(f"  [SKIP]  非対応形式のため出力しません: {f.name}")
+        print(f"  [SKIP]  処理できないため出力しません: {f.name}（{e}）")
 
 
 # ---------- メイン ----------
@@ -2602,14 +2646,14 @@ def main():
         print(f"フォルダ処理: {len(files)}ファイル → {output_dir}/")
         for f in files:
             rel = f.relative_to(input_path)
-            out = output_dir / rel
+            out = (output_dir / rel).with_suffix(output_suffix(f.name))
             out.parent.mkdir(parents=True, exist_ok=True)
             _process_cli(f, out, rules)
     else:
         if args.output:
             output_path = Path(args.output)
         else:
-            output_path = input_path.parent / (input_path.stem + args.suffix + input_path.suffix)
+            output_path = input_path.parent / (input_path.stem + args.suffix + output_suffix(input_path.name))
         _process_cli(input_path, output_path, rules)
 
     print("完了")

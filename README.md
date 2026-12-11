@@ -4,7 +4,7 @@
 
 ## マスクツール（`tools/mask/`）
 
-客先名・氏名・設備番号等を隠して社外共有用のファイルを作る。PDF・DOCX・XLSX・PPTX・テキストに対応。
+客先名・氏名・設備番号等を隠して社外共有用のファイルを作る。PDF・DOCX・XLSX・PPTX・テキストに対応。旧形式の DOC・XLS・PPT は、Windows で Microsoft Office が入っていれば新形式に変換して処理する（出力は新形式）。
 
 ```
 cd tools/mask

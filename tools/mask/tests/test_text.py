@@ -47,8 +47,8 @@ def test_process_file_refuses_unsupported(tmp_path, rules):
     """非対応形式はコピーせず、例外で知らせる（コピーすると未マスクのファイルが出力に混ざる）"""
     import pytest
     from mask_tool import UnsupportedFormatError, process_file
-    src = tmp_path / "a.ppt"
+    src = tmp_path / "a.odp"
     src.write_bytes(b"dummy")
     with pytest.raises(UnsupportedFormatError):
-        process_file(src, tmp_path / "b.ppt", rules)
-    assert not (tmp_path / "b.ppt").exists()
+        process_file(src, tmp_path / "b.odp", rules)
+    assert not (tmp_path / "b.odp").exists()
