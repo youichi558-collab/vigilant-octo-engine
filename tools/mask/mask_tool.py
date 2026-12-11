@@ -498,6 +498,8 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
     meta = doc.metadata or {}
     texts += [meta[f] for f in _PDF_METADATA_FIELDS
               if isinstance(meta.get(f), str) and meta[f].strip()]
+    # XMP・しおり・注釈も同じ理由で候補の対象にする
+    texts += [text for _, _, text in _iter_pdf_hidden_texts(doc)]
     doc.close()
     return scan_text_candidates("\n".join(texts), extra_patterns)
 
@@ -645,8 +647,20 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
         val = meta.get(field)
         if isinstance(val, str) and val:
             meta_hits += [f"{field}/{h}" for h in _collect_hits(val, literals, gen_pats, regex_rules)]
+    # XMP・しおり（文書単位: page 0）と注釈（そのページ）
+    by_page: dict[int, list[str]] = {}
+    for page_no, kind, text in _iter_pdf_hidden_texts(doc):
+        hits = _collect_hits(text, literals, gen_pats, regex_rules)
+        by_page.setdefault(page_no, []).extend(f"{kind}/{h}" for h in hits)
+    meta_hits += by_page.pop(0, [])
+    for entry in flagged:
+        entry["hits"] = sorted(set(entry["hits"] + by_page.pop(entry["page"], [])))
+    for page_no, hits in by_page.items():
+        if hits:
+            flagged.append({"page": page_no, "hits": sorted(set(hits))})
     if meta_hits:
         flagged.append({"page": 0, "hits": sorted(set(meta_hits))})
+    flagged.sort(key=lambda f: f["page"])
 
     doc.close()
     return flagged
@@ -880,6 +894,106 @@ def _mask_pdf_metadata(doc, rules: list[MaskRule], literal_texts: list[str] | No
     return total
 
 
+# ---- PDFのページ外のテキスト（XMP・しおり・注釈） ----
+# いずれもページ本文ではないため黒塗りでは消えない。ビューアのプロパティ画面・
+# しおりパネル・コメント一覧にそのまま表示される。
+
+# 注釈の文字列を持つキー（info の名前）。content=本文、title=作成者名、subject=件名
+_PDF_ANNOT_FIELDS = ("content", "title", "subject")
+
+
+def _xmp_text(xmp: str) -> str:
+    """XMP(XML)からタグを除いた文字列（検査・候補検出用）"""
+    import html
+    return html.unescape(re.sub(r"<[^>]+>", "\n", xmp or ""))
+
+
+def _iter_pdf_hidden_texts(doc):
+    """ページ外のテキストを (ページ番号(文書単位は0), 種別, 文字列) で列挙する"""
+    try:
+        xmp = doc.get_xml_metadata()
+    except Exception:
+        xmp = ""
+    if xmp and xmp.strip():
+        yield 0, "XMP", _xmp_text(xmp)
+    for entry in doc.get_toc():
+        if entry[1].strip():
+            yield 0, "しおり", entry[1]
+    for i, page in enumerate(doc):
+        for annot in page.annots() or []:
+            info = annot.info or {}
+            for field in _PDF_ANNOT_FIELDS:
+                val = info.get(field)
+                if isinstance(val, str) and val.strip():
+                    yield i + 1, "注釈", val
+            kind, rc = doc.xref_get_key(annot.xref, "RC")
+            if kind == "string" and rc.strip():
+                yield i + 1, "注釈", _xmp_text(rc)
+
+
+def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
+    """注釈（付箋・テキストボックス等の本文・作成者名・件名）にルールを適用する。
+
+    ページの黒塗りより先に呼ぶこと。テキストボックス注釈の文字はページの文字として
+    検索にかかり、黒塗りの範囲に重なった注釈はMuPDFが丸ごと削除してしまうため、
+    先に注釈側の値を消しておく。
+    """
+    total = 0
+    for annot in page.annots() or []:
+        info = annot.info or {}
+        updates = {}
+        for field in _PDF_ANNOT_FIELDS:
+            val = info.get(field)
+            if isinstance(val, str) and val:
+                new_val, n = apply_rules(val, rules)
+                if n:
+                    updates[field] = new_val
+                    total += n
+        # リッチテキスト版の本文(RC)。本文と同じ内容を書式付きで持つため、
+        # 一致した場合は捨てて、マスク後の本文から表示を作り直させる
+        kind, rc = doc.xref_get_key(annot.xref, "RC")
+        rc_hit = kind == "string" and apply_rules(rc, rules)[1] > 0
+        if rc_hit:
+            doc.xref_set_key(annot.xref, "RC", "null")
+            total += 1
+        if updates:
+            annot.set_info(**updates)
+        if updates or rc_hit:
+            # テキストボックス等は見た目(外観ストリーム)に文字を持つので作り直す
+            try:
+                annot.update()
+            except Exception as e:
+                print(f"  警告: 注釈の表示を更新できませんでした (p.{page.number + 1}): {e}")
+    return total
+
+
+def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
+    """XMP・しおりの文字列にルールを適用する（注釈は _mask_pdf_annots）"""
+    import fitz
+    total = 0
+
+    # XMPメタデータ（文書情報とは別に保存され、ビューアによってはこちらを表示する）
+    try:
+        xmp = doc.get_xml_metadata()
+    except Exception:
+        xmp = ""
+    if xmp:
+        new_xmp, n = apply_rules(xmp, rules)
+        if n:
+            doc.set_xml_metadata(new_xmp)
+            total += n
+
+    # しおり（目次）。項目のタイトルだけを書き換え、飛び先・階層はそのまま保つ
+    for entry in doc.get_toc(simple=False):
+        new_title, n = apply_rules(entry[1], rules)
+        xref = entry[3].get("xref") if len(entry) > 3 and isinstance(entry[3], dict) else None
+        if n and xref:
+            doc.xref_set_key(xref, "Title", fitz.get_pdf_str(new_title))
+            total += n
+
+    return total
+
+
 def mask_pdf(
     input_path: Path,
     output_path: Path,
@@ -913,7 +1027,11 @@ def mask_pdf(
             rect = fitz.Rect(r["x0"] * sx, r["y0"] * sy, r["x1"] * sx, r["y1"] * sy)
             region_map.setdefault(pg, []).append(rect)
 
+    hidden_rules = _pdf_metadata_rules(rules, line_texts)
     for i, page in enumerate(doc):
+        # 注釈（黒塗りより先に。理由は _mask_pdf_annots を参照）
+        total += _mask_pdf_annots(doc, page, hidden_rules)
+
         # テキスト黒塗り
         page_text = page.get_text()
         matched_strings: set[str] = set()
@@ -961,6 +1079,9 @@ def mask_pdf(
     # 文書情報（タイトル・作成者等）。ページ上には現れないがビューアの
     # プロパティ画面に出るため、黒塗りしても客先名がここから読めてしまう。
     total += _mask_pdf_metadata(doc, rules, line_texts)
+
+    # XMP・しおり。画面で選んだ候補文字列も完全一致ルールとして使う
+    total += _mask_pdf_hidden_texts(doc, hidden_rules)
 
     doc.save(str(output_path), garbage=4, deflate=True)
     doc.close()

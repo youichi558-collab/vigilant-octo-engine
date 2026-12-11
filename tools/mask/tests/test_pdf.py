@@ -82,7 +82,6 @@ def test_region_on_all_pages(tmp_path, secret_map):
         assert "担当" in doc[0].get_text()  # 範囲外は残る
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: XMPメタデータをマスクしない（文書情報のみ対応）")
 def test_xmp_metadata(tmp_path, rules, secrets, secret_map):
     """XMPメタデータ（文書情報と別に保存され、ビューアによってはこちらを表示する）"""
     src = make_pdf(tmp_path / "in.pdf", secret_map)
@@ -99,7 +98,6 @@ def test_xmp_metadata(tmp_path, rules, secrets, secret_map):
     assert pdf_leaks(out, secrets) == {}
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: しおり（目次）をマスクしない")
 def test_bookmarks(tmp_path, rules, secrets, secret_map):
     """しおり（目次）"""
     src = make_pdf(tmp_path / "in.pdf", secret_map)
@@ -111,7 +109,6 @@ def test_bookmarks(tmp_path, rules, secrets, secret_map):
     assert pdf_leaks(out, secrets) == {}
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: 注釈（付箋コメント・作成者名）をマスクしない")
 def test_annotations(tmp_path, rules, secrets, secret_map):
     """注釈（付箋コメント・作成者名）"""
     src = make_pdf(tmp_path / "in.pdf", secret_map)
@@ -123,3 +120,63 @@ def test_annotations(tmp_path, rules, secrets, secret_map):
     out = tmp_path / "out.pdf"
     mask_pdf(src, out, rules)
     assert pdf_leaks(out, secrets) == {}
+
+
+def _pdf_with_hidden_places(tmp_path, secrets, secret_map):
+    """XMP・しおり・注釈（付箋・テキストボックス）に値を入れたPDF"""
+    src = make_pdf(tmp_path / "in.pdf", secret_map)
+    with fitz.open(str(src)) as doc:
+        doc.set_xml_metadata(
+            '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'<dc:creator><rdf:Seq><rdf:li>{secrets[1]}</rdf:li></rdf:Seq></dc:creator>'
+            f'<dc:title><rdf:Alt><rdf:li xml:lang="x-default">{secrets[0]} 取扱説明書</rdf:li></rdf:Alt></dc:title>'
+            '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>')
+        doc.set_toc([[1, f"{secrets[0]} 向け仕様", 1], [2, f"設備 {secrets[3]}", 2]])
+        note = doc[1].add_text_annot((300, 300), f"{secrets[0]} に確認")
+        note.set_info(title=secrets[1], subject=secrets[3])
+        note.update()
+        box = doc[1].add_freetext_annot(fitz.Rect(72, 400, 400, 440), f"No. {secrets[3]}", fontsize=11)
+        box.set_info(title=secrets[1])
+        box.update()
+        doc.saveIncr()
+    return src
+
+
+def test_hidden_places_with_candidate_texts_only(tmp_path, secrets, secret_map):
+    """画面で候補をチェックしただけ（ルールなし）でもXMP・しおり・注釈まで消える"""
+    src = _pdf_with_hidden_places(tmp_path, secrets, secret_map)
+    out = tmp_path / "out.pdf"
+    mask_pdf(src, out, [], line_texts=secrets)
+    assert pdf_leaks(out, secrets) == {}
+
+
+def test_hidden_places_structure_kept(tmp_path, rules, secrets, secret_map):
+    src = _pdf_with_hidden_places(tmp_path, secrets, secret_map)
+    out = tmp_path / "out.pdf"
+    mask_pdf(src, out, rules)
+    assert pdf_leaks(out, secrets) == {}
+    with fitz.open(str(out)) as doc:
+        assert doc.get_toc() == [[1, "《マスク》 向け仕様", 1], [2, "設備 《マスク》", 2]]
+        annots = list(doc[1].annots())
+        assert len(annots) == 2
+        assert annots[0].info["content"] == "《マスク》 に確認"
+        assert annots[0].info["title"] == "《マスク》"
+        # テキストボックス注釈は消されず、値だけがマスクされる（黒塗りの範囲に重なると
+        # MuPDFが注釈ごと削除するため、注釈を先にマスクしている）
+        assert annots[1].info["content"] == "No. 《マスク》"
+        assert "取扱説明書" in doc.get_xml_metadata()
+
+
+def test_audit_and_scan_see_hidden_places(tmp_path, secrets, secret_map):
+    from mask_tool import audit_pdf, scan_pdf_candidates
+    src = _pdf_with_hidden_places(tmp_path, secrets, secret_map)
+    # 本文・文書情報には無い値だけで確かめるため、別の値を使う
+    flagged = audit_pdf(src, literal_texts=[secrets[1], secrets[3]])
+    where = {(f["page"], h.split("/")[0]) for f in flagged for h in f["hits"]}
+    assert (0, "XMP") in where
+    assert (0, "しおり") in where
+    assert (2, "注釈") in where
+    text_values = {c["value"] for c in scan_pdf_candidates(src.read_bytes())}
+    assert any(secrets[0] in v for v in text_values)
