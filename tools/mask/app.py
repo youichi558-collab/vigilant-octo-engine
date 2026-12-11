@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import MaskRule, UnsupportedFormatError, audit_file, is_supported, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
+from mask_tool import OOXML_MEDIA_PREFIXES, MaskRule, UnsupportedFormatError, audit_file, is_supported, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB
@@ -144,12 +144,12 @@ def scan_candidates():
 
 @app.route("/extract_images", methods=["POST"])
 def extract_images():
-    """ロゴ・写真の一覧を返す。識別子はPDFがxref、XLSXがZIP内のパス。"""
+    """ロゴ・写真の一覧を返す。識別子はPDFがxref、XLSX/PPTXがZIP内のパス。"""
     file = request.files.get("file")
     if not file or not file.filename:
         return jsonify({"images": []})
     raw = file.read()
-    if Path(file.filename).suffix.lower() == ".xlsx":
+    if Path(file.filename).suffix.lower() in (".xlsx", ".pptx"):
         return jsonify({"images": extract_xlsx_images(io.BytesIO(raw))})
     return jsonify({"images": extract_pdf_images(raw)})
 
@@ -164,7 +164,7 @@ def process():
         # 原本を「マスク済み」として返すと、中身が丸ごと残ったファイルが社外に出る
         suffix = Path(file.filename).suffix.lower() or "(拡張子なし)"
         return jsonify({"error": f"このファイル形式（{suffix}）には対応していないため処理できません。"
-                                 "対応形式: PDF・DOCX・XLSX・テキスト"}), 400
+                                 "対応形式: PDF・DOCX・XLSX・PPTX・テキスト"}), 400
 
     config = parse_config(CONFIG_PATH)
 
@@ -196,10 +196,10 @@ def process():
 
     image_xrefs = [int(x) for x in request.form.getlist("img_xref") if x.isdigit()]
 
-    # XLSXの画像はZIP内のパスで指定する。想定外のパートを書き換えないよう、
-    # xl/media/ 配下だけを受け付ける。
+    # XLSX/PPTXの画像はZIP内のパスで指定する。想定外のパートを書き換えないよう、
+    # 画像の置き場所（xl/media/・ppt/media/）だけを受け付ける。
     image_parts = [p for p in request.form.getlist("img_part")
-                   if p.startswith("xl/media/") and ".." not in p]
+                   if p.startswith(OOXML_MEDIA_PREFIXES) and ".." not in p]
 
     try:
         regions = json.loads(request.form.get("regions", "[]"))
@@ -244,7 +244,7 @@ def process():
                      regions if suffix == ".pdf" else None,
                      candidate_texts if suffix == ".pdf" else None,
                      generalize,
-                     image_parts=image_parts if suffix == ".xlsx" else None)
+                     image_parts=image_parts if suffix in (".xlsx", ".pptx") else None)
     except UnsupportedFormatError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

@@ -4,7 +4,7 @@
 
 ## マスクツール（`tools/mask/`）
 
-客先名・氏名・設備番号等を隠して社外共有用のファイルを作る。PDF・DOCX・XLSX・テキストに対応。
+客先名・氏名・設備番号等を隠して社外共有用のファイルを作る。PDF・DOCX・XLSX・PPTX・テキストに対応。
 
 ```
 cd tools/mask
@@ -18,7 +18,7 @@ Windowsは `起動.bat`。
 
 ```
 cd tools/mask
-pip install -r requirements.txt pytest
+pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest
 ```
 

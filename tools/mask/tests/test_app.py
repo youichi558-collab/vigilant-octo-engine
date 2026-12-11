@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from builders import make_docx, make_pdf, make_xlsx
+from builders import make_docx, make_pdf, make_pptx, make_xlsx
 from leak_check import ooxml_leaks, pdf_leaks
 
 
@@ -31,7 +31,7 @@ def audit_of(resp):
     return json.loads(base64.b64decode(resp.headers["X-Mask-Audit"]).decode())
 
 
-@pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_xlsx, "in.xlsx"), (make_pdf, "in.pdf")])
+@pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_xlsx, "in.xlsx"), (make_pptx, "in.pptx"), (make_pdf, "in.pdf")])
 def test_values_entered_in_form(client, tmp_path, secrets, secret_map, maker, name):
     src = maker(tmp_path / name, secret_map)
     resp = post(client, src, {f"val_{i}": s for i, s in enumerate(secrets)})
@@ -43,7 +43,7 @@ def test_values_entered_in_form(client, tmp_path, secrets, secret_map, maker, na
     assert audit_of(resp) == []
 
 
-@pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_pdf, "in.pdf")])
+@pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_pptx, "in.pptx"), (make_pdf, "in.pdf")])
 def test_auto_scan_candidates(client, tmp_path, secrets, secret_map, maker, name):
     src = maker(tmp_path / name, secret_map)
     cands = [{"value": s, "label": "会社名(推定)"} for s in secrets]
@@ -53,6 +53,9 @@ def test_auto_scan_candidates(client, tmp_path, secrets, secret_map, maker, name
     out.write_bytes(resp.data)
     leaks = pdf_leaks(out, secrets) if name.endswith(".pdf") else ooxml_leaks(out, secrets)
     assert leaks == {}
+    if name.endswith(".pptx"):
+        from pptx import Presentation
+        assert Presentation(str(out)).slides[0].shapes.title.text == "《会社名》 御中"
     if name.endswith(".docx"):
         from docx import Document
         text = "\n".join(p.text for p in Document(str(out)).paragraphs)
@@ -94,7 +97,7 @@ def test_pdf_selected_image(client, tmp_path, secrets, secret_map):
     assert pixels == {b"\x00\x00\x00"}
 
 
-@pytest.mark.parametrize("name", ["slides.pptx", "old.doc", "old.xls", "photo.png", "archive.zip"])
+@pytest.mark.parametrize("name", ["old.ppt", "old.doc", "old.xls", "photo.png", "archive.zip"])
 def test_unsupported_format_rejected(client, tmp_path, secrets, name):
     """非対応形式は原本を「マスク済み」として返さない（中身が丸ごと残るため）"""
     src = tmp_path / name
@@ -121,3 +124,18 @@ def test_warnings_returned(client, tmp_path, secrets, secret_map):
     assert resp.status_code == 200
     warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
     assert any("image1.png" in w for w in warnings)
+
+
+def test_pptx_scan_and_images(client, tmp_path, secret_map):
+    """候補検出と画像一覧がPPTXでも動く（画像はZIP内パスで選ぶ）"""
+    src = make_pptx(tmp_path / "in.pptx", secret_map)
+    resp = client.post("/scan_candidates", data={"file": (io.BytesIO(src.read_bytes()), "in.pptx")},
+                       content_type="multipart/form-data")
+    values = [c["value"] for c in resp.get_json()["candidates"]]
+    assert any("山田工業株式会社" in v for v in values)
+    resp = client.post("/extract_images", data={"file": (io.BytesIO(src.read_bytes()), "in.pptx")},
+                       content_type="multipart/form-data")
+    images = resp.get_json()["images"]
+    assert images and all(i["part"].startswith("ppt/media/") for i in images)
+    resp = post(client, src, {"val_0": "山田工業株式会社", "img_part": images[0]["part"]})
+    assert resp.status_code == 200

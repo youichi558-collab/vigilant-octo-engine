@@ -11,7 +11,7 @@
 ## 対象範囲
 
 **開発の主対象はマスクツール（`tools/mask/`）。**
-客先名・氏名・設備番号等を隠して、社外共有用のファイル（PDF・DOCX・XLSX・テキスト）を作るツール。
+客先名・氏名・設備番号等を隠して、社外共有用のファイル（PDF・DOCX・XLSX・PPTX・テキスト）を作るツール。
 
 副次的に、部品カタログの整理（`database/parts_master/index.csv` 等）も維持する。
 カタログ側は現状維持が基本で、指示があったときだけ手を入れる。
@@ -66,7 +66,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
   ヘッダー/フッター・PDFメタデータ等。新しい形式や経路を扱うときは「見えない場所」を必ず洗う
 - **マスクできない場合は黙って通さない。** 非対応の形式・経路は画面で明示する
   （マスクではなく欠落になる場合もそう分かるようにする）
-- **変更したら自動テストを通す。** `cd tools/mask && python -m pytest`。
+- **変更したら自動テストを通す。** `cd tools/mask && pip install -r requirements-dev.txt && python -m pytest`。
   テストはマスク後ファイルのZIP内全パート／PDFの全領域を、ツール自身の検査とは
   独立した方法で調べる（`tests/leak_check.py`）。ツールの検査だけで合否を決めると
   ツールと同じ見落としをテストも共有するため
@@ -113,7 +113,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
 /tools/
   mask/            ← マスクツール（開発の主対象）
     app.py           ← 画面(Flask)
-    mask_tool.py     ← マスク処理本体(PDF/DOCX/XLSX/テキスト)・候補検出・マスク後検査
+    mask_tool.py     ← マスク処理本体(PDF/DOCX/XLSX/PPTX/テキスト)・候補検出・マスク後検査
     mask_config.yaml ← 既定の検出ルール
     templates/index.html
     tests/           ← 自動テスト(pytest)。builders.py=入力ファイル生成、leak_check.py=独立した残存チェック

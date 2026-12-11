@@ -28,12 +28,24 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
     return [s for s in secrets if _norm(s) in stream]
 
 
-def ooxml_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
-    """{パート名: [残っている値]} を返す。空なら漏洩なし"""
+def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[str]]:
+    """{パート名: [残っている値]} を返す。空なら漏洩なし。
+
+    埋め込まれたOffice文書（グラフの元データのExcel等。ZIPの中のZIP）も中まで調べる。
+    """
+    import io
     found = {}
-    with zipfile.ZipFile(path) as z:
+    source = io.BytesIO(path) if isinstance(path, bytes) else path
+    with zipfile.ZipFile(source) as z:
         for name in z.namelist():
             data = z.read(name)
+            if data[:2] == b"PK":
+                try:
+                    for k, v in ooxml_leaks(data, secrets, f"{_prefix}{name}!").items():
+                        found[k] = v
+                    continue
+                except zipfile.BadZipFile:
+                    pass
             if not (name.endswith(".xml") or name.endswith(".rels") or name.endswith(".vml")):
                 # バイナリ（画像等）はUTF-8として読める範囲だけ見る
                 text = data.decode("utf-8", "ignore")
@@ -43,7 +55,7 @@ def ooxml_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', data.decode("utf-8", "replace"))))
             hits = find_in_text(text, secrets)
             if hits:
-                found[name] = hits
+                found[_prefix + name] = hits
     return found
 
 

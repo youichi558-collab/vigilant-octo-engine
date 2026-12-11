@@ -243,6 +243,42 @@ def _mask_ooxml_properties(path: Path, rules: list[MaskRule]) -> int:
     return total
 
 
+# ---- プレビュー画像（docProps/thumbnail.*） ----
+# Office はファイル一覧やエクスプローラーのプレビュー用に、1ページ目（1枚目のスライド）を
+# 描いた画像を保存することがある。本文をマスクしても画像の中の客先名はそのまま見えるため、
+# 常に黒く塗る。塗れない形式（EMF/WMF等）は画像ごと取り除く。
+
+def _blacken_ooxml_thumbnail(path: Path) -> int:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    targets = [n for n in parts if n.lower().startswith("docprops/thumbnail")]
+    if not targets:
+        return 0
+    removed = []
+    for name in targets:
+        blacked = _blacken_image_bytes(parts[name])
+        if blacked is None:
+            del parts[name]
+            removed.append(name)
+        else:
+            parts[name] = blacked
+    if removed and "_rels/.rels" in parts:
+        rels = parts["_rels/.rels"].decode("utf-8")
+        for name in removed:
+            rels = re.sub(r'<Relationship\b[^>]*Target="/?%s"[^>]*/>' % re.escape(name), "", rels)
+        parts["_rels/.rels"] = rels.encode("utf-8")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info in infos:
+            if info.filename in parts:
+                z.writestr(info, parts[info.filename])
+    return len(targets)
+
+
 # ---- OOXML 全パートの最終掃除 ----
 # 個別の処理（本文・表・コメント・図形・プロパティ等）は場所ごとに書いているため、
 # 想定していない場所（リンク先、フィールドコード、名前の定義、入力規則、グラフの
@@ -680,6 +716,9 @@ def scan_file_candidates(filename: str, raw: bytes, extra_patterns: list[dict] |
     elif suffix == ".xlsx":
         import io
         return scan_xlsx_candidates(io.BytesIO(raw), extra_patterns)
+    elif suffix == ".pptx":
+        import io
+        return scan_pptx_candidates(io.BytesIO(raw), extra_patterns)
     elif suffix in TEXT_SUFFIXES or suffix == "":
         return scan_plain_text_candidates(raw, extra_patterns)
     return []
@@ -878,6 +917,9 @@ def audit_file(filename: str, raw: bytes, literal_texts: list[str] | None = None
     elif suffix == ".xlsx":
         import io
         return audit_xlsx(io.BytesIO(raw), literal_texts, regex_rules, generalize)
+    elif suffix == ".pptx":
+        import io
+        return audit_pptx(io.BytesIO(raw), literal_texts, regex_rules, generalize)
     elif suffix in TEXT_SUFFIXES or suffix == "":
         return audit_text_file(raw, literal_texts, regex_rules, generalize)
     return []
@@ -1420,7 +1462,7 @@ def _paragraph_text(p_element) -> str:
     return "".join(n.text or "" for n in _paragraph_text_nodes(p_element))
 
 
-def _replace_in_text_nodes(nodes: list, rules: list[MaskRule]) -> int:
+def _replace_in_text_nodes(nodes: list, rules: list[MaskRule], preserve_space: bool = True) -> int:
     """文字要素の並びを1つの文字列とみなしてルールを適用し、変わった部分だけを書き戻す。
 
     一致した値は「値の先頭がある要素」に1つのラベルとして入れ、後続の要素からは
@@ -1456,8 +1498,10 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule]) -> int:
     for n, t in zip(nodes, texts):
         if (n.text or "") != t:
             n.text = t
-            # 先頭・末尾の空白が消えないようにする
-            n.set(qn("xml:space"), "preserve")
+            # 先頭・末尾の空白が消えないようにする（WordprocessingML の w:t の場合。
+            # DrawingML の a:t は空白をそのまま保つので付けない）
+            if preserve_space:
+                n.set(qn("xml:space"), "preserve")
     return total
 
 
@@ -1622,6 +1666,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
+
+    # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
+    _blacken_ooxml_thumbnail(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     total += _sweep_ooxml_literals(output_path, rules)
@@ -1923,10 +1970,14 @@ def _blacken_image_bytes(data: bytes) -> bytes | None:
         return None
 
 
+# 利用者が選んで塗りつぶせる画像の置き場所（XLSX・PPTX）
+OOXML_MEDIA_PREFIXES = ("xl/media/", "ppt/media/")
+
+
 def _xlsx_media_parts(z) -> list[str]:
-    """ブック内の画像パートのZIP内パスを返す"""
+    """ブック・プレゼン内の画像パートのZIP内パスを返す"""
     return sorted(n for n in z.namelist()
-                  if n.startswith("xl/media/") and not n.endswith("/"))
+                  if n.startswith(OOXML_MEDIA_PREFIXES) and not n.endswith("/"))
 
 
 def extract_xlsx_images(source) -> list[dict]:
@@ -2213,6 +2264,9 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
 
+    # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
+    _blacken_ooxml_thumbnail(output_path)
+
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     total += _sweep_ooxml_literals(output_path, rules)
     return total
@@ -2237,11 +2291,241 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
     return flagged
 
 
+# ---------- PPTX ----------
+# スライドの文字はすべて DrawingML の段落(a:p)にある。スライド本体だけでなく、
+# ノート・スライドマスター/レイアウト（全スライドに出るフッター等）・グラフ・
+# SmartArt も同じ形なので、ppt/ 配下の全XMLパートの段落を同じ方法で処理する。
+# グラフの元データは埋め込みExcel（ppt/embeddings/*.xlsx）にあり、グラフを
+# 編集すると全部見えるため、中身を同じルールで再帰的にマスクする。
+
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _drawingml_paragraph_nodes(p_element) -> list:
+    """DrawingML段落の文字要素(a:t)。a:r と a:fld（日付・スライド番号等）の中にある"""
+    return list(p_element.iter(f"{{{_A_NS}}}t"))
+
+
+def _embedded_office_kind(name: str, data: bytes) -> str | None:
+    """埋め込みパートがOffice文書なら拡張子(.xlsx/.docx/.pptx)を返す"""
+    import io
+    import zipfile
+    if data[:2] != b"PK":
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            names = set(z.namelist())
+    except zipfile.BadZipFile:
+        return None
+    if "xl/workbook.xml" in names:
+        return ".xlsx"
+    if "word/document.xml" in names:
+        return ".docx"
+    if "ppt/presentation.xml" in names:
+        return ".pptx"
+    return None
+
+
+def _mask_embedded(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
+    """埋め込みオブジェクトをマスクする。Office文書は再帰的に、それ以外は空にして警告"""
+    import tempfile
+    kind = _embedded_office_kind(name, data)
+    if kind:
+        tmp = Path(tempfile.mkdtemp())
+        src, dst = tmp / ("in" + kind), tmp / ("out" + kind)
+        src.write_bytes(data)
+        try:
+            func = {".xlsx": mask_xlsx, ".docx": mask_docx, ".pptx": mask_pptx}[kind]
+            n = func(src, dst, rules)
+            return dst.read_bytes(), n
+        except Exception as e:
+            _warn(f"埋め込み文書をマスクできなかったため空にしました: {name} ({e})")
+            return b"", 0
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    _warn(f"埋め込みオブジェクトは中身をマスクできないため空にしました: {name}。"
+          "表示用の画像が残る場合は画像の黒塗りで選んでください")
+    return b"", 0
+
+
+_PPTX_AV_SUFFIXES = (".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpg", ".mpeg",
+                     ".mp3", ".m4a", ".wav", ".wma", ".aac")
+
+
+def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
+              image_parts: list[str] | None = None) -> int:
+    import zipfile
+    from lxml import etree
+
+    with zipfile.ZipFile(input_path) as z:
+        infos = z.infolist()
+        parts = {i.filename: z.read(i.filename) for i in infos}
+
+    total = 0
+    for name in list(parts):
+        data = parts[name]
+        if name.startswith("ppt/embeddings/"):
+            if data:
+                parts[name], n = _mask_embedded(name, data, rules)
+                total += n
+            continue
+        if not (name.startswith("ppt/") and name.endswith(".xml")) or "/_rels/" in name:
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            continue
+        n = 0
+        for p in root.iter(f"{{{_A_NS}}}p"):
+            nodes = _drawingml_paragraph_nodes(p)
+            if nodes:
+                n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
+        if n:
+            parts[name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            total += n
+
+    with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info in infos:
+            z.writestr(info, parts[info.filename])
+
+    # 選択された画像を塗りつぶす
+    blacked, failed = _blacken_xlsx_images(output_path, image_parts)
+    total += blacked
+    for part in failed:
+        _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
+
+    # 動画・音声は中身（映像・話し声）をマスクできない。残ることを知らせる
+    for name in parts:
+        if name.startswith("ppt/media/") and name.lower().endswith(_PPTX_AV_SUFFIXES):
+            _warn(f"動画・音声はマスクできないためそのまま残っています: {name}。"
+                  "内容を確認し、必要なら元ファイルで削除してください")
+
+    # コメント（旧形式 p:text）・コメント作成者・その他は全パートの掃除で消える
+    total += _mask_ooxml_properties(output_path, rules)
+    _blacken_ooxml_thumbnail(output_path)
+    total += _sweep_ooxml_literals(output_path, rules)
+    return total
+
+
+def _pptx_slide_order(z) -> list[str]:
+    """スライドのパートを表示順で返す（presentation.xml の並び）"""
+    names = set(z.namelist())
+    rels = _parse_rels(_read_part(z, "ppt/_rels/presentation.xml.rels") or "")
+    pres = _read_part(z, "ppt/presentation.xml") or ""
+    order = []
+    for rid in re.findall(r'<p:sldId\b[^>]*\br:id="([^"]+)"', pres):
+        if rid in rels:
+            part = _resolve_part("ppt/presentation.xml", rels[rid][1])
+            if part in names:
+                order.append(part)
+    if not order:
+        order = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                       key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[1]).group(1)))
+    return order
+
+
+def _iter_pptx_texts(source):
+    """PPTXの全テキストを (場所の説明, 文字列) で列挙する（検査・候補検出用）"""
+    import io
+    import zipfile
+    from lxml import etree
+    if hasattr(source, "seek"):
+        source.seek(0)
+    try:
+        z = zipfile.ZipFile(source)
+    except (zipfile.BadZipFile, OSError):
+        return
+    with z:
+        names = z.namelist()
+        labels = {}
+        for i, slide in enumerate(_pptx_slide_order(z), 1):
+            labels[slide] = f"スライド{i}"
+            rels = _parse_rels(_read_part(z, _rels_path_of(slide)) or "")
+            for _, (rtype, target) in rels.items():
+                part = _resolve_part(slide, target)
+                if rtype.endswith("/notesSlide"):
+                    labels[part] = f"ノート{i}"
+                elif rtype.endswith("/chart"):
+                    labels[part] = f"スライド{i} グラフ"
+                elif rtype.endswith("/comments"):
+                    labels[part] = f"スライド{i} コメント"
+
+        def label_of(name):
+            if name in labels:
+                return labels[name]
+            if "/comments/" in name or "comment" in name.lower():
+                return f"コメント({name})"
+            if "slideMaster" in name or "slideLayout" in name:
+                return f"マスター・レイアウト({name})"
+            return f"内部データ({name})"
+
+        ordered = [n for n in labels if n in names] + sorted(n for n in names if n not in labels)
+        for name in ordered:
+            data = z.read(name)
+            if name.startswith("ppt/embeddings/"):
+                kind = _embedded_office_kind(name, data)
+                inner = {".xlsx": lambda b: ((f"{s}!{c}", v) for s, c, v, _ in _iter_xlsx_all_texts(b)),
+                         ".docx": _iter_docx_texts, ".pptx": _iter_pptx_texts}.get(kind)
+                if inner:
+                    for where, text in inner(io.BytesIO(data)):
+                        yield f"埋め込み({name.rsplit('/', 1)[-1]}) {where}", text
+                continue
+            if not (name.startswith("ppt/") and name.endswith(".xml")) or "/_rels/" in name:
+                continue
+            try:
+                root = etree.fromstring(data)
+            except etree.XMLSyntaxError:
+                continue
+            where = label_of(name)
+            for k, p in enumerate(root.iter(f"{{{_A_NS}}}p"), 1):
+                text = "".join(t.text or "" for t in _drawingml_paragraph_nodes(p))
+                if text.strip():
+                    yield f"{where} 段落{k}", text
+            # 旧形式コメントの本文と、コメント作成者
+            for el in root.iter(f"{{{_P_NS}}}text"):
+                if (el.text or "").strip():
+                    yield where, el.text
+            for el in root.iter():
+                if _local_name(el.tag) in ("cmAuthor", "author"):
+                    for key in ("name", "initials", "userId"):
+                        val = el.get(key)
+                        if val and val.strip():
+                            yield "コメント作成者", val
+            # グラフの系列名・項目名のキャッシュ（c:v）
+            for el in root.iter("{http://schemas.openxmlformats.org/drawingml/2006/chart}v"):
+                if (el.text or "").strip():
+                    yield f"{where} データ", el.text
+    yield from _iter_ooxml_property_texts(source)
+
+
+def extract_pptx_text(source) -> str:
+    return "\n".join(text for _, text in _iter_pptx_texts(source))
+
+
+def scan_pptx_candidates(source, extra_patterns: list[dict] | None = None) -> list[dict]:
+    return scan_text_candidates(extract_pptx_text(source), extra_patterns)
+
+
+def audit_pptx(source, literal_texts: list[str] | None = None,
+               regex_rules: list[MaskRule] | None = None,
+               generalize: bool = False) -> list[dict]:
+    literals, gen_pats = _build_audit_matchers(literal_texts, generalize)
+    flagged = []
+    for where, text in _iter_pptx_texts(source):
+        hits = _collect_hits(text, literals, gen_pats, regex_rules)
+        if hits:
+            flagged.append({"location": where, "hits": sorted(set(hits))})
+    flagged += _audit_ooxml_parts(source, literals, gen_pats)
+    return flagged
+
+
 # ---------- ディスパッチ ----------
 
 TEXT_SUFFIXES = {".txt", ".md", ".csv", ".log", ".ini", ".json", ".xml", ".html", ".htm"}
 
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx"} | TEXT_SUFFIXES
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".pptx"} | TEXT_SUFFIXES
 
 
 def is_supported(filename: str) -> bool:
@@ -2256,7 +2540,7 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     if not is_supported(input_path.name):
         raise UnsupportedFormatError(
             f"このファイル形式（{suffix}）には対応していないため処理できません。"
-            "対応形式: PDF・DOCX・XLSX・テキスト")
+            "対応形式: PDF・DOCX・XLSX・PPTX・テキスト")
     _reset_warnings()
     if suffix == ".pdf":
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
@@ -2267,6 +2551,9 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     elif suffix == ".xlsx":
         count = mask_xlsx(input_path, output_path, rules, image_parts)
         print(f"  [XLSX]  {count:4d}箇所 ラベル置換 → {output_path.name}")
+    elif suffix == ".pptx":
+        count = mask_pptx(input_path, output_path, rules, image_parts)
+        print(f"  [PPTX]  {count:4d}箇所 ラベル置換 → {output_path.name}")
     else:
         count = mask_text_file(input_path, output_path, rules)
         print(f"  [TEXT]  {count:4d}箇所 ラベル置換 → {output_path.name}")

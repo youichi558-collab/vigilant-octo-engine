@@ -201,3 +201,87 @@ def add_custom_props(path: Path, text: str):
         },
         add={"docProps/custom.xml": CUSTOM_PROPS_XML.format(text=text)},
     )
+
+
+# ---------- PPTX ----------
+
+LEGACY_COMMENT_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+    '<p:cm authorId="0" dt="2026-01-01T00:00:00.000" idx="1"><p:pos x="10" y="10"/>'
+    '<p:text>{text}</p:text></p:cm></p:cmLst>'
+)
+COMMENT_AUTHORS_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+    '<p:cmAuthor id="0" name="{name}" initials="SI" lastIdx="1" clrIdx="0"/></p:cmAuthorLst>'
+)
+
+
+def make_pptx(path: Path, secrets: dict, with_comment: bool = True) -> Path:
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches, Pt
+
+    c, p, t, e = secrets["company"], secrets["person"], secrets["phone"], secrets["equip"]
+    prs = Presentation()
+    prs.core_properties.author = p
+    prs.core_properties.title = f"{c} 提案書"
+    prs.core_properties.last_modified_by = p
+
+    # 1枚目: タイトル（run分割・書式付き）とサブタイトル
+    s1 = prs.slides.add_slide(prs.slide_layouts[0])
+    s1.shapes.title.text = f"{c} 御中"
+    para = s1.placeholders[1].text_frame.paragraphs[0]
+    r0 = para.add_run()
+    r0.text = "担当 "
+    r1 = para.add_run()
+    r1.text = p[:1]
+    r1.font.bold = True
+    r2 = para.add_run()
+    r2.text = p[1:] + " 様"
+    s1.notes_slide.notes_text_frame.text = f"{c} の {p} さんに説明する"
+
+    # 2枚目: 表・グループ図形・画像・グラフ
+    s2 = prs.slides.add_slide(prs.slide_layouts[6])
+    table = s2.shapes.add_table(2, 2, Inches(0.5), Inches(0.5), Inches(4), Inches(1)).table
+    table.cell(0, 0).text = "電話"
+    table.cell(0, 1).text = t
+    group = s2.shapes.add_group_shape()
+    box = group.shapes.add_textbox(Inches(5), Inches(0.5), Inches(3), Inches(0.5))
+    box.text_frame.text = f"設備 {e}"
+    s2.shapes.add_picture(io.BytesIO(png_bytes()), Inches(5), Inches(1.5))
+    data = CategoryChartData()
+    data.categories = [c, "他社"]
+    data.add_series(f"{c} 実績", (10, 20))
+    s2.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(0.5), Inches(2), Inches(5), Inches(3), data)
+
+    # スライドマスターのフッター（全スライドに出る）
+    from pptx.enum.shapes import PP_PLACEHOLDER
+    footer = [ph for ph in prs.slide_master.placeholders
+              if ph.placeholder_format.type == PP_PLACEHOLDER.FOOTER][0]
+    footer.text_frame.text = f"{c} 社外秘"
+    prs.save(str(path))
+
+    if with_comment:
+        rewrite_zip(
+            path,
+            {
+                "ppt/slides/_rels/slide1.xml.rels": lambda x: x.replace(
+                    "</Relationships>",
+                    '<Relationship Id="rIdCm" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/></Relationships>'),
+                "ppt/_rels/presentation.xml.rels": lambda x: x.replace(
+                    "</Relationships>",
+                    '<Relationship Id="rIdCa" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentAuthors" Target="commentAuthors.xml"/></Relationships>'),
+                "[Content_Types].xml": lambda x: x.replace(
+                    "</Types>",
+                    '<Override PartName="/ppt/comments/comment1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.comments+xml"/>'
+                    '<Override PartName="/ppt/commentAuthors.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"/></Types>'),
+            },
+            add={
+                "ppt/comments/comment1.xml": LEGACY_COMMENT_XML.format(text=f"{c} に確認"),
+                "ppt/commentAuthors.xml": COMMENT_AUTHORS_XML.format(name=p),
+            },
+        )
+    return path

@@ -416,7 +416,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v14 (2026-12-11)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v15 (2026-12-11)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -485,11 +485,11 @@
 
     <div class="drop-zone" id="dropZone">
       <input type="file" name="file" id="fileInput"
-             accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.html"
+             accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.html"
              onchange="onFileSelect(this)">
       <div class="drop-icon">📄</div>
       <div class="drop-text">ファイルをドロップ、またはクリックして選択</div>
-      <div class="drop-sub">対応形式: PDF（黒塗り）・DOCX・XLSX・TXT・MD・CSV</div>
+      <div class="drop-sub">対応形式: PDF（黒塗り）・DOCX・XLSX・PPTX・TXT・MD・CSV</div>
     </div>
 
     <div class="selected-file" id="selectedFile">
@@ -497,7 +497,7 @@
       <span id="selectedFileName"></span>
     </div>
 
-    <!-- 自動検出候補パネル（全形式共通: PDF/DOCX/XLSX/TXT等） -->
+    <!-- 自動検出候補パネル（全形式共通: PDF/DOCX/XLSX/PPTX/TXT等） -->
     <div id="autoScanPanel" style="display:none; margin-bottom:12px;">
       <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
         <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
@@ -544,7 +544,7 @@
       <div id="regionTagList" style="margin-top:4px; min-height:24px;"></div>
     </div>
 
-    <!-- 画像選択パネル（PDF・XLSXで表示） -->
+    <!-- 画像選択パネル（PDF・XLSX・PPTXで表示） -->
     <div id="imagePanel" style="display:none;">
       <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
         <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
@@ -592,7 +592,7 @@
       • 左の「置き換えリスト」に客先名・設備番号など<b>実際の値</b>を入力してください<br>
       • 入力しない項目はスキップされます（空欄OK）<br>
       • 自動検出パターンは不要なものをOFFにできます<br>
-      • <b>PDF</b> は黒塗り、<b>DOCX/XLSX/TXT/MD</b> は《》ラベルに置換されます
+      • <b>PDF</b> は黒塗り、<b>DOCX/XLSX/PPTX/TXT/MD</b> は《》ラベルに置換されます
     </div>
 
   </div>
@@ -1057,10 +1057,11 @@ function onFileSelect(input) {
   const pagePreviewList    = document.getElementById('pagePreviewList');
   pagePreviewPanel.style.display = isPdf ? 'block' : 'none';
 
-  // 画像パネル（PDFとXLSX。ロゴ・写真は文字ではないため置換では消えない）
-  const isXlsx = file && file.name.toLowerCase().endsWith('.xlsx');
-  document.getElementById('imagePanel').style.display = (isPdf || isXlsx) ? 'block' : 'none';
-  if (isPdf || isXlsx) loadImages(file);
+  // 画像パネル（PDF・XLSX・PPTX。ロゴ・写真は文字ではないため置換では消えない）
+  const lowerName = file ? file.name.toLowerCase() : '';
+  const isOoxmlWithImages = lowerName.endsWith('.xlsx') || lowerName.endsWith('.pptx');
+  document.getElementById('imagePanel').style.display = (isPdf || isOoxmlWithImages) ? 'block' : 'none';
+  if (isPdf || isOoxmlWithImages) loadImages(file);
 
   if (!isPdf) return;
 
@@ -1074,7 +1075,7 @@ function onFileSelect(input) {
 }
 
 // --- 画像抽出（非同期） ---
-// 識別子は形式で異なる（PDFはxref、XLSXはZIP内のパス）。実行時は
+// 識別子は形式で異なる（PDFはxref、XLSX/PPTXはZIP内のパス）。実行時は
 // data-xref / data-part のどちらが入っているかで送信先の項目名を切り替える。
 async function loadImages(file) {
   const imageGrid    = document.getElementById('imageGrid');
@@ -1171,7 +1172,7 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
 
   try {
     const formData = new FormData(this);
-    // 選択された画像を追加（PDFはxref、XLSXはZIP内のパスで指定する）
+    // 選択された画像を追加（PDFはxref、XLSX/PPTXはZIP内のパスで指定する）
     document.querySelectorAll('#imageGrid [data-selected="1"]').forEach(el => {
       if (el.dataset.part !== undefined) formData.append('img_part', el.dataset.part);
       else formData.append('img_xref', el.dataset.xref);
