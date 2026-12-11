@@ -165,7 +165,7 @@ def extract_images():
         filename, raw = as_modern(file.filename, raw)
     except UnsupportedFormatError as e:
         return jsonify({"images": [], "error": str(e)})
-    if Path(filename).suffix.lower() in (".xlsx", ".pptx"):
+    if Path(filename).suffix.lower() in (".xlsx", ".pptx", ".docx"):
         return jsonify({"images": extract_xlsx_images(io.BytesIO(raw))})
     return jsonify({"images": extract_pdf_images(raw)})
 
@@ -263,7 +263,7 @@ def process():
                      regions if (suffix == ".pdf" or is_image) else None,
                      candidate_texts if suffix == ".pdf" else None,
                      generalize,
-                     image_parts=image_parts if out_suffix in (".xlsx", ".pptx") else None)
+                     image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None)
     except UnsupportedFormatError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

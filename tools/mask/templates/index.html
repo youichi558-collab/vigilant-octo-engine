@@ -416,7 +416,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v17 (2026-12-11)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v18 (2026-12-11)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -1089,10 +1089,10 @@ function onFileSelect(input) {
   document.getElementById('previewTitle').textContent = isImage
     ? '黒塗りする範囲をドラッグで囲む' : 'ロゴ・範囲を直接指定（ドラッグで選択）';
 
-  // 画像パネル（PDF・XLSX・PPTX。ロゴ・写真は文字ではないため置換では消えない）
+  // 画像パネル（PDF・DOCX・XLSX・PPTX。ロゴ・写真は文字ではないため置換では消えない）
   const lowerName = file ? file.name.toLowerCase() : '';
-  // 旧形式の .xls/.ppt は新形式に変換した結果の画像を選ぶ
-  const isOoxmlWithImages = ['.xlsx', '.pptx', '.xls', '.ppt'].some(ext => lowerName.endsWith(ext));
+  // 旧形式の .doc/.xls/.ppt は新形式に変換した結果の画像を選ぶ
+  const isOoxmlWithImages = ['.xlsx', '.pptx', '.docx', '.xls', '.ppt', '.doc'].some(ext => lowerName.endsWith(ext));
   document.getElementById('imagePanel').style.display = (isPdf || isOoxmlWithImages) ? 'block' : 'none';
   if (isPdf || isOoxmlWithImages) loadImages(file);
 
@@ -1147,10 +1147,21 @@ async function loadImages(file) {
       // 塗りつぶせない形式（EMF/WMF等）は選んでも消えないので、選択させない
       const maskable = img.maskable !== false;
 
-      const thumb = document.createElement('img');
-      thumb.src = img.thumbnail;
-      thumb.style.cssText = 'display:block;max-width:100px;max-height:100px;border-radius:3px;';
-      thumb.title = maskable
+      // SVG・EMF 等は縮小画像を作れないので、形式名の枠を出す
+      let thumb;
+      if (img.thumbnail) {
+        thumb = document.createElement('img');
+        thumb.src = img.thumbnail;
+        thumb.style.cssText = 'display:block;max-width:100px;max-height:100px;border-radius:3px;';
+      } else {
+        thumb = document.createElement('div');
+        thumb.style.cssText = 'width:80px;height:60px;display:flex;align-items:center;justify-content:center;background:#f0f0f4;border-radius:3px;font-size:11px;color:#555;text-align:center;';
+        thumb.textContent = (img.format || '画像') + '\n' + (img.part || '').split('/').pop();
+        thumb.style.whiteSpace = 'pre-line';
+      }
+      thumb.title = img.format === 'SVG'
+        ? 'SVG画像（代替のPNGがあれば一緒に塗ります）'
+        : maskable
         ? `${img.width}×${img.height}px`
         : `${img.width}×${img.height}px ／ この形式は塗りつぶせません`;
       const badge = document.createElement('div');

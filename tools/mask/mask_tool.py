@@ -1625,7 +1625,8 @@ def _process_paragraphs(paragraphs, rules: list[MaskRule]) -> int:
     return count
 
 
-def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int:
+def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
+              image_parts: list[str] | None = None) -> int:
     try:
         from docx import Document
     except ImportError:
@@ -1664,6 +1665,12 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int
     total += _process_paragraphs(_docx_textbox_paragraphs(doc), rules)
 
     doc.save(str(output_path))
+
+    # 選択されたロゴ・写真（word/media/）を塗りつぶす
+    blacked, failed = _blacken_xlsx_images(output_path, image_parts)
+    total += blacked
+    for part in failed:
+        _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
 
     # 校閲コメント・脚注・文末脚注と作成者名（コメント・変更履歴・共同編集者一覧）
     total += _mask_docx_parts(output_path, rules)
@@ -1954,6 +1961,8 @@ def _blacken_image_bytes(data: bytes) -> bytes | None:
     そのまま通る。形式を読み書きできない場合(EMF/WMF等のベクタ形式)は
     None を返し、呼び出し側で「塗れなかった」ものとして扱う。
     """
+    if _looks_like_svg(data):
+        return _black_svg(data)
     try:
         from PIL import Image
     except ImportError:
@@ -1974,8 +1983,88 @@ def _blacken_image_bytes(data: bytes) -> bytes | None:
         return None
 
 
-# 利用者が選んで塗りつぶせる画像の置き場所（XLSX・PPTX）
-OOXML_MEDIA_PREFIXES = ("xl/media/", "ppt/media/")
+def _looks_like_svg(data: bytes) -> bool:
+    head = data[:2048].lstrip().lower()
+    return head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
+
+
+def _black_svg(data: bytes) -> bytes | None:
+    """SVG を同じ大きさ（width/height/viewBox）の真っ黒な四角だけの SVG に差し替える。
+    元の図形・文字は一切引き継がない"""
+    m = re.search(rb"<svg\b[^>]*>", data, re.I)
+    if not m:
+        return None
+    tag = m.group(0).decode("utf-8", "replace")
+    keep = []
+    for name in ("width", "height", "viewBox"):
+        a = re.search(r"\s" + name + r"\s*=\s*(\"([^\"]*)\"|'([^']*)')", tag)
+        if a:
+            value = a.group(2) if a.group(2) is not None else a.group(3)
+            if re.fullmatch(r"[0-9.\s%a-zA-Z,+-]*", value):  # 寸法以外の文字は持ち込まない
+                keep.append(f'{name}="{value}"')
+    vb = re.search(r'viewBox="([^"]*)"', " ".join(keep))
+    if vb:
+        nums = vb.group(1).replace(",", " ").split()
+        rect = (f'<rect x="{nums[0]}" y="{nums[1]}" width="{nums[2]}" height="{nums[3]}" fill="#000000"/>'
+                if len(nums) == 4 else '<rect width="100%" height="100%" fill="#000000"/>')
+    else:
+        rect = '<rect width="100%" height="100%" fill="#000000"/>'
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" {" ".join(keep)}>{rect}</svg>').encode("utf-8")
+
+
+# 利用者が選んで塗りつぶせる画像の置き場所（XLSX・PPTX・DOCX）
+OOXML_MEDIA_PREFIXES = ("xl/media/", "ppt/media/", "word/media/")
+
+
+def _ooxml_rel_targets(z, part: str) -> dict[str, str]:
+    """パートの関連付け（rId → ZIP内パス）"""
+    import posixpath
+    from lxml import etree
+    d, base = posixpath.split(part)
+    rels_name = posixpath.join(d, "_rels", base + ".rels")
+    try:
+        root = etree.fromstring(z.read(rels_name))
+    except (KeyError, etree.XMLSyntaxError):
+        return {}
+    out = {}
+    for rel in root:
+        if rel.get("TargetMode") == "External":
+            continue
+        target = rel.get("Target") or ""
+        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(d, target))
+        out[rel.get("Id")] = path
+    return out
+
+
+def _ooxml_svg_pairs(z) -> dict[str, set[str]]:
+    """SVG本体とPNG代替画像の組（Office 365 が SVG を貼ると両方を持ち、新しい Office は
+    SVG を、古い Office は PNG を表示する）。片方だけ塗るともう片方が見えてしまう"""
+    from lxml import etree
+    pairs: dict[str, set[str]] = {}
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    for name in z.namelist():
+        if not name.endswith(".xml") or "/_rels/" in name:
+            continue
+        data = z.read(name)
+        if b"svgBlip" not in data:
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            continue
+        rels = None
+        for blip in root.iter(f"{{{_A_NS}}}blip"):
+            svgs = [e for e in blip.iter() if isinstance(e.tag, str) and e.tag.endswith("}svgBlip")]
+            if not svgs:
+                continue
+            if rels is None:
+                rels = _ooxml_rel_targets(z, name)
+            group = {rels.get(blip.get(f"{{{r_ns}}}embed"))}
+            group |= {rels.get(e.get(f"{{{r_ns}}}embed")) for e in svgs}
+            group.discard(None)
+            for member in group:
+                pairs.setdefault(member, set()).update(group - {member})
+    return pairs
 
 
 def _xlsx_media_parts(z) -> list[str]:
@@ -2008,6 +2097,12 @@ def extract_xlsx_images(source) -> list[dict]:
                 data = z.read(part)
                 entry = {"part": part, "width": 0, "height": 0,
                          "thumbnail": "", "maskable": False}
+                if _looks_like_svg(data):
+                    # SVG は Pillow で描けないので、塗れることだけ示す（画面では枠だけ出る）
+                    entry["maskable"] = _black_svg(data) is not None
+                    entry["format"] = "SVG"
+                    result.append(entry)
+                    continue
                 try:
                     with Image.open(io.BytesIO(data)) as im:
                         entry["width"], entry["height"] = im.size
@@ -2036,8 +2131,12 @@ def _blacken_xlsx_images(output_path: Path, image_parts: list[str]) -> tuple[int
         with zipfile.ZipFile(output_path) as z:
             order = [info.filename for info in z.infolist()]
             parts = {name: z.read(name) for name in order}
+            pairs = _ooxml_svg_pairs(z)
     except (zipfile.BadZipFile, OSError):
         return 0, []
+    # SVG本体とPNG代替画像は、どちらを選んでも両方塗る
+    for t in list(targets):
+        targets |= pairs.get(t, set())
 
     count = 0
     failed = []
@@ -2579,7 +2678,7 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
         print(f"  [PDF ]  {count:4d}箇所 黒塗り  → {output_path.name}")
     elif suffix == ".docx":
-        count = mask_docx(input_path, output_path, rules)
+        count = mask_docx(input_path, output_path, rules, image_parts)
         print(f"  [DOCX]  {count:4d}箇所 ラベル置換 → {output_path.name}")
     elif suffix == ".xlsx":
         count = mask_xlsx(input_path, output_path, rules, image_parts)
