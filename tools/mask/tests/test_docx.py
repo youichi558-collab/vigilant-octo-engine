@@ -1,5 +1,6 @@
 """DOCX: 本文以外（表・ヘッダー・テキストボックス・文書プロパティ）も含めて残らないこと"""
 import io
+import zipfile
 
 import pytest
 from docx import Document
@@ -51,7 +52,6 @@ def test_hyperlink_text(tmp_path, rules, secrets):
     assert "連絡先 《マスク》 まで" in text, f"文字順が崩れている: {text!r}"
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: 校閲コメント word/comments.xml をマスクしない")
 def test_comments(tmp_path, rules, secrets):
     """校閲コメント（word/comments.xml）"""
     doc = Document()
@@ -62,6 +62,60 @@ def test_comments(tmp_path, rules, secrets):
     out = tmp_path / "out.docx"
     mask_docx(path, out, rules)
     assert ooxml_leaks(out, secrets) == {}
+    comment = list(Document(str(out)).comments)[0]
+    assert comment.author == "《マスク》"
+    assert [p.text for p in comment.paragraphs] == ["《マスク》 さんに確認"]
+
+
+PEOPLE_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">'
+    '<w15:person w15:author="{name}"><w15:presenceInfo w15:providerId="None" w15:userId="{name}"/>'
+    '</w15:person></w15:people>'
+)
+
+
+def test_author_names_everywhere(tmp_path, rules, secrets):
+    """作成者名: コメント・変更履歴の w:author と、共同編集者一覧 word/people.xml"""
+    doc = Document()
+    para = doc.add_paragraph("確認事項")
+    doc.add_comment(para.runs, text="要確認", author=secrets[1], initials="SI")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    ins = (f'<w:p><w:ins w:id="9" w:author="{secrets[1]}" w:date="2026-01-01T00:00:00Z">'
+           '<w:r><w:t>追記</w:t></w:r></w:ins></w:p>')
+    rewrite_zip(path, {"word/document.xml": lambda x: x.replace("<w:sectPr", ins + "<w:sectPr", 1)},
+                add={"word/people.xml": PEOPLE_XML.format(name=secrets[1])})
+    out = tmp_path / "out.docx"
+    mask_docx(path, out, rules)
+    assert ooxml_leaks(out, secrets) == {}
+    with zipfile.ZipFile(out) as z:
+        assert z.read("word/document.xml").decode().count('w:author="《マスク》"') == 1
+
+
+def test_no_comments_part_added(tmp_path, rules, secret_map):
+    """コメントの無い文書にコメント用パートを作らない"""
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    out = tmp_path / "out.docx"
+    mask_docx(src, out, rules)
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(out) as b:
+        assert ("word/comments.xml" in a.namelist()) == ("word/comments.xml" in b.namelist())
+
+
+def test_audit_sees_comments_and_authors(tmp_path, secrets):
+    from mask_tool import audit_docx, extract_docx_text
+    doc = Document()
+    para = doc.add_paragraph("確認事項")
+    doc.add_comment(para.runs, text=f"{secrets[0]} に確認", author=secrets[1], initials="SI")
+    path = tmp_path / "in.docx"
+    doc.save(str(path))
+    flagged = audit_docx(str(path), secrets)
+    found = " ".join(h for f in flagged for h in f["hits"])
+    assert secrets[0] in found and secrets[1] in found
+    assert any("コメント" in f["location"] for f in flagged)
+    # 自動検出候補の元になる抽出テキストにも入る
+    text = extract_docx_text(str(path))
+    assert secrets[0] in text and secrets[1] in text
 
 
 @pytest.mark.xfail(strict=True, reason="未対応: 脚注・文末脚注 word/footnotes.xml 等をマスクしない")

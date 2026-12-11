@@ -1041,6 +1041,8 @@ def _iter_docx_texts(source):
 
     yield from paragraphs_of("テキストボックス", _docx_textbox_paragraphs(doc))
 
+    yield from _iter_docx_part_texts(source)
+
     yield from _iter_ooxml_property_texts(source)
 
 
@@ -1121,6 +1123,107 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule]) -> int:
     return total
 
 
+# ---- 校閲コメント・作成者名（ZIP内のパートを直接扱う） ----
+# コメントは word/comments.xml にあり、本文・表・ヘッダーのどこにも現れない。
+# python-docx の doc.comments はコメントの無い文書にも空のパートを作ってしまうため使わない。
+_DOCX_COMMENT_PARTS = ("word/comments.xml",)
+
+# 作成者名を持つ属性（名前空間を除いた名前）。コメントと変更履歴の w:author / w:initials、
+# 共同編集者一覧 word/people.xml の w15:author と w15:userId（メールアドレスのことがある）。
+_DOCX_PERSON_ATTRS = ("author", "initials", "userId")
+
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def _docx_xml_parts(names) -> list[str]:
+    return [n for n in names if n.startswith("word/") and n.endswith(".xml") and "/_rels/" not in n]
+
+
+def _local_name(name: str) -> str:
+    return name.rsplit("}", 1)[-1]
+
+
+def _iter_docx_part_texts(source):
+    """コメント本文と作成者名を (場所の説明, 文字列) で列挙する（検査・候補検出用）"""
+    import zipfile
+    from lxml import etree
+    if hasattr(source, "seek"):
+        source.seek(0)
+    try:
+        with zipfile.ZipFile(source) as z:
+            names = z.namelist()
+            for part in _DOCX_COMMENT_PARTS:
+                if part not in names:
+                    continue
+                root = etree.fromstring(z.read(part))
+                for c in root.iter(f"{{{_W_NS}}}comment"):
+                    cid = c.get(f"{{{_W_NS}}}id", "?")
+                    for i, p in enumerate(c.iter(f"{{{_W_NS}}}p"), 1):
+                        text = _paragraph_text(p)
+                        if text.strip():
+                            yield f"コメント{cid} 段落{i}", text
+            for part in _docx_xml_parts(names):
+                try:
+                    root = etree.fromstring(z.read(part))
+                except etree.XMLSyntaxError:
+                    continue
+                seen = set()
+                for el in root.iter():
+                    for key, val in el.attrib.items():
+                        if _local_name(key) in _DOCX_PERSON_ATTRS and val.strip() and val not in seen:
+                            seen.add(val)
+                            yield f"作成者名({part.split('/')[-1]})", val
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return
+
+
+def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
+    """保存済みDOCXのコメント本文と、全パートの作成者名の属性をマスクする"""
+    import zipfile
+    from lxml import etree
+    try:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, z.read(info.filename)) for info in z.infolist()]
+    except (zipfile.BadZipFile, OSError):
+        return 0
+
+    targets = set(_docx_xml_parts([info.filename for info, _ in items]))
+    total = 0
+    changed = False
+    new_items = []
+    for info, data in items:
+        if info.filename in targets:
+            try:
+                root = etree.fromstring(data)
+            except etree.XMLSyntaxError:
+                new_items.append((info, data))
+                continue
+            n = 0
+            if info.filename in _DOCX_COMMENT_PARTS:
+                for p in root.iter(f"{{{_W_NS}}}p"):
+                    nodes = _paragraph_text_nodes(p)
+                    if nodes:
+                        n += _replace_in_text_nodes(nodes, rules)
+            for el in root.iter():
+                for key, val in list(el.attrib.items()):
+                    if _local_name(key) in _DOCX_PERSON_ATTRS and val:
+                        new_val, k = apply_rules(val, rules)
+                        if k:
+                            el.set(key, new_val)
+                            n += k
+            if n:
+                data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                total += n
+                changed = True
+        new_items.append((info, data))
+
+    if changed:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in new_items:
+                z.writestr(info, data)
+    return total
+
+
 def _process_paragraphs(paragraphs, rules: list[MaskRule]) -> int:
     count = 0
     for para in paragraphs:
@@ -1169,6 +1272,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int
     total += _process_paragraphs(_docx_textbox_paragraphs(doc), rules)
 
     doc.save(str(output_path))
+
+    # 校閲コメントと作成者名（コメント・変更履歴・共同編集者一覧）
+    total += _mask_docx_parts(output_path, rules)
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
