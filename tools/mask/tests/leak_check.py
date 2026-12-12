@@ -75,6 +75,14 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 found.setdefault(where, []).extend(hits)
 
     doc = fitz.open(str(path))
+    # 非表示のレイヤー（オプションコンテンツ）も全部読む。レイヤーの定義ごと外すと、
+    # 一覧に無い層・印刷時だけの層も含めて全部が表示扱いになる
+    cat = doc.pdf_catalog()
+    if doc.xref_get_key(cat, "OCProperties")[0] != "null":
+        doc.xref_set_key(cat, "OCProperties", "null")
+        data = doc.tobytes()
+        doc.close()
+        doc = fitz.open("pdf", data)
     try:
         for i, page in enumerate(doc, 1):
             check(f"page{i}", page.get_text())

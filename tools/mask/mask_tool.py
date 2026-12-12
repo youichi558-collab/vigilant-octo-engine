@@ -419,6 +419,36 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
 
 # ---------- PDF ----------
 
+# ---- PDFのレイヤー（オプションコンテンツ） ----
+# 図面PDFは「表示を切り替えられる層」を持つことがある。非表示の層の文字は、
+# 普通に読むと出てこないので検索にも黒塗りにも掛からず、そのまま残ってしまう
+# （層を表示に切り替えれば誰でも読める）。一覧に載っていない層や、印刷したときだけ
+# 出る層もある。処理の間はレイヤーの定義ごと外して全部を表示扱いにし、
+# マスク結果を保存する前に元の定義を戻す。
+
+def _open_pdf_all_layers(source):
+    """全レイヤーを表示扱いにして開く。戻り値: (doc, 元のレイヤー定義 or None)"""
+    import fitz
+    doc = fitz.open(stream=source, filetype="pdf") if isinstance(source, (bytes, bytearray)) \
+        else fitz.open(str(source))
+    try:
+        cat = doc.pdf_catalog()
+        kind, value = doc.xref_get_key(cat, "OCProperties")
+    except Exception:  # noqa: BLE001 壊れたPDF等。レイヤーは扱わない
+        return doc, None
+    if kind == "null":
+        return doc, None
+    doc.xref_set_key(cat, "OCProperties", "null")
+    data = doc.tobytes()  # 番号を振り直さないので、戻す定義の参照先はそのまま有効
+    doc.close()
+    return fitz.open(stream=data, filetype="pdf"), value
+
+
+def _restore_pdf_layers(doc, original):
+    if original:
+        doc.xref_set_key(doc.pdf_catalog(), "OCProperties", original)
+
+
 def extract_pdf_images(pdf_bytes: bytes) -> list[dict]:
     """PDF内の画像を抽出してbase64サムネイル付きで返す"""
     try:
@@ -431,7 +461,7 @@ def extract_pdf_images(pdf_bytes: bytes) -> list[dict]:
     except ImportError:
         return []
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc, _ = _open_pdf_all_layers(pdf_bytes)  # 非表示レイヤーの文字・画像も候補に出す
     seen: set[int] = set()
     result = []
 
@@ -468,7 +498,7 @@ def extract_page_text_candidates(pdf_bytes: bytes, page_num: int = 0) -> list[di
     except ImportError:
         return []
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc, _ = _open_pdf_all_layers(pdf_bytes)  # 非表示レイヤーの文字・画像も候補に出す
     if page_num >= len(doc):
         doc.close()
         return []
@@ -681,7 +711,7 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
     except ImportError:
         return []
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc, _ = _open_pdf_all_layers(pdf_bytes)  # 非表示レイヤーの文字・画像も候補に出す
     texts = [page.get_text() for page in doc]
     # 文書情報（タイトル・作成者等）も候補の対象にする。ここを見ないと、
     # ページ上に出てこない客先名・担当者名が候補一覧に現れず、
@@ -734,7 +764,7 @@ def render_pdf_pages(pdf_bytes: bytes, max_pages: int = 10, scale: float = 1.5, 
     except ImportError:
         return []
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc, _ = _open_pdf_all_layers(pdf_bytes)  # 非表示レイヤーの文字・画像も候補に出す
     mat = fitz.Matrix(scale, scale)
     pages = []
 
@@ -829,7 +859,7 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
 
     literals, gen_pats = _build_audit_matchers(literal_texts, generalize)
 
-    doc = fitz.open(str(pdf_path))
+    doc, _ = _open_pdf_all_layers(pdf_path)  # 非表示レイヤーに残っていないかも調べる
     flagged = []
     for i, page in enumerate(doc):
         hits = _collect_hits(page.get_text(), literals, gen_pats, regex_rules)
@@ -1055,6 +1085,67 @@ def _redact_text_occurrences(page, targets: list[str], generalize: bool = False)
     return count
 
 
+def _page_list(pages: list[int], limit: int = 20) -> str:
+    text = ", ".join(str(p) for p in pages[:limit])
+    return text + (f" ほか{len(pages) - limit}ページ" if len(pages) > limit else "")
+
+
+def _pdf_scan_kind(page) -> str | None:
+    """スキャンしたページか。"no_text"=画像だけ、"ocr"=画像に文字の層が重なる、None=普通のページ"""
+    import fitz
+    try:
+        boxes = [fitz.Rect(i["bbox"]) & page.rect for i in page.get_image_info()]
+    except Exception:  # noqa: BLE001
+        return None
+    covered = max((b.get_area() for b in boxes), default=0)
+    if covered < 0.5 * page.rect.get_area():
+        return None
+    words = page.get_text("words")
+    if not words:
+        return "no_text"
+    big = [b for b in boxes if b.get_area() >= 0.5 * page.rect.get_area()]
+    on_image = sum(1 for w in words if any(b.contains(fitz.Rect(w[:4])) for b in big))
+    return "ocr" if on_image >= 0.5 * len(words) else None
+
+
+def _widen_redactions_over_images(page) -> int:
+    """画像の上（または下）に重なった文字への黒塗りを、その行全体＋余白に広げる。
+
+    スキャンしてOCRをかけたPDFは、ページの画像に写った字の上に透明な文字の層を
+    重ねている。文字の層の位置は画像の字と一字一字は合っていない（フォントも字幅も
+    違う）ので、文字の層の位置どおりに塗ると、画像に写った字が端からはみ出して
+    読めてしまう。画像と重なる行は、行全体を少し余白を取って塗る。
+    """
+    import fitz
+    try:
+        image_boxes = [fitz.Rect(i["bbox"]) for i in page.get_image_info()]
+    except Exception:  # noqa: BLE001
+        return 0
+    image_boxes = [b for b in image_boxes if b.width > 20 and b.height > 10]
+    if not image_boxes:
+        return 0
+    lines = []
+    for block in page.get_text("dict").get("blocks", []):
+        for line in block.get("lines", []):
+            r = fitz.Rect(line["bbox"])
+            if any(b.contains(r) or (b & r).get_area() > 0.5 * r.get_area() for b in image_boxes):
+                lines.append(r)
+    if not lines:
+        return 0
+    added = 0
+    pending = [a.rect for a in page.annots(types=[fitz.PDF_ANNOT_REDACT])]
+    for r in pending:
+        for line in lines:
+            overlap = min(r.y1, line.y1) - max(r.y0, line.y0)
+            if overlap <= 0.3 * min(r.height, line.height) or not (r & line).width > 0:
+                continue
+            h = line.height
+            wide = (line | r) + (-h * 0.6, -h * 0.3, h * 0.6, h * 0.3)
+            page.add_redact_annot(wide, fill=(0, 0, 0))
+            added += 1
+    return added
+
+
 # PDFの文書情報のうち、機密情報が入りうる文字列フィールド。
 # format/encryption や日時はマスク対象にしない。
 _PDF_METADATA_FIELDS = ("title", "author", "subject", "keywords", "creator", "producer")
@@ -1267,7 +1358,8 @@ def mask_pdf(
     except ImportError:
         sys.exit("エラー: pip install pymupdf が必要です")
 
-    doc = fitz.open(str(input_path))
+    # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
+    doc, hidden_layers = _open_pdf_all_layers(input_path)
     total_pages = len(doc)
     total = 0
     xref_set = set(image_xrefs or [])
@@ -1287,7 +1379,13 @@ def mask_pdf(
             region_map.setdefault(pg, []).append(rect)
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
+    scan_no_text, scan_ocr = [], []
     for i, page in enumerate(doc):
+        kind = _pdf_scan_kind(page)
+        if kind == "no_text":
+            scan_no_text.append(i + 1)
+        elif kind == "ocr":
+            scan_ocr.append(i + 1)
         # 注釈・フォーム・リンク先（黒塗りより先に。理由は _mask_pdf_annots を参照）
         total += _mask_pdf_annots(doc, page, hidden_rules)
         total += _mask_pdf_widgets_and_links(page, hidden_rules)
@@ -1327,6 +1425,9 @@ def mask_pdf(
         if line_texts:
             total += _redact_text_occurrences(page, line_texts, generalize)
 
+        # スキャンPDFの文字の層は、画像に写った字と位置がずれる。行全体に広げる
+        total += _widen_redactions_over_images(page)
+
         # 画像・ベクターグラフィックにも黒塗りを適用
         try:
             page.apply_redactions(
@@ -1346,6 +1447,16 @@ def mask_pdf(
     # 添付ファイル（マスクできないので取り除く）
     total += _remove_pdf_attachments(doc)
 
+    # スキャンしたページは画像に写った字を読めない。黙って「残存なし」にしない
+    if scan_no_text:
+        _warn("スキャン画像だけで文字の層が無いページは、自動では何も隠せません。"
+              f"範囲指定で黒塗りしてください（ページ {_page_list(scan_no_text)}）")
+    if scan_ocr:
+        _warn("スキャンしたページは、文字の層（OCR）で見つけた行を画像ごと黒塗りしました。"
+              "OCRが読み違えた・読めなかった画像に写った文字は残るので、目視で確認してください"
+              f"（ページ {_page_list(scan_ocr)}）")
+
+    _restore_pdf_layers(doc, hidden_layers)
     doc.save(str(output_path), garbage=4, deflate=True)
     doc.close()
     return total
