@@ -1666,6 +1666,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     doc.save(str(output_path))
 
+    # 埋め込みファイル（Word に貼った Excel 表等）の中身と表示用画像
+    total += _mask_ooxml_embedded_objects(output_path, "word/embeddings/", rules)
+
     # 選択されたロゴ・写真（word/media/）を塗りつぶす
     blacked, failed = _blacken_xlsx_images(output_path, image_parts)
     total += blacked
@@ -2446,6 +2449,16 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # 図形・テキストボックスは openpyxl の保存で失われるため、原本から戻す
     total += _restore_xlsx_drawings(input_path, output_path, rules)
 
+    # 埋め込みファイル（Excel に貼った Word 文書等）は openpyxl の保存で消える。
+    # 漏れはしないが欠落なので、黙って消さずに知らせる
+    import zipfile
+    with zipfile.ZipFile(input_path) as zin, zipfile.ZipFile(output_path) as zout:
+        kept = set(zout.namelist())
+        for name in zin.namelist():
+            if name.startswith("xl/embeddings/") and not name.endswith("/") and name not in kept:
+                _warn(f"Excel に埋め込まれたファイルは保存時に取り除かれました（マスクではなく欠落）: {name}。"
+                      "必要なら元のファイルを別途マスクしてください")
+
     # 選択されたロゴ・写真を塗りつぶす（図形の復元後に行う。復元で画像が
     # 原本のものに戻るため、先に塗っても上書きされてしまう）
     blacked, failed = _blacken_xlsx_images(output_path, image_parts)
@@ -2542,6 +2555,102 @@ def _mask_embedded(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes
     return b"", 0
 
 
+def _rel_targets_in(parts: dict, part: str) -> dict[str, str]:
+    """ZIPを読み込んだ辞書から、パートの関連付け（rId → ZIP内パス）を返す"""
+    import posixpath
+    from lxml import etree
+    d, base = posixpath.split(part)
+    data = parts.get(posixpath.join(d, "_rels", base + ".rels"))
+    if not data:
+        return {}
+    try:
+        root = etree.fromstring(data)
+    except etree.XMLSyntaxError:
+        return {}
+    out = {}
+    for rel in root:
+        if rel.get("TargetMode") == "External":
+            continue
+        target = rel.get("Target") or ""
+        out[rel.get("Id")] = (target.lstrip("/") if target.startswith("/")
+                              else posixpath.normpath(posixpath.join(d, target)))
+    return out
+
+
+# 埋め込みオブジェクトを包む要素（Word: w:object、PowerPoint: p:graphicFrame）
+_OLE_CONTAINERS = {"object", "graphicFrame"}
+_OLE_MARKERS = {"OLEObject", "oleObj"}
+
+
+def _ole_preview_images(parts: dict) -> list[str]:
+    """埋め込みオブジェクトの表示用画像（中身の表や図をそのまま描いた画像）のパス"""
+    from lxml import etree
+    found = []
+    for name, data in parts.items():
+        if not name.endswith(".xml") or "/_rels/" in name:
+            continue
+        if b"OLEObject" not in data and b"oleObj" not in data:
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            continue
+        rels = None
+        for marker in root.iter():
+            if not isinstance(marker.tag, str) or etree.QName(marker).localname not in _OLE_MARKERS:
+                continue
+            box = marker
+            while box.getparent() is not None and etree.QName(box).localname not in _OLE_CONTAINERS:
+                box = box.getparent()
+            if etree.QName(box).localname not in _OLE_CONTAINERS:
+                box = marker.getparent()
+            if rels is None:
+                rels = _rel_targets_in(parts, name)
+            for el in box.iter():
+                if not isinstance(el.tag, str):
+                    continue
+                for key, val in el.attrib.items():
+                    if key.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"):
+                        target = rels.get(val)
+                        if target and "/media/" in target and target not in found:
+                            found.append(target)
+    return found
+
+
+def _mask_ooxml_embedded_objects(path: Path, prefix: str, rules: list[MaskRule]) -> int:
+    """埋め込みファイル（prefix 配下）の中身をマスクし、表示用画像を黒塗りする"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    total = 0
+    changed = False
+    for name in list(parts):
+        if name.startswith(prefix) and not name.endswith("/") and parts[name]:
+            parts[name], n = _mask_embedded(name, parts[name], rules)
+            total += n
+            changed = True
+    if changed:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info in infos:
+                z.writestr(info, parts[info.filename])
+    # 表示用画像は中身と同じ内容（表の文字等）が写っている。中身をマスクしても
+    # 画像は古いままなので、選ばれていなくても黒塗りする
+    previews = _ole_preview_images(parts)
+    if previews:
+        blacked, failed = _blacken_xlsx_images(path, previews)
+        total += blacked
+        if blacked:
+            _warn(f"埋め込みオブジェクトの表示用の画像（{blacked}件）は、中身と同じ内容が写っているため黒塗りしました。"
+                  "ダブルクリックで開くと、マスク済みの中身が表示されます")
+        for part in failed:
+            _warn(f"埋め込みオブジェクトの表示用の画像を塗りつぶせませんでした（対応していない形式）: {part}")
+    return total
+
+
 _PPTX_AV_SUFFIXES = (".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpg", ".mpeg",
                      ".mp3", ".m4a", ".wav", ".wma", ".aac")
 
@@ -2558,11 +2667,6 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total = 0
     for name in list(parts):
         data = parts[name]
-        if name.startswith("ppt/embeddings/"):
-            if data:
-                parts[name], n = _mask_embedded(name, data, rules)
-                total += n
-            continue
         if not (name.startswith("ppt/") and name.endswith(".xml")) or "/_rels/" in name:
             continue
         try:
@@ -2581,6 +2685,9 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as z:
         for info in infos:
             z.writestr(info, parts[info.filename])
+
+    # 埋め込みファイル（グラフの元データ・Excel表等）の中身と表示用画像
+    total += _mask_ooxml_embedded_objects(output_path, "ppt/embeddings/", rules)
 
     # 選択された画像を塗りつぶす
     blacked, failed = _blacken_xlsx_images(output_path, image_parts)
