@@ -1001,7 +1001,7 @@ _WEB_TARGET = re.compile(r"(?i)^(?:https?|mailto|tel|ftp|news|urn):")
 
 _MAIL_MERGE = re.compile(r"<w:mailMerge\b.*?</w:mailMerge>", re.S)
 # 文字列の中のフォルダー部分（C:\\Users\\…\\、\\\\サーバー\\共有\\…\\）。ファイル名は残す
-_WIN_DIRS = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|file:/+)(?:[^\\/\"`;<>|*?\r\n]*[\\/])+")
+_WIN_DIRS = re.compile(r"(?:(?<![A-Za-z0-9+.\-])[A-Za-z]:[\\/]|\\\\|(?<![A-Za-z])file:/+)(?:[^\\/\"`;<>|*?\r\n]*[\\/])+")
 
 
 def _local_target_basename(target: str) -> str | None:
@@ -2839,6 +2839,16 @@ def _remove_pdf_javascript(doc) -> int:
     return removed
 
 
+_PDF_PATHS_STRIPPED = [0]  # 文書情報・XMP・その他の文字列から取り除いたフォルダーの場所の数（警告用）
+
+
+def _strip_pdf_string_dirs(text: str) -> tuple[str, int]:
+    """文字列の中の手元・共有フォルダーの場所（C:\\Users\\<ユーザー名>\\…、\\\\サーバー\\…、file:///…）を
+    取り除き、ファイル名だけ残す（文書情報のタイトルに文書の場所を入れるソフト・別ファイルを開く動作 等）"""
+    new = _WIN_DIRS.sub("", text)
+    return new, int(new != text)
+
+
 def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
     """全オブジェクトの文字列にルールを適用する（最後の掃除）"""
     import fitz
@@ -2847,8 +2857,10 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
         if kind == "string":
             new, n = apply_rules(spans[0][2], rules)
             new, n2 = _mask_pct_encoded(new, rules)  # リンク先URLの中のエンコードされた値
+            new, n3 = _strip_pdf_string_dirs(new)
+            _PDF_PATHS_STRIPPED[0] += n3
             n += n2
-            if n:
+            if n or n3:
                 doc.xref_set_key(xref, key, fitz.get_pdf_str(new))
                 total += n
             continue
@@ -2856,7 +2868,9 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
         for a, b, text in spans:
             new, n = apply_rules(text, rules)
             new, n2 = _mask_pct_encoded(new, rules)
-            n += n2
+            new, n3 = _strip_pdf_string_dirs(new)
+            _PDF_PATHS_STRIPPED[0] += n3
+            n += n2 + n3
             if n:
                 out += [val[last:a], fitz.get_pdf_str(new)]
                 last = b
@@ -3272,7 +3286,11 @@ def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
         xmp = ""
     if xmp:
         new_xmp, n = apply_rules(xmp, rules)
-        if n:
+        stripped = _WIN_DIRS.sub("", new_xmp)  # 文書の場所（C:\\Users\\<ユーザー名>\\…）を入れるソフトがある
+        if stripped != new_xmp:
+            _PDF_PATHS_STRIPPED[0] += 1
+            new_xmp = stripped
+        if new_xmp != xmp:
             doc.set_xml_metadata(new_xmp)
             total += n
 
@@ -3443,6 +3461,7 @@ def mask_pdf(
     except ImportError:
         sys.exit("エラー: pip install pymupdf が必要です")
 
+    _PDF_PATHS_STRIPPED[0] = 0
     # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
     doc, hidden_layers = _open_pdf_all_layers(input_path)
     total_pages = len(doc)
@@ -3559,6 +3578,9 @@ def mask_pdf(
     # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
     _remove_pdf_private_data(doc)
 
+    if _PDF_PATHS_STRIPPED[0]:
+        _warn(f"文書情報・XMP・その他の文字列に入っていた手元・共有フォルダーの場所（{_PDF_PATHS_STRIPPED[0]}件）を"
+              "取り除きました（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
     if outside_pages:
         _warn("ページの表示範囲の外（切り抜いた範囲の外・用紙の外）に置かれていた文字を取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(outside_pages)}）")
