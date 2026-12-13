@@ -405,6 +405,55 @@ def _is_ooxml_text_part(name: str) -> bool:
     return name.lower().endswith((".xml", ".rels", ".vml"))
 
 
+# Wordの「別形式の取り込み」（altChunk）。HTML・テキストをそのまま文書の一部として持ち、
+# 開くと本文として表示される。XMLではないので全パートの掃除・検査にかからず残っていた
+_OOXML_IMPORT_TEXT = (".html", ".htm", ".xhtml", ".txt", ".csv")
+# RTF・MHT は文字の書き方（\'82\'a0、quoted-printable 等）が多様で検査しきれないので取り除く
+_OOXML_IMPORT_OPAQUE = {".rtf": b"{\\rtf1 }", ".mht": b"", ".mhtml": b""}
+
+
+def _ooxml_import_suffix(name: str) -> str:
+    low = name.lower()
+    if "/" not in low or low.startswith(("docprops/", "customxml/")):
+        return ""
+    suf = "." + low.rsplit(".", 1)[-1] if "." in low.rsplit("/", 1)[-1] else ""
+    return suf if suf in _OOXML_IMPORT_TEXT or suf in _OOXML_IMPORT_OPAQUE else ""
+
+
+def _mask_ooxml_import_part(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
+    suf = _ooxml_import_suffix(name)
+    if suf in _OOXML_IMPORT_OPAQUE:
+        if data.strip() and data != _OOXML_IMPORT_OPAQUE[suf]:
+            _warn(f"文書に取り込まれた {suf[1:].upper()} の部分（{name}）は中身を検査・マスクできないため、"
+                  "取り除きました（その部分の本文は出力に出ません）")
+            return _OOXML_IMPORT_OPAQUE[suf], 1
+        return data, 0
+    try:
+        text, enc, bom = _read_text_bytes(data)
+    except UnsupportedFormatError:
+        _warn(f"文書に取り込まれた部分（{name}）の文字を読めないため、取り除きました")
+        return b"", 1
+    md = ".html" if suf in (".html", ".htm", ".xhtml") else ""
+    text = _unescape_text_for(text, md)
+    new, n = apply_rules(text, rules)
+    if md:
+        new, k = _apply_markup_rules(new, rules)
+        n += k
+    return (_encode_text_like(new, enc, bom), n) if n else (data, 0)
+
+
+def _ooxml_import_text_for_audit(name: str, data: bytes) -> str:
+    import html as _html
+    try:
+        text, _, _ = _read_text_bytes(data)
+    except UnsupportedFormatError:
+        return data.decode("utf-8", "ignore")
+    if _ooxml_import_suffix(name) in (".html", ".htm", ".xhtml"):
+        text = _html.unescape(_unescape_text_for(text, ".html"))
+        text += "\n" + re.sub(r"\s+", "", _TAG.sub("", text))
+    return text
+
+
 def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     """XML文字列の文字（タグの間）と属性値にルールを適用する。タグ名・属性名には触れない"""
     import html
@@ -655,6 +704,11 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     total = 0
     new_items = []
     for info, data in items:
+        if _ooxml_import_suffix(info.filename):
+            data, n = _mask_ooxml_import_part(info.filename, data, literal_rules)
+            total += n
+            new_items.append((info, data))
+            continue
         if _is_ooxml_text_part(info.filename):
             try:
                 xml = data.decode("utf-8")
@@ -683,6 +737,9 @@ def _iter_ooxml_all_part_texts(source):
     try:
         with zipfile.ZipFile(source) as z:
             for name in z.namelist():
+                if _ooxml_import_suffix(name):
+                    yield name, _ooxml_import_text_for_audit(name, z.read(name))
+                    continue
                 if not _is_ooxml_text_part(name):
                     continue
                 xml = z.read(name).decode("utf-8", "replace")
