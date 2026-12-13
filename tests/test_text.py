@@ -10,7 +10,7 @@ def mask(tmp_path, content: str, rules, encoding="utf-8") -> str:
     dst = tmp_path / "out.txt"
     src.write_bytes(content.encode(encoding))
     mask_text_file(src, dst, rules)
-    return dst.read_text(encoding="utf-8")
+    return dst.read_bytes().decode(encoding)
 
 
 def test_all_values_removed(tmp_path, rules, secrets):
@@ -148,8 +148,14 @@ def test_text_encodings_are_read_correctly(tmp_path, rules, secrets, encoding):
     n = mask_text_file(src, dst, rules)
     assert n == len(secrets), f"{encoding}: 置換 {n} 件"
     assert _all_forms_left(dst.read_bytes(), secrets) == []
-    out = dst.read_bytes().decode("utf-8")
+    out_raw = dst.read_bytes()
+    # 入力と同じ文字コードで書き戻す（Excel・メモ帳で開いたときに文字化けしない）
+    out = out_raw.decode(encoding)
     assert "カタカナ ケミカル アイウエオ ガギグゲゴ" in out, "文字化けしている"
+    if encoding in ("utf-8-sig", "utf-16", "utf-32"):
+        assert out_raw[:2] == src.read_bytes()[:2], "BOMが無くなった"
+    if encoding == "utf-8":
+        assert not out_raw.startswith(b"\xef\xbb\xbf"), "BOMを足した"
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "euc_jp", "iso2022_jp"])
@@ -244,3 +250,14 @@ def test_ampersand_in_value_html(tmp_path, written):
     masked = out.read_text(encoding="utf-8")
     assert "B工業" not in masked and "<p>" in masked, masked
     assert audit_file("a.html", src.read_bytes(), literal_texts=["A&B工業"]), "検査が見逃す"
+
+
+def test_shift_jis_csv_stays_shift_jis(tmp_path, rules, secrets):
+    """Shift_JIS のCSVは Shift_JIS のまま出す。UTF-8（BOMなし）で出すと日本語版 Excel で文字化けし、
+    マスク後に目で確かめられない"""
+    src = tmp_path / "list.csv"
+    src.write_bytes(f"設備番号,客先\r\n{secrets[3]},{secrets[0]}\r\n".encode("cp932"))
+    dst = tmp_path / "out.csv"
+    mask_text_file(src, dst, rules)
+    text = dst.read_bytes().decode("cp932")  # Shift_JIS として読める
+    assert text.startswith("設備番号,客先\r\n") and "《マスク》,《マスク》" in text

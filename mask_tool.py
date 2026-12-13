@@ -179,8 +179,8 @@ def load_rules(config_path: str) -> list[MaskRule]:
     return value_rules + pattern_rules
 
 
-_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
-         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+_BOMS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
+         (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
 
 
 def _guess_utf16(raw: bytes) -> str | None:
@@ -196,8 +196,8 @@ def _guess_utf16(raw: bytes) -> str | None:
     return None
 
 
-def _decode_text_bytes(raw: bytes) -> str:
-    """テキストファイルの文字コードを判定して読む。
+def _read_text_bytes(raw: bytes) -> tuple[str, str, bytes]:
+    """テキストファイルの文字コードを判定して読む。戻り値: (文字列, 文字コード, 先頭のBOM)。
 
     Shift_JIS として決め打ちで読むと、UTF-16（メモ帳の「Unicode」保存）・EUC-JP・
     ISO-2022-JP（JIS）の文字が化けて値が一つも見つからず、元の文字の一部が残った
@@ -206,13 +206,13 @@ def _decode_text_bytes(raw: bytes) -> str:
     for bom, enc in _BOMS:
         if raw.startswith(bom):
             try:
-                return raw.decode(enc)
+                return raw[len(bom):].decode(enc), enc, bom
             except UnicodeDecodeError:
                 break
     enc16 = _guess_utf16(raw)
     if enc16:
         try:
-            return raw.decode(enc16)
+            return raw.decode(enc16), enc16, b""
         except UnicodeDecodeError:
             pass
     if b"\x00" in raw:
@@ -221,11 +221,11 @@ def _decode_text_bytes(raw: bytes) -> str:
     # JIS は英数記号だけで書かれ UTF-8 としても読めてしまうので、切り替えの記号があれば先に試す
     if b"\x1b$" in raw:
         try:
-            return raw.decode("iso2022_jp")
+            return raw.decode("iso2022_jp"), "iso2022_jp", b""
         except UnicodeDecodeError:
             pass
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8"), "utf-8", b""
     except UnicodeDecodeError:
         pass
     decoded = {}
@@ -241,7 +241,22 @@ def _decode_text_bytes(raw: bytes) -> str:
     # （EUC-JP を Shift_JIS として読むと、かなが半角カナの羅列になる）
     def oddness(t: str) -> int:
         return sum(1 for ch in t if "\uff61" <= ch <= "\uff9f" or "\ue000" <= ch <= "\uf8ff")
-    return min(decoded.items(), key=lambda kv: (oddness(kv[1]), kv[0] != "cp932"))[1]
+    enc, text = min(decoded.items(), key=lambda kv: (oddness(kv[1]), kv[0] != "cp932"))
+    return text, enc, b""
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    return _read_text_bytes(raw)[0]
+
+
+def _encode_text_like(text: str, enc: str, bom: bytes) -> bytes:
+    """入力と同じ文字コード・BOMで書き戻す（Shift_JIS のCSVを UTF-8 で出すと Excel で文字化けする）。
+    ラベル等がその文字コードで書けないときは UTF-8（BOM付き）にして知らせる"""
+    try:
+        return bom + text.encode(enc)
+    except UnicodeEncodeError:
+        _warn(f"元の文字コード（{enc}）で書けない文字があるため、UTF-8（BOM付き）で出力しました")
+        return b"\xef\xbb\xbf" + text.encode("utf-8")
 
 
 # ---------- 文書プロパティ（DOCX/XLSX 共通） ----------
@@ -697,12 +712,13 @@ def _apply_markup_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 
 def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int:
     suffix = input_path.suffix.lower()
-    text = _unescape_text_for(_decode_text_bytes(input_path.read_bytes()), suffix)
+    text, enc, bom = _read_text_bytes(input_path.read_bytes())
+    text = _unescape_text_for(text, suffix)
     new_text, count = apply_rules(text, rules)
     if suffix in _MARKUP_SUFFIXES:
         new_text, n = _apply_markup_rules(new_text, rules)
         count += n
-    output_path.write_text(new_text, encoding="utf-8")
+    output_path.write_bytes(_encode_text_like(new_text, enc, bom))
     return count
 
 

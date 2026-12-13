@@ -501,7 +501,7 @@ def test_text_in_other_encoding_via_screen(page, tmp_path, encoding):
         "#autoScanList .candidate-val-input", "a => a.map(x => x.value)")
     _value_field(page, "customer_full").fill(CUSTOMER)
     out = _run(page, tmp_path)
-    text = out.read_bytes().decode("utf-8")
+    text = out.read_bytes().decode(encoding)  # 入力と同じ文字コードで返る
     assert CUSTOMER not in text and "0299-12-3456" not in text and "御中" in text
 
 
