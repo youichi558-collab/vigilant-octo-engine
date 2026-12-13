@@ -1058,6 +1058,10 @@ def _utf16_chars(data: bytes, start: int, nchars: int) -> list[tuple[int, int, s
     return out
 
 
+# 字形の番号で書いた文字の記録の数（読めないので照合できない。知らせる）
+_EMF_GLYPH_TEXT = [0]
+
+
 def _emf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
     """EMF の文字の記録（EXTTEXTOUT W/A・POLYTEXTOUT・SMALLTEXTOUT・EMF+ の DrawString 等）の文字"""
     import struct
@@ -1068,8 +1072,12 @@ def _emf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
             break
         try:
             if typ in (83, 84):  # EMR_EXTTEXTOUTA / W
-                cnt, off = struct.unpack_from("<II", data, pos + 44)
-                runs.append(_utf16_chars(data, pos + off, cnt) if typ == 84 else _sjis_chars(data, pos + off, cnt))
+                cnt, off, opts = struct.unpack_from("<III", data, pos + 44)
+                if opts & 0x0010:  # ETO_GLYPH_INDEX: 文字でなく字形の番号（読めない）
+                    if cnt:
+                        _EMF_GLYPH_TEXT[0] += 1
+                else:
+                    runs.append(_utf16_chars(data, pos + off, cnt) if typ == 84 else _sjis_chars(data, pos + off, cnt))
             elif typ in (96, 97):  # EMR_POLYTEXTOUTA / W
                 k = struct.unpack_from("<I", data, pos + 36)[0]
                 for j in range(min(k, 4096)):
@@ -1093,6 +1101,8 @@ def _emf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
                         opts, _m, cnt = struct.unpack_from("<III", data, d + 4)
                         if opts & 0x1:
                             runs.append(_utf16_chars(data, d + 16, cnt))
+                        elif cnt:
+                            _EMF_GLYPH_TEXT[0] += 1
                     q += psize
         except struct.error:
             pass
@@ -1217,6 +1227,8 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
     if not rules:
         return 0
     changed, total, vec_parts, blacked = {}, 0, 0, 0
+    _EMF_GLYPH_TEXT[0] = 0
+    glyph_parts = 0
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
             low = name.lower()
@@ -1228,7 +1240,9 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
             elif _gunzip_vector(data) is not None:  # 圧縮した図（.emz・.wmz）
                 import gzip
                 plain = _gunzip_vector(data)
+                before = _EMF_GLYPH_TEXT[0]
                 new, n = _mask_vector_text(plain, rules)
+                glyph_parts += 1 if _EMF_GLYPH_TEXT[0] > before else 0
                 raw = _vector_raw_text(new)
                 if any(r.pattern.search(raw) for r in rules if r.literal):
                     black = _black_emf(new) if _vector_kind(new) == "EMF" else _black_wmf(new)
@@ -1238,7 +1252,9 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
                 vec_parts += 1 if n else 0
                 new = gzip.compress(new) if n else data
             elif _vector_kind(data):
+                before = _EMF_GLYPH_TEXT[0]
                 new, n = _mask_vector_text(data, rules)
+                glyph_parts += 1 if _EMF_GLYPH_TEXT[0] > before else 0
                 vec_parts += 1 if n else 0
                 raw = _vector_raw_text(new)
                 if any(r.pattern.search(raw) for r in rules if r.literal):
@@ -1261,6 +1277,9 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
     if vec_parts:
         _warn(f"貼り付けた図（EMF・WMF。図面・Visio・図として貼った表 等。{vec_parts}件）の中の文字を、"
               "一致した文字だけ ■ で塗りつぶしました（図の中の文字は長さを変えられないため。図の見た目を確認してください）")
+    if glyph_parts:
+        _warn(f"貼り付けた図（EMF。{glyph_parts}件）に、文字ではなく字形の番号で書かれた文字があります。読めないので、"
+              "検出もマスク後検査もできません。図を目視で確認し、値があれば図を差し替えてください")
     if blacked:
         _warn(f"貼り付けた図（EMF・WMF。{blacked}件）の、文字として読めない所に値があったため、図全体を黒塗りにしました")
     return total

@@ -156,3 +156,19 @@ def test_compressed_figure_masked_not_emptied(tmp_path, kind):
     assert len(data) == len(plain)
     assert audit_file(out.name, out.read_bytes(), [VALUE]) == []
     assert not any("空にしました" in w for w in warnings), warnings
+
+
+def test_emf_glyph_index_text_warned(tmp_path):
+    # 文字でなく字形の番号で書いた文字（ETO_GLYPH_INDEX）は読めないので、黙って通さず知らせる（78周目）
+    emf = bytearray(make_emf([("w", "ABCD")]))
+    opts_at = 88 + 52  # 最初の EXTTEXTOUTW の EMRTEXT.fOptions
+    emf[opts_at:opts_at + 4] = struct.pack("<I", 0x0010)
+    src, part = _doc_with(tmp_path, ".pptx", "image9.emf", bytes(emf), "image/x-emf")
+    warnings = process_file(src, tmp_path / "out.pptx", RULES)
+    assert any("字形の番号" in w for w in warnings), warnings
+
+
+def test_emf_plain_text_no_glyph_warning(tmp_path):
+    src, part = _doc_with(tmp_path, ".pptx", "image9.emf", make_emf([("w", "図番 A-100")]), "image/x-emf")
+    warnings = process_file(src, tmp_path / "out.pptx", RULES)
+    assert not any("字形の番号" in w for w in warnings), warnings
