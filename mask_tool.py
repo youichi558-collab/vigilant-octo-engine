@@ -2622,6 +2622,9 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     flagged = []
     for i, page in enumerate(doc):
         hits = _collect_hits(page.get_text(), literals, gen_pats, regex_rules)
+        # 切り抜きの形（クリップ）の外に置かれて見えない文字（既定の取り出しでは出てこない）
+        noclip = page.get_text(flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_MEDIABOX_CLIP)
+        hits += [f"見えない所/{h}" for h in _collect_hits(noclip, literals, gen_pats, regex_rules) if h not in hits]
         outside = _pdf_text_outside_view(doc, page)
         if outside:
             hits += [f"表示範囲の外/{h}" for h in _collect_hits(outside, literals, gen_pats, regex_rules)]
@@ -4206,6 +4209,7 @@ def mask_pdf(
     stroked_pages = []
     outside_pages = []
     unreadable_pages = []
+    clipped_pages: set[int] = set()
     for i, page in enumerate(doc):
         # 表示範囲の外（切り抜き範囲の外・用紙の外）の文字は画面に出ず、検索・黒塗りにも
         # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
@@ -4234,6 +4238,22 @@ def mask_pdf(
             for rect in page.search_for(s):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
                 total += 1
+        # 切り抜きの形（クリップ）の外に置かれて見えない文字。既定の取り出しでは出てこない。
+        # 見えていないので黒い四角は描かず、文字だけを取り除く
+        hidden_text = page.get_text(flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_MEDIABOX_CLIP)
+        if hidden_text != page_text:
+            hidden_strings: set[str] = set()
+            for rule in rules:
+                for m in rule.pattern.finditer(hidden_text):
+                    hidden_strings.add(m.group())
+            shown = [r for s in matched_strings for r in page.search_for(s)]
+            for s in hidden_strings:
+                for rect in page.search_for(s, flags=fitz.TEXTFLAGS_SEARCH & ~fitz.TEXT_MEDIABOX_CLIP):
+                    if any(abs(rect & v) > 0.5 * abs(rect) for v in shown if v.intersects(rect)):
+                        continue
+                    page.add_redact_annot(rect, fill=False)
+                    total += 1
+                    clipped_pages.add(i + 1)
 
         # 画像黒塗り（get_image_bbox は full=True の一覧の要素しか受け付けない。
         # 既定の一覧を渡すと例外になり、選んだ画像が黙って素通りしていた）
@@ -4322,6 +4342,9 @@ def mask_pdf(
     if _PDF_PATHS_STRIPPED[0]:
         _warn(f"文書情報・XMP・その他の文字列に入っていた手元・共有フォルダーの場所（{_PDF_PATHS_STRIPPED[0]}件）を"
               "取り除きました（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
+    if clipped_pages:
+        _warn("切り抜きの形の外に置かれて見えていなかった文字に値があったので、取り除きました"
+              f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(sorted(clipped_pages))}）")
     if outside_pages:
         _warn("ページの表示範囲の外（切り抜いた範囲の外・用紙の外）に置かれていた文字を取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(outside_pages)}）")
