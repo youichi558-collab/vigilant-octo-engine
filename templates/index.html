@@ -432,7 +432,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v23 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v24 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -796,6 +796,21 @@ function importSettings(input) {
       input.value = '';
       return;
     }
+    // UTF-8 として読めない文字（Shift_JIS で保存した等）があると、文字化けした値が入って
+    // 本来の値が塗られない。入れずに知らせる
+    if (reader.result.includes('\ufffd')) {
+      configMsg('読み込めませんでした（文字コードがUTF-8ではありません。UTF-8で保存し直してください）', '#c0392b');
+      input.value = '';
+      return;
+    }
+    const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+    if (!isObj(data) || ('values' in data && !isObj(data.values)) ||
+        ('patterns' in data && !isObj(data.patterns)) ||
+        ('candidates' in data && !Array.isArray(data.candidates))) {
+      configMsg('読み込めませんでした（このツールの設定ファイルの形ではありません）', '#c0392b');
+      input.value = '';
+      return;
+    }
     let applied = 0, missing = [];
     const values = data.values || {};
     const byKey = {};
@@ -900,7 +915,7 @@ async function loadPreviewPageInner(file, gen, seq) {
     fd.append('file', file);
     fd.append('page_num', pageNum);
     const res  = await fetch('/render_pages', { method: 'POST', body: fd });
-    const data = await res.json();
+    const data = await readJson(res);
     if (gen !== fileGen || seq !== previewSeq) return;  // 選び直し・ページ切り替え後の古い応答
     loading.style.display = 'none';
 
@@ -992,8 +1007,11 @@ async function loadPreviewPageInner(file, gen, seq) {
       if (img.complete) img.onload();
     });
   } catch (e) {
+    if (gen !== fileGen || seq !== previewSeq) return;
     loading.style.display = 'none';
     list.innerHTML = '<span style="font-size:12px;color:#c0392b;">読み込みエラー</span>';
+    // 範囲を囲めないまま実行すると塗れないので、目立つ所にも出す
+    showError('プレビューを読み込めませんでした（範囲を囲めません）: ' + e.message);
   }
 }
 
@@ -1168,7 +1186,7 @@ function onFileSelect(input) {
         const fd = new FormData();
         fd.append('file', file);
         const res = await fetch('/scan_candidates', { method: 'POST', body: fd });
-        const data = await res.json();
+        const data = await readJson(res);
         if (gen !== fileGen) return;  // 選び直した後に届いた、前のファイルの結果
         autoScanLoading.style.display = 'none';
         // 旧形式を変換できない（Officeが無い等）場合は、実行前にここで理由を出す
@@ -1180,6 +1198,8 @@ function onFileSelect(input) {
         autoScanLoading.style.display = 'none';
         document.getElementById('autoScanList').innerHTML =
           '<span style="font-size:12px;color:#c0392b;">検出エラー</span>';
+        // 候補が出ないまま実行すると、検出されるはずの値が残る。パネルの隅だけにしない
+        showError('候補を自動検出できませんでした。検出されるはずの値は塗られません。入力欄に値を入れるか、ファイルを選び直してください: ' + e.message);
       } finally {
         endLoad(gen);
       }
@@ -1248,7 +1268,7 @@ async function loadImagesInner(file, gen) {
     const fd = new FormData();
     fd.append('file', file);
     const res = await fetch('/extract_images', { method: 'POST', body: fd });
-    const data = await res.json();
+    const data = await readJson(res);
     if (gen !== fileGen) return;  // 選び直した後に届いた、前のファイルの画像
     imageLoading.style.display = 'none';
     if (data.error) {
@@ -1316,6 +1336,8 @@ async function loadImagesInner(file, gen) {
     if (gen !== fileGen) return;
     imageLoading.style.display = 'none';
     imageGrid.innerHTML = '<span style="font-size:12px;color:#c0392b;">画像読み込みエラー</span>';
+    // 画像を選べないまま実行すると、ロゴ等が塗られずに残る
+    showError('画像の一覧を読み込めませんでした。画像は塗られません。ファイルを選び直してください: ' + e.message);
   }
 }
 
@@ -1340,6 +1362,10 @@ dropZone.addEventListener('drop', e => {
 
 function resetResult() {
   document.getElementById('resultBox').classList.remove('visible');
+  // 前回のダウンロードを消す（失敗した再実行の後に、古い条件のファイルを持ち出さないように）
+  const link = document.getElementById('downloadLink');
+  if (link.href && link.href.startsWith('blob:')) URL.revokeObjectURL(link.href);
+  link.removeAttribute('href');
   document.getElementById('errorBox').classList.remove('visible');
   document.getElementById('errorBox').textContent = '';
 }
@@ -1401,8 +1427,9 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
     const response = await fetch('/process', { method: 'POST', body: formData });
 
     if (!response.ok) {
-      const err = await response.json();
-      showError(err.error || '不明なエラーが発生しました');
+      let msg;
+      try { msg = (await readJson(response)).error; } catch (e) { msg = e.message; }
+      showError(msg || ('不明なエラーが発生しました（HTTP ' + response.status + '）'));
       return;
     }
 
@@ -1487,6 +1514,14 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
     updateProcessButton();
   }
 });
+
+// サーバーの応答をJSONとして読む。落ちた・プロキシの画面等でJSONでないときは
+// 「Unexpected token」ではなく、HTTPの状態が分かる文にする
+async function readJson(res) {
+  const text = await res.text();
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error('サーバーエラー（HTTP ' + res.status + '）。サーバーを起動し直して、もう一度試してください'); }
+}
 
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

@@ -110,3 +110,116 @@ def test_pattern_toggles_saved_and_loaded(page, browser, server, tmp_path):
     assert not p2.locator("input[name^='pat_']").nth(0).is_checked()
     assert p2.locator("input[name^='pat_']").nth(1).is_checked()
     ctx.close()
+
+
+# ---------- 6周目: エラーからの立ち直り・設定ファイルの扱い ----------
+
+def _fail(page, path, status=500, body=b"<html>Internal Server Error</html>", ctype="text/html"):
+    page.route(f"**/{path}", lambda r: r.fulfill(status=status, body=body, headers={"Content-Type": ctype}))
+
+
+def _settings(page, obj_or_text):
+    body = obj_or_text if isinstance(obj_or_text, str) else json.dumps(obj_or_text, ensure_ascii=False)
+    page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
+                                           "buffer": body.encode("utf-8")})
+    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')")
+    return page.text_content("#configMsg")
+
+
+def test_process_server_error_is_explained_and_button_usable(page):
+    """サーバーがHTMLの500（落ちた等）を返しても、意味の分かる表示になり、もう一度押せる"""
+    _fail(page, "process")
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#btnProcess")
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')")
+    msg = page.text_content("#errorBox")
+    assert "Unexpected token" not in msg and "JSON" not in msg, msg
+    assert "500" in msg or "サーバー" in msg, msg
+    assert not _visible(page, "#resultBox")
+    assert page.is_enabled("#btnProcess")
+
+
+def test_process_network_abort(page):
+    """通信が切れたら通信エラーと出し、ダウンロードは出さず、もう一度押せる"""
+    page.route("**/process", lambda r: r.abort())
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#btnProcess")
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')")
+    assert "通信" in page.text_content("#errorBox")
+    assert not _visible(page, "#resultBox")
+    assert page.is_enabled("#btnProcess")
+
+
+def test_failed_rerun_hides_previous_download(page, tmp_path):
+    """1回目が成功し、条件を変えた2回目が失敗したら、1回目のダウンロードを残さない
+    （残ると、変えた条件で塗れたと思って古いファイルを持ち出す）"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    _run(page, tmp_path)
+    _fail(page, "process")
+    page.click("#btnProcess")
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')")
+    assert not page.is_visible("#downloadLink")
+    assert page.get_attribute("#downloadLink", "href") is None  # 古いファイルも取り出せない
+
+
+@pytest.mark.parametrize("path", ["scan_candidates", "extract_images", "render_pages"])
+def test_load_failure_is_prominent_and_not_stuck(page, path):
+    """候補の検出・画像の一覧・プレビューが失敗したら、目立つ所に出し、読み込み中のまま止まらない。
+    検出・画像の一覧が無いまま実行すると値や画像が残るので、パネルの隅の小さな表示だけにしない"""
+    _fail(page, path)
+    name = "05_スキャン_注文書.pdf" if path == "render_pages" else "01_納入仕様書.docx"
+    page.set_input_files("#fileInput", _payload(FILES / name))
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')", timeout=20_000)
+    assert page.text_content("#errorBox").strip()
+    page.wait_for_function("() => !document.getElementById('btnProcess').disabled", timeout=20_000)
+
+
+def test_load_network_abort_not_stuck(page):
+    page.route("**/scan_candidates", lambda r: r.abort())
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')", timeout=20_000)
+    page.wait_for_function("() => !document.getElementById('btnProcess').disabled", timeout=20_000)
+    assert not page.errors, page.errors
+
+
+@pytest.mark.parametrize("text", ["null", "[]", "123", '"abc"', '{"values": null}',
+                                  '{"candidates": {"a": 1}}', '{"values": ["x"]}', '{"patterns": null}'])
+def test_odd_settings_file_gives_message(page, text):
+    """壊れた・別物の設定ファイルを読んでも、画面が固まらず理由が出る"""
+    page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
+                                           "buffer": text.encode("utf-8")})
+    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')",
+                           timeout=5_000)
+    assert not page.errors, page.errors
+
+
+def test_settings_with_bom(page):
+    """メモ帳で保存した（BOM付きUTF-8の）設定ファイルも読める"""
+    body = "﻿" + json.dumps({"version": 2, "values": {"customer_full": CUSTOMER}}, ensure_ascii=False)
+    msg = _settings(page, body)
+    assert "読み込みました" in msg, msg
+    assert _value_field(page, "customer_full").input_value() == CUSTOMER
+
+
+def test_settings_shift_jis(page):
+    """Shift_JISで保存した設定ファイルは、文字化けした値を黙って入れない"""
+    body = json.dumps({"version": 2, "values": {"customer_full": CUSTOMER}}, ensure_ascii=False).encode("cp932")
+    page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json", "buffer": body})
+    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')")
+    val = _value_field(page, "customer_full").input_value()
+    assert val in ("", CUSTOMER), f"文字化けした値が入った: {val!r} / {page.text_content('#configMsg')}"
+
+
+def test_reselect_same_file_reloads(page):
+    """同じファイルをもう一度選んでも（直して保存し直した等）、読み込み直す"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    sent = []
+    page.on("request", lambda r: r.url.endswith("/scan_candidates") and sent.append(1))
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    assert sent, "同じファイルを選び直しても読み込まれない"
