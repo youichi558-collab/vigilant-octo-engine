@@ -3122,6 +3122,88 @@ def _quote_masked_sheet_refs(path: Path) -> int:
     return len(changed)
 
 
+_DEFINED_NAME_ATTR = re.compile(r'(<(?:\w+:)?definedName\b[^>]*?\sname=")([^"]*)(")')
+
+
+def _valid_name_char(ch: str) -> bool:
+    import unicodedata
+    return unicodedata.category(ch)[0] in "LN" or ch in "_.\\"
+
+
+def _fix_masked_defined_names(path: Path) -> int:
+    """名前の定義（鈴木一郎_単価）の値を《マスク》にすると、《》は名前に使えない文字なので、
+    その名前と、名前を使う数式（=《マスク》_単価*2）がエラーになる。使えない文字を除いた
+    名前（マスク_単価）に付け替え、数式の参照も同じ名前に直す"""
+    import html as _html
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        if "xl/workbook.xml" not in z.namelist():
+            return 0
+        wb_xml = z.read("xl/workbook.xml").decode("utf-8")
+    existing = {_html.unescape(m.group(2)) for m in _DEFINED_NAME_ATTR.finditer(wb_xml)}
+    rename = {}
+    for old in sorted(existing):
+        if all(_valid_name_char(ch) for ch in old) and old and (
+                _valid_name_char(old[0]) and not old[0].isdigit() and old[0] != "."):
+            continue
+        base = "".join(ch for ch in old if _valid_name_char(ch)) or "名前"
+        if not (base[0] == "_" or base[0] == "\\" or (base[0].isalpha())):
+            base = "_" + base
+        if re.fullmatch(r"(?i)[a-z]{1,3}\d+|r\d*c\d*|[rc]", base):
+            base = "_" + base  # セル番地と紛れる名前は使えない
+        new, k = base, 2
+        while new in existing or new in rename.values():
+            new, k = f"{base}_{k}", k + 1
+        rename[old] = new
+    if not rename:
+        return 0
+    order = sorted(rename, key=len, reverse=True)
+
+    def swap(text):
+        for old in order:
+            text = text.replace(old, rename[old])
+        return text
+
+    def fix_elem(m):
+        text = _html.unescape(m.group(2))
+        fixed = swap(text)
+        if fixed == text:
+            return m.group(0)
+        return m.group(1) + fixed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + m.group(3)
+
+    def fix_attr(m):
+        old = _html.unescape(m.group(2))
+        return m.group(1) + _html.escape(rename.get(old, old), quote=True) + m.group(3)
+
+    changed = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if not name.endswith(".xml"):
+                continue
+            if name.startswith("xl/") or "/charts/" in name:
+                xml = z.read(name).decode("utf-8")
+                new = _XLSX_FORMULA_ELEM.sub(fix_elem, xml)
+                if name == "xl/workbook.xml":
+                    new = _DEFINED_NAME_ATTR.sub(fix_attr, new)
+            elif name == "docProps/app.xml":  # 「名前付き一覧」に名前が並ぶ
+                xml = z.read(name).decode("utf-8")
+                new = re.sub(r"(<vt:lpstr>)([^<]*)(</vt:lpstr>)", lambda m: m.group(1) + _html.escape(
+                    rename.get(_html.unescape(m.group(2)), _html.unescape(m.group(2))), quote=False)
+                    + m.group(3), xml)
+            else:
+                continue
+            if new != xml:
+                changed[name] = new.encode("utf-8")
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+    return len(rename)
+
+
 def _xlsx_number_text(val) -> str:
     """数値のセルを、表示に近い文字（4500012345.0 → 4500012345）にする。数値でなければ空"""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -3244,6 +3326,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _sweep_ooxml_literals(output_path, rules)
     # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
     _quote_masked_sheet_refs(output_path)
+    _fix_masked_defined_names(output_path)
     return total
 
 

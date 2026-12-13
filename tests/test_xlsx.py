@@ -237,3 +237,61 @@ def test_sheet_reference_still_computes(tmp_path):
     x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
     cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
     assert "Err:" not in x and cells.count("48") == 2, cells
+
+
+# ---------- 17周目: 名前の定義に値が入っている ----------
+# 「鈴木一郎_単価」のような名前の定義を =鈴木一郎_単価*2 と参照する数式は、
+# マスクすると =《マスク》_単価*2 になる。《》は名前に使えない文字なので数式エラーになっていた。
+
+def _defined_name_book(path):
+    from openpyxl.workbook.defined_name import DefinedName
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet"
+    ws["A1"] = 48
+    wb.defined_names["鈴木一郎_単価"] = DefinedName("鈴木一郎_単価", attr_text="Sheet!$A$1")
+    wb.defined_names["単価_鈴木一郎"] = DefinedName("単価_鈴木一郎", attr_text="Sheet!$A$1")
+    ws["B1"] = "=鈴木一郎_単価*2"
+    ws["B2"] = "=単価_鈴木一郎+鈴木一郎_単価"
+    wb.save(path)
+    return path
+
+
+def _is_valid_excel_name(name):
+    import unicodedata
+    if not name or not (unicodedata.category(name[0])[0] == "L" or name[0] in "_\\"):
+        return False
+    return all(unicodedata.category(ch)[0] in "LN" or ch in "_.\\" for ch in name)
+
+
+def test_defined_name_stays_valid_after_mask(tmp_path):
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _defined_name_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, build_literal_rules([("鈴木一郎", "《マスク》")]))
+    assert ooxml_leaks(out, ["鈴木一郎"]) == {}
+    wb = openpyxl.load_workbook(out)
+    names = list(wb.defined_names.keys())
+    assert len(names) == 2 and len(set(names)) == 2, names
+    for n in names:
+        assert _is_valid_excel_name(n), f"名前に使えない文字: {n}"
+    ws = wb.active
+    used = re.findall(r"[^=*+]+", ws["B1"].value + "+" + ws["B2"].value)
+    for u in used:
+        assert u in names or u.replace(".", "").isdigit(), f"数式が存在しない名前を参照: {u} / {names}"
+
+
+@pytest.mark.skipif(not __import__("shutil").which("soffice"), reason="LibreOffice が無い")
+def test_defined_name_still_computes(tmp_path):
+    import subprocess
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _defined_name_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, build_literal_rules([("鈴木一郎", "《マスク》")]))
+    subprocess.run(["soffice", "--headless", "--convert-to", "ods", "--outdir", str(tmp_path), str(out)],
+                   capture_output=True, timeout=180, check=True)
+    x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
+    cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
+    assert "Err:" not in x and sorted(cells) == ["96", "96"], cells
