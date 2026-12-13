@@ -787,6 +787,36 @@ def _rename_masked_parts(path: Path, rules: list[MaskRule]) -> int:
     return len(rename)
 
 
+# URLエンコードされた語（%E7%91%9E%E7%A9%82… と、間に入る英数字・記号）
+_PCT_TOKEN = re.compile(r"(?:%[0-9A-Fa-f]{2}|[\w\-.~])*%[0-9A-Fa-f]{2}(?:%[0-9A-Fa-f]{2}|[\w\-.~])*")
+
+
+def _mask_pct_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """URLの中で %E7%91%9E… とエンコードされた値を、元の文字に戻して照合し、一致したら
+    置き換えた結果をエンコードし直して入れる（SharePoint・Teams のリンクはフォルダー名をこの形で持つ）"""
+    if "%" not in text:
+        return text, 0
+    from urllib.parse import quote, unquote
+    total = 0
+
+    def fix(m):
+        nonlocal total
+        token = m.group(0)
+        try:
+            plain = unquote(token, errors="strict")
+        except UnicodeDecodeError:
+            return token
+        if plain == token:
+            return token
+        new, n = apply_rules(plain, rules)
+        if not n:
+            return token
+        total += n
+        return quote(new, safe="-._~")
+
+    return _PCT_TOKEN.sub(fix, text), total
+
+
 def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
     import zipfile
@@ -816,6 +846,8 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
                 new_items.append((info, data))
                 continue
             new_xml, n = _sweep_xml_text(xml, literal_rules)
+            new_xml, n2 = _mask_pct_encoded(new_xml, literal_rules)
+            n += n2
             if n:
                 data = new_xml.encode("utf-8")
                 total += n
@@ -1073,6 +1105,8 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     text, enc, bom = _read_text_bytes(input_path.read_bytes())
     text = _unescape_text_for(text, suffix)
     new_text, count = apply_rules(text, rules)
+    new_text, n = _mask_pct_encoded(new_text, rules)
+    count += n
     if suffix in _MARKUP_SUFFIXES:
         new_text, n = _apply_markup_rules(new_text, rules)
         count += n
@@ -1548,6 +1582,11 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
                   regex_rules: list[MaskRule] | None) -> list[str]:
     """1つの文字列に対する残存検出の内訳を返す（監査の共通処理）"""
     stream = _norm_str(raw_val)
+    if "%" in raw_val:  # URLの中でエンコードされた値（%E7%91%9E…）も見る
+        from urllib.parse import unquote
+        plain = unquote(raw_val)
+        if plain != raw_val:
+            stream += "\n" + _norm_str(plain)
     hits = []
     for lit in literals:
         if lit in stream:
@@ -2301,6 +2340,8 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
     for xref, key, kind, val, spans in list(_iter_pdf_object_strings(doc)):
         if kind == "string":
             new, n = apply_rules(spans[0][2], rules)
+            new, n2 = _mask_pct_encoded(new, rules)  # リンク先URLの中のエンコードされた値
+            n += n2
             if n:
                 doc.xref_set_key(xref, key, fitz.get_pdf_str(new))
                 total += n
@@ -2308,6 +2349,8 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
         out, last, count = [], 0, 0
         for a, b, text in spans:
             new, n = apply_rules(text, rules)
+            new, n2 = _mask_pct_encoded(new, rules)
+            n += n2
             if n:
                 out += [val[last:a], fitz.get_pdf_str(new)]
                 last = b

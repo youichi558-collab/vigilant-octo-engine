@@ -27,6 +27,9 @@ def _norm(s: str) -> str:
 
 def find_in_text(text: str, secrets: list[str]) -> list[str]:
     stream = _norm(text)
+    if "%" in text:  # リンク先URLの中で %E7%91%9E… とエンコードされた値も見る
+        from urllib.parse import unquote
+        stream += "\n" + _norm(unquote(text))
     return [s for s in secrets if _norm(s) in stream]
 
 
