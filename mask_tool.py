@@ -841,6 +841,11 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
 # そのまま入る。画素は描き直さず（画質を落とさない）、情報の部分だけを切り取る。
 # 色の情報（JFIF・ICC・Adobe）は残し、向きは向きだけの最小の EXIF に入れ直す（縦写真が横倒しにならない）。
 _PNG_META_CHUNKS = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+# 残す塊（画素・色・透明・解像度・アニメーション）。ほかは捨てる: 名前の付く sPLT・pCAL、編集ソフトの独自の塊
+# （Fireworks の mkBS 等は、文字の層を含む編集前の元データを持つ。91周目まで残っていた）
+_PNG_KEEP_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"cHRM", b"gAMA", b"sBIT", b"sRGB", b"bKGD",
+                    b"pHYs", b"hIST", b"cICP", b"mDCv", b"cLLi", b"acTL", b"fcTL", b"fdAT"}
+_WEBP_KEEP_CHUNKS = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"}
 
 
 # 色の情報（ICC プロファイル）は色を正しく出すために残すが、説明・著作権等の文字の項目
@@ -998,7 +1003,7 @@ def _strip_png_metadata(data: bytes) -> bytes | None:
                 out += len(body).to_bytes(4, "big") + b"iCCP" + body + zlib.crc32(b"iCCP" + body).to_bytes(4, "big")
             except Exception:  # noqa: BLE001
                 pass  # 読めない色の情報は捨てる
-        elif kind not in _PNG_META_CHUNKS:
+        elif kind in _PNG_KEEP_CHUNKS:
             out += data[pos:pos + 12 + length]
         pos += 12 + length
         if kind == b"IEND":
@@ -1072,7 +1077,7 @@ def _strip_gif_metadata(data: bytes) -> bytes | None:
                     q += data[q] + 1
                 q += 1
                 block = data[pos:q]
-                if label == 0xFE:  # コメント
+                if label in (0xFE, 0x01):  # コメント・文字の拡張（Plain Text。文字そのものを持つ。表示するソフトは少ない）
                     pass
                 elif label == 0xFF and not data[pos + 3:pos + 14].startswith((b"NETSCAPE2.0", b"ANIMEXTS1.0")):
                     pass  # XMP 等のアプリの拡張（繰り返しの指定だけ残す）
@@ -1108,7 +1113,7 @@ def _strip_webp_metadata(data: bytes) -> bytes | None:
             return None
         chunks.append([tag, bytearray(body)])
         pos += 8 + size + (size & 1)
-    kept = [c for c in chunks if c[0] not in (b"EXIF", b"XMP ")]
+    kept = [c for c in chunks if c[0] in _WEBP_KEEP_CHUNKS]  # EXIF・XMP・独自の塊は捨てる
     for c in kept:
         if c[0] == b"ICCP":
             c[1] = bytearray(_scrub_icc(bytes(c[1])))  # 色の情報の文字の項目
