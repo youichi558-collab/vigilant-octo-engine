@@ -2652,6 +2652,8 @@ def extract_docx_text(source) -> str:
 # 段落の文字を持つ要素。w:delText は変更履歴で削除された文字で、画面には出ないが
 # ファイルには残っているため対象にする。
 _DOCX_TEXT_TAGS = ("t", "delText")
+# 数式の中の文字（m:t）。本文の文字と並べて照合する
+_M_T = "{http://schemas.openxmlformats.org/officeDocument/2006/math}t"
 
 
 def _paragraph_text_nodes(p_element) -> list:
@@ -2669,7 +2671,7 @@ def _paragraph_text_nodes(p_element) -> list:
     from docx.oxml.ns import qn
     txbx = qn("w:txbxContent")
     rt = qn("w:rt")
-    tags = {qn(f"w:{t}") for t in _DOCX_TEXT_TAGS}
+    tags = {qn(f"w:{t}") for t in _DOCX_TEXT_TAGS} | {_M_T}
     nodes = []
     for el in p_element.iter(*tags):
         parent = el.getparent()
@@ -2810,7 +2812,7 @@ def _iter_docx_part_texts(source):
 
 
 def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
-    """保存済みDOCXのコメント・脚注・文末脚注の本文と、全パートの作成者名の属性をマスクする"""
+    """保存済みDOCXの全パート（コメント・脚注・文末脚注・用語集 等）の段落と、作成者名の属性をマスクする"""
     import zipfile
     from lxml import etree
     try:
@@ -2831,11 +2833,12 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
                 new_items.append((info, data))
                 continue
             n = 0
-            if info.filename in _DOCX_NOTE_PARTS:
-                for p in root.iter(f"{{{_W_NS}}}p"):
-                    nodes = _paragraph_text_nodes(p)
-                    if nodes:
-                        n += _replace_in_text_nodes(nodes, rules)
+            # 段落はどのパートでも洗う（コメント・脚注に加え、段落や表を丸ごと囲むコンテンツコントロール・
+            # 用語集など、python-docx の段落一覧に出てこない所がある。処理済みの段落は一致しないので二重にならない）
+            for p in root.iter(f"{{{_W_NS}}}p"):
+                nodes = _paragraph_text_nodes(p)
+                if nodes:
+                    n += _replace_in_text_nodes(nodes, rules)
             for el in root.iter():
                 for key, val in list(el.attrib.items()):
                     if _local_name(key) in _DOCX_PERSON_ATTRS and val:

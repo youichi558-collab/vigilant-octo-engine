@@ -78,3 +78,66 @@ def test_xlsx_rich_text_cell(tmp_path):
     out = tmp_path / "out.xlsx"
     mask_xlsx(src, out, RULES)
     assert not ooxml_leaks(out, [SECRET])
+
+
+# ---------- 29周目: 段落ごと囲むコンテンツコントロール・数式・用語集 ----------
+# 段落を丸ごと囲むコンテンツコントロール（申請書・帳票のひな形の入力欄でよく使う）と数式の中で
+# 値が書式の切れ目で分かれていると残った（python-docx の段落一覧に出てこないため）
+
+def _r(t):
+    return f'<w:r><w:t xml:space="preserve">{t}</w:t></w:r>'
+
+
+_MATH = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+_DOCX_CASES = {
+    "段落を囲むコンテンツコントロール":
+        f'<w:sdt><w:sdtPr/><w:sdtContent><w:p>{_r("瑞穂")}{_r("野ケミカル")}</w:p></w:sdtContent></w:sdt>',
+    "表を囲むコンテンツコントロール":
+        f'<w:sdt><w:sdtPr/><w:sdtContent><w:tbl><w:tr><w:tc><w:p>{_r("瑞穂")}{_r("野ケミカル")}</w:p>'
+        '</w:tc></w:tr></w:tbl></w:sdtContent></w:sdt>',
+    "数式": f'<w:p><m:oMath {_MATH}><m:r><m:t>瑞穂</m:t></m:r><m:r><m:t>野ケミカル</m:t></m:r></m:oMath></w:p>',
+    "数式と本文": f'<w:p>{_r("瑞穂")}<m:oMath {_MATH}><m:r><m:t>野ケミカル</m:t></m:r></m:oMath></w:p>',
+}
+
+
+@pytest.mark.parametrize("case", list(_DOCX_CASES))
+def test_docx_split_in_block_containers(tmp_path, case):
+    import docx
+    from builders import rewrite_zip
+    from mask_tool import audit_file
+    src = tmp_path / "a.docx"
+    d = docx.Document()
+    d.add_paragraph("hello")
+    d.save(src)
+    rewrite_zip(src, {"word/document.xml": lambda x: x.replace("<w:body>", "<w:body>" + _DOCX_CASES[case], 1)})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.docx"
+    mask_docx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])
+    assert audit_file("out.docx", out.read_bytes(), [SECRET]) == []
+    assert "hello" in [p.text for p in docx.Document(out).paragraphs]
+
+
+def test_docx_split_in_glossary(tmp_path):
+    """用語集（定型句・クイックパーツ。word/glossary/document.xml）の中で分かれた値"""
+    import docx
+    from builders import rewrite_zip
+    src = tmp_path / "a.docx"
+    d = docx.Document()
+    d.add_paragraph("hello")
+    d.save(src)
+    glossary = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:glossaryDocument xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f'<w:docParts><w:docPart><w:docPartPr><w:name w:val="x"/></w:docPartPr><w:docPartBody><w:p>{_r("瑞穂")}{_r("野ケミカル")}</w:p>'
+                '</w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>')
+    rel = ('<Relationship Id="rIdG" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" '
+           'Target="glossary/document.xml"/></Relationships>')
+    ct = ('<Override PartName="/word/glossary/document.xml" '
+          'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml"/></Types>')
+    rewrite_zip(src, {"word/_rels/document.xml.rels": lambda x: x.replace("</Relationships>", rel),
+                      "[Content_Types].xml": lambda x: x.replace("</Types>", ct)},
+                add={"word/glossary/document.xml": glossary})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.docx"
+    mask_docx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])
