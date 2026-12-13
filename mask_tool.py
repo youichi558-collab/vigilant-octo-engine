@@ -6686,6 +6686,63 @@ def _mask_drawingml_paragraphs(path: Path, prefix: str, rules: list[MaskRule]) -
     return total
 
 
+def _pptx_hidden_places(parts: dict) -> list[str]:
+    """文字のある見えない場所（非表示のスライド・隠した図形・スライドの外に置いた図形）"""
+    from lxml import etree
+    p_ns, a_ns = _OOXML_P_NS, _A_NS
+    try:
+        pres = etree.fromstring(parts["ppt/presentation.xml"])
+        size = pres.find(f"{{{p_ns}}}sldSz")
+        cx, cy = int(size.get("cx")), int(size.get("cy"))
+        rels = etree.fromstring(parts["ppt/_rels/presentation.xml.rels"])
+    except (KeyError, etree.XMLSyntaxError, TypeError, ValueError, AttributeError):
+        return []
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    targets = {r.get("Id"): r.get("Target") for r in rels}
+    order = [targets.get(e.get(f"{{{r_ns}}}id")) for e in pres.iter(f"{{{p_ns}}}sldId")]
+    hidden_slides, hidden_shapes, off_slide = [], set(), set()
+    for no, target in enumerate(order, 1):
+        name = "ppt/" + (target or "").lstrip("/").replace("../", "")
+        data = parts.get(name) or parts.get((target or "").lstrip("/"))
+        if not data:
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            continue
+
+        def has_text(el):
+            return any((t.text or "").strip() for t in el.iter(f"{{{a_ns}}}t"))
+
+        if root.get("show") in ("0", "false") and has_text(root):
+            hidden_slides.append(no)
+            continue
+        for sp in root.iter(f"{{{p_ns}}}sp", f"{{{p_ns}}}grpSp", f"{{{p_ns}}}graphicFrame"):
+            nv = next((c for c in sp.iter(f"{{{p_ns}}}cNvPr")), None)
+            if nv is not None and nv.get("hidden") in ("1", "true") and has_text(sp):
+                hidden_shapes.add(no)
+                continue
+            off = sp.find(f"{{{p_ns}}}spPr/{{{a_ns}}}xfrm/{{{a_ns}}}off")
+            ext = sp.find(f"{{{p_ns}}}spPr/{{{a_ns}}}xfrm/{{{a_ns}}}ext")
+            if off is None or ext is None or not has_text(sp):
+                continue
+            try:
+                x, y = int(off.get("x")), int(off.get("y"))
+                w, h = int(ext.get("cx")), int(ext.get("cy"))
+            except (TypeError, ValueError):
+                continue
+            if x >= cx or y >= cy or x + w <= 0 or y + h <= 0:
+                off_slide.add(no)
+    out = []
+    if hidden_slides:
+        out.append("非表示のスライド（スライド " + _page_list(hidden_slides) + "）")
+    if hidden_shapes:
+        out.append("隠した図形（オブジェクトの選択と表示で非表示。スライド " + _page_list(sorted(hidden_shapes)) + "）")
+    if off_slide:
+        out.append("スライドの外に置いた図形（スライド " + _page_list(sorted(off_slide)) + "）")
+    return out
+
+
 def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     import zipfile
@@ -6694,6 +6751,11 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     with zipfile.ZipFile(input_path) as z:
         infos = z.infolist()
         parts = {i.filename: z.read(i.filename) for i in infos}
+
+    hidden_places = _pptx_hidden_places(parts)
+    if hidden_places:
+        _warn("画面に見えない所に文字があります: " + "、".join(hidden_places) + "。中の文字もマスクの対象ですが、"
+              "スライドショー・PDF・印刷に出ず見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
 
     total = 0
     for name in list(parts):
