@@ -439,6 +439,141 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     return xml, total
 
 
+# ---- 文書に貼った写真の埋め込み情報 ----
+# スマホ・デジカメの写真を文書に貼ると、JPEG の EXIF（撮影者・説明・著作権・GPS）、XMP、コメントが
+# そのまま入る。画素は描き直さず（画質を落とさない）、情報の部分だけを切り取る。
+# 色の情報（JFIF・ICC・Adobe）は残し、向きは向きだけの最小の EXIF に入れ直す（縦写真が横倒しにならない）。
+_PNG_META_CHUNKS = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+
+
+def _strip_jpeg_metadata(data: bytes) -> bytes | None:
+    """JPEG の情報部分を取り除いたものを返す。変わらなければそのまま、読めなければ None"""
+    import io
+    from PIL import Image
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    out = bytearray(b"\xff\xd8")
+    orientation = None
+    try:
+        exif = Image.open(io.BytesIO(data)).getexif()
+        orientation = exif.get(0x0112)
+    except Exception:  # noqa: BLE001
+        pass
+    if orientation and orientation != 1:
+        ex = Image.Exif()
+        ex[0x0112] = orientation
+        payload = ex.tobytes()
+        if not payload.startswith(b"Exif"):
+            payload = b"Exif\x00\x00" + payload
+        out += b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    pos, n = 2, len(data)
+    while pos + 2 <= n:
+        if data[pos] != 0xFF:
+            return None
+        marker = data[pos + 1]
+        if marker == 0xFF:  # 詰め物
+            pos += 1
+            continue
+        if marker == 0xD9:  # 画像の終わり。後ろの余分なデータ（別の画像・情報）は捨てる
+            out += b"\xff\xd9"
+            return bytes(out)
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            out += data[pos:pos + 2]
+            pos += 2
+            continue
+        if pos + 4 > n:
+            return None
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        seg = data[pos:pos + 2 + length]
+        body = data[pos + 4:pos + 2 + length]
+        keep = True
+        if marker == 0xFE or (0xE1 <= marker <= 0xEF and marker not in (0xE2, 0xEE)):
+            keep = False  # コメント・EXIF・XMP・その他のアプリ情報
+        elif marker == 0xE2 and not body.startswith(b"ICC_PROFILE\x00"):
+            keep = False  # APP2 のうち色の情報（ICC）以外（MPF の別画像の一覧等）
+        if keep:
+            out += seg
+        pos += 2 + length
+        if marker == 0xDA:  # 画像データ。次の区切りまでそのまま写す
+            start = pos
+            while pos + 1 < n:
+                if data[pos] == 0xFF and data[pos + 1] not in (0x00,) and not (0xD0 <= data[pos + 1] <= 0xD7):
+                    break
+                pos += 1
+            out += data[start:pos]
+    return None
+
+
+def _strip_png_metadata(data: bytes) -> bytes | None:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    out = bytearray(data[:8])
+    pos = 8
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        if kind not in _PNG_META_CHUNKS:
+            out += data[pos:pos + 12 + length]
+        pos += 12 + length
+        if kind == b"IEND":
+            return bytes(out)  # 後ろの余分なデータは捨てる
+    return None
+
+
+def _strip_image_metadata(data: bytes) -> bytes | None:
+    """埋め込み情報を取り除いた画像を返す（JPEG/PNG）。変わらない・対象外なら None"""
+    new = _strip_jpeg_metadata(data) if data[:2] == b"\xff\xd8" else _strip_png_metadata(data)
+    return new if new is not None and new != data else None
+
+
+def _strip_ooxml_image_metadata(path: Path) -> int:
+    import zipfile
+    changed = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if "/media/" in name and name.lower().endswith((".jpg", ".jpeg", ".jpe", ".jfif", ".png")):
+                new = _strip_image_metadata(z.read(name))
+                if new is not None:
+                    changed[name] = new
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+        _warn(f"貼り付けた写真・画像の埋め込み情報（撮影日時・位置情報・撮影者等。{len(changed)}件）を取り除きました")
+    return len(changed)
+
+
+def _strip_pdf_image_metadata(path: Path) -> int:
+    """PDFに貼った JPEG（DCTDecode のまま入る）の埋め込み情報を取り除く"""
+    import fitz
+    doc = fitz.open(str(path))
+    count = 0
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref) or "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+                continue
+            raw = doc.xref_stream_raw(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        new = _strip_jpeg_metadata(raw)
+        if new is not None and new != raw:
+            filt = doc.xref_get_key(xref, "Filter")[1]
+            doc.update_stream(xref, new, compress=False)
+            doc.xref_set_key(xref, "Filter", filt)
+            count += 1
+    if count:
+        tmp = path.with_suffix(".img.pdf")
+        doc.save(str(tmp), garbage=3, deflate=True)
+        doc.close()
+        tmp.replace(path)
+        _warn(f"貼り付けた写真の埋め込み情報（撮影日時・位置情報・撮影者等。{count}件）を取り除きました")
+    else:
+        doc.close()
+    return count
+
+
 # Office が自動で書き込む「手元のフォルダーの場所」。Excel は保存した場所を absPath に、
 # Word はテンプレートの場所を、どの形式も別ファイルへのリンク先をフルパスで持つ
 # （C:\\Users\\<Windowsのユーザー名>\\Documents\\<客先名>様\\…）。画面に出ず、入力した値とも
@@ -2227,6 +2362,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     _strip_local_paths(output_path)
+    _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
@@ -3077,6 +3213,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     _strip_local_paths(output_path)
+    _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
     _quote_masked_sheet_refs(output_path)
@@ -3317,6 +3454,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
     _strip_local_paths(output_path)
+    _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
@@ -3572,6 +3710,7 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     if suffix == ".pdf":
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
         _clear_pdf_creator_fields(output_path)
+        _strip_pdf_image_metadata(output_path)
         print(f"  [PDF ]  {count:4d}箇所 黒塗り  → {output_path.name}")
     elif suffix == ".docx":
         count = mask_docx(input_path, output_path, rules, image_parts)
