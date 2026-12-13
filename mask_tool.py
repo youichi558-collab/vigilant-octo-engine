@@ -8838,6 +8838,37 @@ def _normalize_zip_bytes(data: bytes) -> bytes:
     return buf.getvalue()
 
 
+def _drop_ooxml_signatures(input_path: Path, output_path: Path) -> None:
+    """デジタル署名（_xmlsignatures/。署名者の証明書＝名前・会社名・メールアドレス、署名のコメント）を
+    取り除く（115周目）。マスクで中身が変わると署名はどのみち無効になり、証明書の中の名前は Base64 の中の
+    さまざまな文字コードで入るので、書き換えて残すより取り除く。Excel は保存し直しで黙って消えていた"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(input_path) as z:
+            had = any(n.startswith("_xmlsignatures/") for n in z.namelist())
+        with zipfile.ZipFile(output_path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return
+    drop = {n for n in parts if n.startswith("_xmlsignatures/")}
+    if drop:
+        rels = parts.get("_rels/.rels", b"").decode("utf-8", "replace")
+        rels = re.sub(r'<Relationship\b[^>]*digital-signature[^>]*/>', "", rels)
+        parts["_rels/.rels"] = rels.encode("utf-8")
+        ct = parts.get("[Content_Types].xml", b"").decode("utf-8", "replace")
+        ct = re.sub(r'<Override\b[^>]*PartName="/_xmlsignatures/[^"]*"[^>]*/>', "", ct)
+        ct = re.sub(r'<Default\b[^>]*digital-signature[^>]*/>', "", ct)
+        parts["[Content_Types].xml"] = ct.encode("utf-8")
+        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info in infos:
+                if info.filename not in drop:
+                    z.writestr(info, parts[info.filename])
+    if had:
+        _warn("デジタル署名（署名者の証明書＝名前・会社名・メールアドレス、署名のコメント）を取り除きました"
+              "（マスクで中身が変わると署名はどのみち無効になるため）。マスクではなく欠落です")
+
+
 def _normalize_ooxml_zip(path: Path) -> None:
     data = path.read_bytes()
     new = _normalize_zip_bytes(data)
@@ -8892,6 +8923,7 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
         count = mask_text_file(input_path, output_path, rules)
         print(f"  [TEXT]  {count:4d}箇所 ラベル置換 → {output_path.name}")
     if suffix in (".docx", ".xlsx", ".pptx"):
+        _drop_ooxml_signatures(input_path, output_path)
         _normalize_ooxml_zip(output_path)  # ZIP そのものの注釈・付加情報を残さない
     return collected_warnings()
 
