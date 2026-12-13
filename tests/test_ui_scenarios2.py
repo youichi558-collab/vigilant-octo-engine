@@ -437,3 +437,38 @@ def test_value_letter_case_differs_from_text(page, tmp_path):
     _value_field(page, "customer_full").fill("Mizuho Kogyo")
     out = _run(page, tmp_path)
     assert "mizuho" not in out.read_text(encoding="utf-8").lower()
+
+
+def test_image_select_all_and_clear_all(page, tmp_path):
+    """画像一覧の「すべて選択」で塗れる画像が全部選ばれて塗られ、「すべて解除」で全部外れる"""
+    import zipfile
+    src = FILES / "03_提案書.pptx"
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    tiles = page.locator("#imageGrid > div[data-part]")
+    assert tiles.count() >= 2, "前提: 画像が複数ある"
+    # 比べる元: 何も選ばずに実行した結果（埋め込みの表示用画像は選ばなくても自動で塗られる）
+    with zipfile.ZipFile(_run(page, tmp_path)) as z0:
+        base = {n: z0.read(n) for n in z0.namelist()}
+    page.click("#imagePanel .btn-bulk:has-text('すべて選択')")
+    maskable = [t for t in tiles.all() if t.get_attribute("data-maskable") != "0"]
+    assert maskable and all(t.get_attribute("data-selected") == "1" for t in maskable)
+    # 塗れない形式は選ばない
+    assert all(t.get_attribute("data-selected") != "1"
+               for t in tiles.all() if t.get_attribute("data-maskable") == "0")
+    out = _run(page, tmp_path)
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(out) as b:
+        for t in maskable:
+            part = t.get_attribute("data-part")
+            assert a.read(part) != b.read(part), f"すべて選択したのに塗られていない: {part}"
+        assert any(base[t.get_attribute("data-part")] != b.read(t.get_attribute("data-part"))
+                   for t in maskable), "選んでも選ばなくても結果が同じ"
+
+    page.click("#imagePanel .btn-bulk:has-text('すべて解除')")
+    assert all(t.get_attribute("data-selected") != "1" for t in tiles.all())
+    assert all(t.locator("div").filter(has_text="✓").first.is_hidden() for t in maskable)
+    out2 = _run(page, tmp_path)
+    with zipfile.ZipFile(out2) as b:
+        for t in maskable:
+            part = t.get_attribute("data-part")
+            assert base[part] == b.read(part), f"すべて解除したのに塗られた: {part}"

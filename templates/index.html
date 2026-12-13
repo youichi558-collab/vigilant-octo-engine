@@ -433,7 +433,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v27 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v28 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -580,6 +580,10 @@
         <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
         ロゴ・画像の黒塗り選択
         <span style="font-size:11px; font-weight:400; color:#888;">クリックで選択</span>
+        <span class="bulk-btns">
+          <button type="button" class="btn-bulk" onclick="setAllImagesSelected(true)">すべて選択</button>
+          <button type="button" class="btn-bulk" onclick="setAllImagesSelected(false)">すべて解除</button>
+        </span>
       </div>
       <div id="imageGrid" style="display:flex; flex-wrap:wrap; gap:8px; padding:4px 0 8px;"></div>
       <div id="imageLoading" style="font-size:12px; color:#888; padding:8px 0;">画像を読み込み中…</div>
@@ -719,6 +723,11 @@ function renderAutoScanList() {
 }
 
 // 一覧のチェックをまとめて入れる／外す
+// 画像一覧: 塗れる画像だけをまとめて選ぶ／外す（塗れない形式は選ばせない）
+function setAllImagesSelected(on) {
+  document.querySelectorAll('#imageGrid > div[data-maskable="1"]').forEach(el => el.setSelected(on));
+}
+
 function setAllChecked(listId, on) {
   document.querySelectorAll('#' + listId + ' .candidate-item input[type=checkbox]').forEach(cb => {
     if (cb.checked !== on) {
@@ -1317,6 +1326,12 @@ async function loadImagesInner(file, gen) {
       wrap.appendChild(thumb);
       wrap.appendChild(badge);
 
+      wrap.dataset.maskable = maskable ? '1' : '0';
+      wrap.setSelected = on => {
+        wrap.dataset.selected = on ? '1' : '0';
+        wrap.style.borderColor = on ? '#e63946' : '#d0d0d8';
+        badge.style.display = on ? 'block' : 'none';
+      };
       if (!maskable) {
         wrap.style.cursor = 'not-allowed';
         wrap.style.opacity = '0.45';
@@ -1325,12 +1340,7 @@ async function loadImagesInner(file, gen) {
         note.textContent = '非対応形式';
         wrap.appendChild(note);
       } else {
-        wrap.addEventListener('click', () => {
-          const selected = wrap.dataset.selected === '1';
-          wrap.dataset.selected = selected ? '0' : '1';
-          wrap.style.borderColor = selected ? '#d0d0d8' : '#e63946';
-          badge.style.display = selected ? 'none' : 'block';
-        });
+        wrap.addEventListener('click', () => wrap.setSelected(wrap.dataset.selected !== '1'));
       }
       imageGrid.appendChild(wrap);
     });
