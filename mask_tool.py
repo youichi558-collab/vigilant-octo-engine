@@ -680,6 +680,37 @@ def _local_target_basename(target: str) -> str | None:
     return base.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
 
 
+def _strip_field_code_paths(xml: str) -> tuple[str, int]:
+    """Word のフィールドコード（w:instrText・w:fldSimple の instr）の中の手元・共有フォルダーの場所を取り除く。
+    フィールドコードは複数の run に分かれることがあるので、段落ごとにつないで扱う"""
+    from lxml import etree
+    try:
+        root = etree.fromstring(xml.encode("utf-8"))
+    except etree.XMLSyntaxError:
+        return xml, 0
+    w = _OOXML_W_NS
+    count = 0
+    for para in root.iter(f"{{{w}}}p"):
+        nodes = list(para.iter(f"{{{w}}}instrText"))
+        if nodes:
+            joined = "".join(n.text or "" for n in nodes)
+            fixed, k = _WIN_DIRS.subn("", joined)
+            if k:
+                nodes[0].text = fixed
+                for n in nodes[1:]:
+                    n.text = ""
+                count += k
+    for el in root.iter(f"{{{w}}}fldSimple"):
+        instr = el.get(f"{{{w}}}instr") or ""
+        fixed, k = _WIN_DIRS.subn("", instr)
+        if k:
+            el.set(f"{{{w}}}instr", fixed)
+            count += k
+    if not count:
+        return xml, 0
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True).decode("utf-8"), count
+
+
 def _strip_local_paths(path: Path) -> int:
     """保存場所（absPath）を消し、別ファイルへのリンク先・テンプレートの場所をファイル名だけにする"""
     import zipfile
@@ -702,6 +733,11 @@ def _strip_local_paths(path: Path) -> int:
                     if n:
                         new = new[:block.start()] + fixed + new[block.end():]
                         count += n
+            if name.startswith("word/") and ("instrText" in new or "fldSimple" in new):
+                # フィールドコードの中のパス（Excel の表のリンク貼り付け LINK・INCLUDEPICTURE・INCLUDETEXT・
+                # HYPERLINK "file:///…"）。フォルダー部分を取り除き、ファイル名は残す
+                new, n = _strip_field_code_paths(new)
+                count += n
             if name == "docProps/app.xml" and "HyperlinkBase" in new:
                 # 「ハイパーリンクの基点」（プロパティの詳細）。手元・共有フォルダーの場所なら取り除く
                 def drop_base(m):

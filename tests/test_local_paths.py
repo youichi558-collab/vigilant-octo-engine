@@ -214,3 +214,32 @@ def test_web_hyperlink_base_kept(tmp_path, rules, secret_map):
     out = tmp_path / "out.docx"
     process_file(src, out, rules)
     assert "https://example.com/docs/" in zipfile.ZipFile(out).read("docProps/app.xml").decode()
+
+
+# ---------- 38周目: Word のフィールドコードの中のパス ----------
+# Excel の表を「リンク貼り付け」すると LINK フィールドが元のブックをフルパスで持つ。
+# INCLUDEPICTURE・INCLUDETEXT・HYPERLINK "file:///…" も同様。フィールドコードは画面に出ないが残っていた
+
+@pytest.mark.parametrize("instr", [
+    r' LINK Excel.Sheet.12 "C:\\Users\\suzuki.ichiro\\Desktop\\Yamada_case\\mitsumori.xlsx" "Sheet1!R1C1:R5C3" \a \p ',
+    r' INCLUDEPICTURE "\\\\fileserver\\share\\Yamada_case\\mitsumori.png" \* MERGEFORMATINET ',
+    r' HYPERLINK "file:///C:/Users/suzuki.ichiro/Yamada_case/mitsumori.xlsx" ',
+])
+def test_field_code_paths_removed(tmp_path, rules, secret_map, instr):
+    import zipfile
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    half = len(instr) // 2  # フィールドコードが2つの run に分かれた形も作る
+    frag = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            f'<w:r><w:instrText xml:space="preserve">{instr[:half]}</w:instrText></w:r>'
+            f'<w:r><w:instrText xml:space="preserve">{instr[half:]}</w:instrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>x</w:t></w:r>'
+            '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+            f'<w:p><w:fldSimple w:instr="{instr.replace(chr(34), "&quot;")}"><w:r><w:t>y</w:t></w:r></w:fldSimple></w:p>')
+    rewrite_zip(src, {"word/document.xml": lambda x: x.replace("<w:body>", "<w:body>" + frag, 1)})
+    out = tmp_path / "out.docx"
+    warnings = process_file(src, out, rules)
+    xml = zipfile.ZipFile(out).read("word/document.xml").decode()
+    for s in ("suzuki.ichiro", "fileserver", "Yamada_case"):
+        assert s not in xml, s
+    assert xml.count("mitsumori.") == 2, "ファイル名は残す"
+    assert any("フォルダー" in w for w in warnings), warnings
