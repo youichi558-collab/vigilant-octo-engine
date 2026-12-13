@@ -2,8 +2,8 @@
 
 「黒塗り」のつもりで黒い四角を描いた・注釈を重ねた・白い四角で消したものは、見た目は隠れていても
 文字はそのまま残り、選択・コピー・取り出しで読める（よくある漏洩の形）。マスクする値として
-入力していない文字だと、そのまま残っていた。上に重ねた不透明な図形で隠れた文字は、
-取り除いても見た目は変わらないので、値に関係なく取り除く。
+入力していない文字だと、何も知らせずに残っていた。
+利用者の決定（2026-12-13）: 見えない文字は取り除かず、知らせるだけ。値に一致したものは通常どおり黒塗り。
 """
 import fitz
 import pytest
@@ -29,7 +29,7 @@ def _box(pg):
 
 
 @pytest.mark.parametrize("how", ["black_rect", "white_rect", "square_annot"])
-def test_text_under_opaque_box_removed(tmp_path, how):
+def test_text_under_opaque_box_warned(tmp_path, how):
     d, pg = _page()
     box = _box(pg)
     if how == "black_rect":
@@ -45,9 +45,12 @@ def test_text_under_opaque_box_removed(tmp_path, how):
     assert "SECRETCO" in fitz.open(src)[0].get_text()
     warnings = process_file(src, out, RULES)
     text = fitz.open(out)[0].get_text()
-    assert "SECRETCO" not in text, text
-    assert "Customer:" in text and "Ltd" in text, "隠れていない文字まで消えた"
-    assert any("隠れていた文字" in w for w in warnings), warnings
+    assert "SECRETCO" in text and "Customer:" in text, "知らせるだけのはずが文字が変わった"
+    assert any("隠れている文字" in w for w in warnings), warnings
+    # マスクする値に入れれば、隠れていても黒塗りで消える
+    out2 = tmp_path / "out2.pdf"
+    process_file(src, out2, build_literal_rules([("SECRETCO", "《マスク》")]))
+    assert "SECRETCO" not in fitz.open(out2)[0].get_text()
 
 
 def test_box_below_text_and_transparent_box_kept(tmp_path):
@@ -70,4 +73,4 @@ def test_box_below_text_and_transparent_box_kept(tmp_path):
     text = fitz.open(out)[0].get_text()
     for w in ("WHITE ON BLACK", "HALF COVERED", "HIGHLIGHTED"):
         assert w in text, text
-    assert not any("隠れていた文字" in w for w in warnings), warnings
+    assert not any("隠れている文字" in w for w in warnings), warnings

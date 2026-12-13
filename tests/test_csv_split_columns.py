@@ -48,3 +48,31 @@ def test_markdown_table_columns(tmp_path):
     assert "鈴木" not in lines[2] and "一郎" not in lines[2] and "《氏名》" in lines[2], lines
     assert lines[3] == "| 2 | 佐藤 | 花子 |"
     assert audit_file(out.name, out.read_bytes(), [NAME]) == []
+
+
+# JSON の別々の項目（"姓": "鈴木", "名": "一郎"）も両方消す（利用者の決定 2026-12-13）
+@pytest.mark.parametrize("body", [
+    '{"id": 1, "姓": "鈴木", "名": "一郎", "部署": "営業"}',
+    '{"people": [["鈴木", "一郎"], ["佐藤", "花子"]]}',
+    '{\n  "sei": "鈴木",\n  "mei": "一郎"\n}',
+], ids=["object", "array", "pretty"])
+def test_json_separate_fields(tmp_path, body):
+    import json
+    src, out = tmp_path / "in.json", tmp_path / "out.json"
+    src.write_text(body, encoding="utf-8")
+    assert audit_file(src.name, src.read_bytes(), [NAME]), "マスク後検査が見つけられない"
+    process_file(src, out, RULES)
+    text = out.read_text(encoding="utf-8")
+    json.loads(text)  # 形が崩れない
+    assert "鈴木" not in text and "一郎" not in text and "《氏名》" in text, text
+    assert audit_file(out.name, out.read_bytes(), [NAME]) == []
+    if "佐藤" in body:
+        assert "佐藤" in text and "花子" in text
+
+
+def test_json_unrelated_fields_untouched(tmp_path):
+    src, out = tmp_path / "in.json", tmp_path / "out.json"
+    body = '{"a": "鈴木", "b": "工業", "c": "一郎"}'
+    src.write_text(body, encoding="utf-8")
+    process_file(src, out, RULES)
+    assert out.read_text(encoding="utf-8") == body

@@ -2032,7 +2032,10 @@ _CSV_SEP = r'[ \t]*"?[ \t]*,[ \t]*"?[ \t]*'
 _CSV_SEP_RE = re.compile(_CSV_SEP)
 # Markdown の表の列の区切り（| 鈴木 | 一郎 |）
 _MD_CELL_SEP = r"[ \t]*(?<!\\)\|[ \t]*"
-_COL_SEPS = {".csv": _CSV_SEP, ".md": _MD_CELL_SEP}
+# JSON の続く2つの文字の値（{"姓": "鈴木", "名": "一郎"} / ["鈴木", "一郎"]）。値の終わりの " から、
+# 次の項目の名前と : を挟んで、次の値の始まりの " まで（利用者の決定 2026-12-13: 両方消す）
+_JSON_VALUE_SEP = r'"\s*,\s*(?:"(?:[^"\\\n]|\\.)*"\s*:\s*)?"'
+_COL_SEPS = {".csv": _CSV_SEP, ".md": _MD_CELL_SEP, ".json": _JSON_VALUE_SEP}
 
 
 def _csv_split_rules(rules: list[MaskRule], sep: str = _CSV_SEP) -> list[MaskRule]:
@@ -2728,8 +2731,10 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
     if suffix in _COL_SEPS and literal_texts:  # 列に分けて入れた値（姓,名 / Markdown の表）
         seen = {h for f in flagged for h in f["hits"]}
         sep_re = re.compile(_COL_SEPS[suffix])
-        for i, line in enumerate(text.splitlines()):
-            if not sep_re.search(line):
+        # JSON は項目が行をまたぐ（整形した JSON）ので、区切りを除いてから行に分ける
+        lines = sep_re.sub("", text).splitlines() if suffix == ".json" else text.splitlines()
+        for i, line in enumerate(lines):
+            if suffix != ".json" and not sep_re.search(line):
                 continue
             for f in audit_text_blob(sep_re.sub("", line), literal_texts, None, False,
                                      unit=f"行{i + 1}（列の区切りを除いた文字）"):
@@ -4162,10 +4167,10 @@ def _blank_hidden_pdf_image_parts(doc) -> int:
 _PDF_MARKUP_ANNOTS = {"Highlight", "Underline", "Squiggly", "StrikeOut"}
 
 
-def _remove_text_under_opaque_shapes(page) -> int:
-    """上に重ねた不透明な四角（黒塗りのつもりの黒い四角・白い四角・塗った注釈）で隠れた文字を、
-    値に関係なく取り除く。見た目は隠れていても文字は残り、選択・コピー・取り出しで読めるため。
-    隠れているので、取り除いても見た目は変わらない。取り除いた文字の数を返す"""
+def _count_text_under_opaque_shapes(page) -> int:
+    """上に重ねた不透明な四角（黒塗りのつもりの黒い四角・白い四角・塗った注釈）で隠れた文字を数える。
+    見た目は隠れていても文字は残り、選択・コピー・取り出しで読める。取り除かずに知らせる
+    （利用者の決定 2026-12-13: 見えない文字は知らせるだけ。マスクする値に一致したものは通常どおり黒塗り）"""
     import fitz
     try:
         drawings = page.get_drawings()
@@ -4204,10 +4209,7 @@ def _remove_text_under_opaque_shapes(page) -> int:
                 continue
             c = fitz.Point((bb.x0 + bb.x1) / 2, (bb.y0 + bb.y1) / 2)
             if any(r.contains(c) for r in above):
-                page.add_redact_annot(fitz.Rect(c.x - 0.2, c.y - 0.2, c.x + 0.2, c.y + 0.2), fill=False)
                 count += 1
-    if count:
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
     return count
 
 
@@ -4382,7 +4384,7 @@ def mask_pdf(
         # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
         if _remove_pdf_text_outside_view(doc, page):
             outside_pages.append(i + 1)
-        n_cov = _remove_text_under_opaque_shapes(page)
+        n_cov = _count_text_under_opaque_shapes(page)
         if n_cov:
             covered_text += n_cov
             covered_text_pages.append(i + 1)
@@ -4514,9 +4516,9 @@ def mask_pdf(
         _warn(f"文書情報・XMP・その他の文字列に入っていた手元・共有フォルダーの場所（{_PDF_PATHS_STRIPPED[0]}件）を"
               "取り除きました（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
     if covered_text:
-        _warn(f"上に重ねた四角（黒い四角・白い四角・塗った注釈）で隠れていた文字（{covered_text}文字）を取り除きました"
-              "（見た目だけの黒塗りは、文字が残っていて選択・コピーで読めるため。見た目は変わりません。"
-              f"ページ {_page_list(covered_text_pages)}）")
+        _warn(f"上に重ねた四角（黒い四角・白い四角・塗った注釈）で隠れている文字（{covered_text}文字）があります。"
+              "見た目だけの黒塗りは、文字が残っていて選択・コピーで読めます。マスクする値の入力し忘れが無いか"
+              f"候補の一覧で確かめてください（ページ {_page_list(covered_text_pages)}）")
     if clipped_pages:
         _warn("切り抜きの形の外に置かれて見えていなかった文字に値があったので、取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(sorted(clipped_pages))}）")
@@ -4976,10 +4978,11 @@ def _docx_run_white_on_white(r, rpr, w: str) -> bool:
     return True
 
 
-def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
-    """Word の隠し文字（書式・スタイルの「隠し文字」）を取り除き、黒い蛍光ペン・黒い網掛けに黒い文字
-    （黒塗りのつもりで塗っただけの文字）を同じ長さの ■ にする。どちらも画面では読めないので、見て
-    確認する人が気づかず、文字は残ってコピーで読めるため。戻り値: (隠し文字の数, 黒い帯の文字の数)"""
+def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
+    """Word の隠し文字（書式・スタイルの「隠し文字」）・黒い蛍光ペン・黒い網掛けに黒い文字（黒塗りのつもりで
+    塗っただけの文字）・白い紙の上の白い文字を数えて知らせる。どれも画面では読めないので見て確認する人が
+    気づかないが、文字は残ってコピーで読める。取り除かない（利用者の決定 2026-12-13: 知らせるだけ）。
+    戻り値: (隠し文字の数, 黒い帯の文字の数)"""
     import zipfile
     from lxml import etree
     w = f"{{{_W_NS}}}"
@@ -4997,18 +5000,15 @@ def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
         except etree.XMLSyntaxError:
             pass
     hidden, black, n_white = 0, 0, 0
-    new_items, changed = [], False
     doc_xml = dict((i.filename, d) for i, d in items).get("word/document.xml", b"")
     has_background = b"<w:background" in doc_xml
     for info, data in items:
         name = info.filename
         if not (name.startswith("word/") and name.endswith(".xml")) or b"<w:r" not in data and b":r>" not in data:
-            new_items.append((info, data))
             continue
         try:
             root = etree.fromstring(data)
         except etree.XMLSyntaxError:
-            new_items.append((info, data))
             continue
         n_h = n_b = 0
         for r in root.iter(f"{w}r"):
@@ -5035,35 +5035,25 @@ def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
                 if rpr is not None and _docx_run_white_on_white(r, rpr, w) and not has_background:
                     n_white += sum(len((t.text or "").strip()) for t in r.iter(f"{w}t"))
                 continue
+            # 取り除かずに数えて知らせる（利用者の決定 2026-12-13: 見えない文字は知らせるだけ）
             for t in r.iter(f"{w}t"):
                 if not t.text:
                     continue
                 if is_hidden:
                     n_h += len(t.text.strip())
-                    t.text = ""
                 else:
                     n_b += sum(1 for c in t.text if not c.isspace())
-                    t.text = "".join(c if c.isspace() else "■" for c in t.text)
-                    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        if n_h or n_b:
-            data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-            hidden += n_h
-            black += n_b
-            changed = True
-        new_items.append((info, data))
-    if changed:
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            for info, data in new_items:
-                z.writestr(info, data)
+        hidden += n_h
+        black += n_b
     if hidden:
-        _warn(f"Word の隠し文字（画面・印刷に出ない文字。{hidden}文字）を取り除きました"
-              "（見て確認するときに気づけず、ファイルには残って読めるため）")
+        _warn(f"Word の隠し文字（画面・印刷に出ない文字。{hidden}文字）があります。中の文字もマスクの対象ですが、"
+              "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
     if n_white:
         _warn(f"白い文字（白い紙の上で見えない文字。{n_white}文字）があります。中の文字もマスクの対象ですが、"
               "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
     if black:
-        _warn(f"黒い蛍光ペン・黒い網掛けで塗っただけの文字（{black}文字）を ■ に置き換えました"
-              "（見た目は黒い帯でも文字は残り、コピーで読めるため。帯の長さはそのままです）")
+        _warn(f"黒い蛍光ペン・黒い網掛けで塗っただけの文字（{black}文字）があります。見た目は黒い帯でも文字は残り、"
+              "コピーで読めます。マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
     return hidden, black
 
 
@@ -5149,7 +5139,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     # グラフ・SmartArt・図形の DrawingML の段落（書式の切れ目で分かれた値）
     total += _mask_drawingml_paragraphs(output_path, "word/", rules)
-    _strip_docx_hidden_text(output_path)
+    _warn_docx_hidden_text(output_path)
 
     _strip_local_paths(output_path)
     total += _mask_ooxml_vector_images(output_path, rules)
