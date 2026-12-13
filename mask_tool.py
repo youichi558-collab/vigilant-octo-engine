@@ -2446,11 +2446,14 @@ _HUMAN_OWNER_ATTRS = {"alias": {"val"}, "tag": {"val"}, "docVar": {"val"}, "list
                       "attr": {"val"}, "connectString": {"val"}, "query": {"val"}, "udl": {"val"},
                       "table": {"val"}, "mailSubject": {"val"}, "name": {"val"}, "permStart": {"ed"},
                       "scenario": {"name", "user", "comment"}, "inputCells": {"val"},
-                      "section": {"name"}, "custShow": {"name"}}
+                      "section": {"name"}, "custShow": {"name"},
+                      # 123周目: スライド・レイアウトの名前、テーマの名前、ユーザー設定の文書プロパティの名前・
+                      # アドインの設定値、段落番号の書式（「第%1条」等）
+                      "cSld": {"name"}, "theme": {"name"}, "property": {"name", "value"}, "lvlText": {"val"}}
 _HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="'
                               rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText|cfRule|attr'
                               rb'|connectString|query|udl|table|mailSubject|name|permStart|scenario|inputCells'
-                              rb'|section|custShow)\b')
+                              rb'|section|custShow|cSld|theme|property|lvlText)\b')
 
 
 # ピボットテーブル・スライサー・タイムラインは、元の表の値を属性に写して持つ（元データの s v="…"・項目名 n・

@@ -1,7 +1,9 @@
 """人が書く文字を持つ属性のうち、106周目の対象から漏れていたもの（122周目）。
 電話番号・メールアドレス（書式パターン）が残り、マスク後検査も見ていなかった:
 Word のスマートタグの属性値・差し込み印刷の接続先/抽出条件/件名・編集を許可した人、
-Excel のシナリオ（名前・作成者・説明・値）、PowerPoint のセクション名・目的別スライドショーの名前。"""
+Excel のシナリオ（名前・作成者・説明・値）、PowerPoint のセクション名・目的別スライドショーの名前。
+123周目（サンプルの全属性に値を足して調べた）: スライド・レイアウトの名前、テーマの名前、
+ユーザー設定の文書プロパティの名前、段落番号の書式。"""
 import re
 import sys
 import zipfile
@@ -103,7 +105,60 @@ def _custshow(s):
                                             '<p:defaultTextStyle', 1)
 
 
+def _layout_name(s):
+    return re.sub(r'<p:cSld name="[^"]*"', f'<p:cSld name="{V}"', s, count=1)
+
+
+def _theme_name(s):
+    return re.sub(r'(<a:theme [^>]*?)name="[^"]*"', rf'\1name="{V}"', s, count=1)
+
+
+def _lvltext(s):
+    return re.sub(r'<w:lvlText w:val="[^"]*"/>', f'<w:lvlText w:val="{PHONE} %1"/>', s, count=1)
+
+
+def _docx_custom_prop(tmp_path):
+    d = docx.Document()
+    d.add_paragraph("担当")
+    p = tmp_path / "b.docx"
+    d.save(p)
+    with zipfile.ZipFile(p) as z:
+        items = {n: z.read(n) for n in z.namelist()}
+    items["docProps/custom.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+        'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+        '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="担当"><vt:lpwstr>x</vt:lpwstr>'
+        '</property></Properties>').encode()
+    items["_rels/.rels"] = items["_rels/.rels"].replace(b"</Relationships>", (
+        b'<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+        b'custom-properties" Target="docProps/custom.xml"/></Relationships>'))
+    items["[Content_Types].xml"] = items["[Content_Types].xml"].replace(b"</Types>", (
+        b'<Override PartName="/docProps/custom.xml" '
+        b'ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>'))
+    with zipfile.ZipFile(p, "w") as z:
+        for n, b in items.items():
+            z.writestr(n, b)
+    return p
+
+
+def _prop_name(s):
+    return s.replace('name="担当"', f'name="担当 {MAIL}"')
+
+
+def _docx_numbered(tmp_path):
+    d = docx.Document()
+    d.add_paragraph("担当", style="List Number")
+    p = tmp_path / "b.docx"
+    d.save(p)
+    return p
+
+
 CASES = [
+    ("layoutname", _pptx, "ppt/slideLayouts/slideLayout2.xml", _layout_name),
+    ("themename", _pptx, "ppt/theme/theme1.xml", _theme_name),
+    ("propname", _docx_custom_prop, "docProps/custom.xml", _prop_name),
+    ("lvltext", _docx_numbered, "word/numbering.xml", _lvltext),
     ("smarttag", _docx, "word/document.xml", _smarttag),
     ("permstart", _docx, "word/document.xml", _perm),
     ("mailmerge", _docx, "word/settings.xml", _mailmerge),
