@@ -4636,8 +4636,10 @@ def as_modern(filename: str, raw: bytes) -> tuple[str, bytes]:
 _GENERIC_AUTHORS = {"user", "users", "admin", "administrator", "owner", "author", "unknown", "guest",
                     "windows user", "microsoft office user", "office user", "作成者", "ユーザー", "pc",
                     "windows ユーザー"}
-_AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|displayName)="([^"]+)"')
-_AUTHOR_NAME_ATTR = re.compile(r'<(?:\w+:)?(?:cmAuthor|author|person)\b[^>]*?\sname="([^"]+)"')
+_AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|displayName|userName)="([^"]+)"')
+# 名前を name 属性に持つ要素。chgData は PowerPoint の共同編集の変更履歴（ppt/changesInfos/）、
+# userInfo は Excel の共有ブックの利用者一覧
+_AUTHOR_NAME_ATTR = re.compile(r'<(?:\w+:)?(?:cmAuthor|author|person|chgData|userInfo)\b[^>]*?\sname="([^"]+)"')
 _AUTHOR_ELEM = re.compile(r"<(?:\w+:)?(?:creator|lastModifiedBy|author)(?:\s[^>]*)?(?<!/)>([^<]+)</")
 _USER_ID_ATTR = re.compile(r'\s(?:\w+:)?userId="([^"]+)"')
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -4684,7 +4686,8 @@ def _collect_author_names(path: Path) -> list[str]:
                     if not name.endswith(".xml"):
                         continue
                     xml = z.read(name).decode("utf-8", "ignore")
-                    if name == "docProps/core.xml" or "author" in xml or "displayName" in xml:
+                    if name == "docProps/core.xml" or any(k in xml for k in (
+                            "author", "displayName", "chgData", "userName", "userInfo")):
                         for pat in (_AUTHOR_ATTR, _AUTHOR_NAME_ATTR, _AUTHOR_ELEM):
                             names.update(_html.unescape(m) for m in pat.findall(xml))
                     for uid in _USER_ID_ATTR.findall(xml):

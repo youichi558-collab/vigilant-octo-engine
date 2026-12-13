@@ -118,3 +118,27 @@ def test_embedded_workbook_author(tmp_path, secrets, rules):
     out = tmp_path / "out.docx"
     process_file(src, out, rules)
     assert ooxml_leaks(out, NAMES) == {}
+
+
+# ---------- 35周目: PowerPoint の共同編集の変更履歴 ----------
+# Microsoft 365 で共同編集した PowerPoint は、変更履歴（ppt/changesInfos/）に編集者の名前と
+# メールアドレスを持つ（pc:chgData name="Ichiro Suzuki" userId="S::suzuki.ichiro@…"）。名前が残っていた
+
+def test_pptx_changes_info_editor_name(tmp_path):
+    from pptx import Presentation
+    from builders import rewrite_zip
+    from mask_tool import process_file
+    from app import build_literal_rules
+    prs = Presentation()
+    prs.slides.add_slide(prs.slide_layouts[6])
+    src = tmp_path / "in.pptx"
+    prs.save(src)
+    ci = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pc:chgInfo '
+          'xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command"><pc:docChgLst>'
+          '<pc:chgData name="Ichiro Suzuki" userId="S::suzuki.ichiro@contoso.co.jp::1234" providerId="AD"/>'
+          '<pc:docChg chg="modSld"><pc:chgData name="Taro Yamada" userId="yamada@contoso.co.jp"/></pc:docChg>'
+          '</pc:docChgLst></pc:chgInfo>')
+    rewrite_zip(src, {}, add={"ppt/changesInfos/changesInfo1.xml": ci})
+    out = tmp_path / "out.pptx"
+    process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
+    assert ooxml_leaks(out, ["Ichiro Suzuki", "suzuki.ichiro", "Taro Yamada", "yamada@"]) == {}
