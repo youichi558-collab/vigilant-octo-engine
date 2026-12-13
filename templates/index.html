@@ -431,7 +431,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v19 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v20 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -1012,11 +1012,13 @@ function setupPageCanvas(canvas, pageNum, pdfW, pdfH) {
   canvas.dataset.page = pageNum;
   let drawing = false, sx = 0, sy = 0;
 
+  // 画像の外まではみ出した位置は端で止める（端まで塗りたいときは、はみ出してドラッグするのが自然）
   function getPos(e) {
     const rect = canvas.getBoundingClientRect();
+    const clamp = (v, max) => Math.min(Math.max(v, 0), max);
     return {
-      x: (e.clientX - rect.left) * (canvas.width / rect.width),
-      y: (e.clientY - rect.top) * (canvas.height / rect.height),
+      x: clamp((e.clientX - rect.left) * (canvas.width / rect.width), canvas.width),
+      y: clamp((e.clientY - rect.top) * (canvas.height / rect.height), canvas.height),
     };
   }
 
@@ -1026,14 +1028,16 @@ function setupPageCanvas(canvas, pageNum, pdfW, pdfH) {
     sx = p.x; sy = p.y;
   });
 
-  canvas.addEventListener('mousemove', e => {
+  // 移動・離すのは画像の外でも受け取る。画像の上だけで受けると、外で離したときに
+  // 囲んだ範囲が黙って捨てられ、押したままの状態も残っていた
+  window.addEventListener('mousemove', e => {
     if (!drawing) return;
     const p = getPos(e);
     const temp = { x: Math.min(sx, p.x), y: Math.min(sy, p.y), w: Math.abs(p.x - sx), h: Math.abs(p.y - sy) };
     drawRegionsOnCanvas(canvas, pageNum, temp);
   });
 
-  canvas.addEventListener('mouseup', e => {
+  window.addEventListener('mouseup', e => {
     if (!drawing) return;
     drawing = false;
     const p = getPos(e);

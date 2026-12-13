@@ -1,2 +1,3 @@
 pytest>=8.0
 python-pptx>=1.0   # テスト用のPPTXを作るため（本体の処理には不要）
+playwright>=1.40  # 画面をブラウザで操作するテスト（tests/test_ui_browser.py）。ブラウザは python -m playwright install chromium
