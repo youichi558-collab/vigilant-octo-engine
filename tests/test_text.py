@@ -169,3 +169,78 @@ def test_unreadable_text_is_refused(tmp_path, rules):
     with pytest.raises(UnsupportedFormatError):
         process_file(src, tmp_path / "out.txt", rules)
     assert not (tmp_path / "out.txt").exists()
+
+
+# ---------- 12周目: HTML・XML・JSON の別の書き方 ----------
+# 同じ文字を数値文字参照（&#23665;）・\u エスケープで書ける。Word/Excel が書き出したHTMLは
+# 語の途中にタグが入る（山田<span>工業</span>）。どれも値が残り、マスク後検査も見逃していた。
+
+V = "山田工業株式会社"
+
+
+def _independent_view(raw: str, suffix: str) -> str:
+    """ツールの処理を使わず、標準ライブラリで「読んだときの文字」にする"""
+    import html as _html
+    import json as _json
+    import re as _re
+    if suffix == ".json":
+        def walk(o):
+            if isinstance(o, dict):
+                return " ".join(f"{k} {walk(v)}" for k, v in o.items())
+            if isinstance(o, list):
+                return " ".join(walk(v) for v in o)
+            return str(o)
+        return walk(_json.loads(raw))
+    return _html.unescape(_re.sub(r"<[^>]*>", "", raw)) + _html.unescape(raw)
+
+
+STRUCTURED = {
+    "dec.html": "<p>宛先 " + "".join(f"&#{ord(c)};" for c in V) + " 御中</p>",
+    "hex.xml": "<a>" + "".join(f"&#x{ord(c):x};" for c in V) + "</a>",
+    "mixed.htm": "<p>宛先 山田&#24037;業株式会社 御中</p>",
+    "span.html": "<p>宛先 山田<span lang=EN-US>工業</span>株式会社 御中</p>",
+    "span2.html": "<td><b>山田</b><span style='x'>工業</span>株式<br>会社</td>",
+    "u.json": '{"customer": "' + "".join(f"\\u{ord(c):04x}" for c in V) + '", "note": "\\u5fa1\\u4e2d"}',
+    "u_upper.json": '{"c": "' + "".join(f"\\u{ord(c):04X}" for c in V) + '"}',
+}
+
+
+@pytest.mark.parametrize("name", STRUCTURED)
+def test_structured_text_other_spellings_removed(tmp_path, name):
+    from pathlib import Path as _P
+    from app import build_literal_rules
+    from mask_tool import process_file
+    suffix = _P(name).suffix
+    content = STRUCTURED[name]
+    assert V in _independent_view(content, suffix), "前提: 読むと値が出る"
+    src = tmp_path / name
+    src.write_text(content, encoding="utf-8")
+    out = tmp_path / ("out" + suffix)
+    process_file(src, out, build_literal_rules([(V, "《マスク》")]))
+    masked = out.read_text(encoding="utf-8")
+    assert V not in _independent_view(masked, suffix), masked
+    if suffix == ".json":
+        import json as _json
+        _json.loads(masked)  # 壊さない
+    else:
+        assert masked.count("<") == content.count("<"), "タグを消した"
+
+
+@pytest.mark.parametrize("name", STRUCTURED)
+def test_structured_text_audit_sees_other_spellings(name):
+    from mask_tool import audit_file
+    assert audit_file(name, STRUCTURED[name].encode("utf-8"), literal_texts=[V]), "マスク後検査が見逃す"
+
+
+@pytest.mark.parametrize("written", ["A&amp;B工業", "A&#38;B工業", "A&#x26;B工業", "A＆B工業"])
+def test_ampersand_in_value_html(tmp_path, written):
+    """社名の「&」はHTMLでは &amp; 等と書かれる"""
+    from app import build_literal_rules
+    from mask_tool import audit_file, process_file
+    src = tmp_path / "a.html"
+    src.write_text(f"<p>宛先 {written} 御中</p>", encoding="utf-8")
+    out = tmp_path / "out.html"
+    process_file(src, out, build_literal_rules([("A&B工業", "《マスク》")]))
+    masked = out.read_text(encoding="utf-8")
+    assert "B工業" not in masked and "<p>" in masked, masked
+    assert audit_file("a.html", src.read_bytes(), literal_texts=["A&B工業"]), "検査が見逃す"

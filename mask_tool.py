@@ -628,9 +628,80 @@ def apply_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 
 # ---------- テキストファイル ----------
 
+# HTML・XML・JSON は同じ文字を別の書き方にできる（&#23665; &#x5c71; \u5c71）。
+# Word/Excel が書き出したHTMLは語の途中にタグが入る（山田<span lang=EN-US>工業</span>）。
+# そのまま照合すると値が見つからず残るため、照合の前に普通の文字へ書き直し、
+# HTML/XML ではタグをまたいでも一致させる（タグは残して文字だけを消す）。
+_MARKUP_SUFFIXES = {".html", ".htm", ".xml"}
+_CHAR_REF = re.compile(r"&#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));")
+_JSON_U = re.compile(r"(?<!\\)((?:\\\\)*)\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+                     r"|(?<!\\)((?:\\\\)*)\\u([0-9a-fA-F]{4})")
+_TAG = re.compile(r"<[^<>]*>")
+_KEEP_ESCAPED = set('<>&"\'\\')
+
+
+def _plain_char(cp: int) -> str | None:
+    """書き直してよい文字なら返す（構文に使う記号・制御文字・サロゲートは書き直さない）"""
+    if cp < 0x20 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+        return None
+    ch = chr(cp)
+    return None if ch in _KEEP_ESCAPED else ch
+
+
+def _unescape_text_for(text: str, suffix: str) -> str:
+    if suffix in _MARKUP_SUFFIXES:
+        def ref(m):
+            cp = int(m.group(1)) if m.group(1) else int(m.group(2), 16)
+            if cp == 0x26:  # & は構文の記号なので &amp; にそろえる（照合では & と同じに扱う）
+                return "&amp;"
+            return _plain_char(cp) or m.group(0)
+        return _CHAR_REF.sub(ref, text)
+    if suffix == ".json":
+        def esc(m):
+            if m.group(2):  # サロゲートペア
+                hi, lo = int(m.group(2), 16), int(m.group(3), 16)
+                ch = _plain_char(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                return m.group(1) + ch if ch else m.group(0)
+            ch = _plain_char(int(m.group(5), 16))
+            return m.group(4) + ch if ch else m.group(0)
+        return _JSON_U.sub(esc, text)
+    return text
+
+
+_TOLERANT_JOIN = f"{_SPACE_CLASS}*"
+_MARKUP_JOIN = r"(?:[ 　\t\r\n]|<[^<>]*>)*"
+
+
+def _apply_markup_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """値の途中にタグがあっても一致させる。タグは残し、最初の文字の所にラベルを入れて他の文字は消す"""
+    count = 0
+    for rule in rules:
+        if not rule.literal or _TOLERANT_JOIN not in rule.pattern.pattern:
+            continue
+        pat = re.compile(rule.pattern.pattern.replace(_TOLERANT_JOIN, _MARKUP_JOIN)
+                         .replace(re.escape("&"), "(?:&amp;|&)"))
+
+        def repl(m, label=rule.label):
+            out, placed = [], False
+            for seg in re.split(r"(<[^<>]*>)", m.group(0)):
+                if seg.startswith("<") and seg.endswith(">"):
+                    out.append(seg)
+                elif seg.strip() and not placed:
+                    out.append(label)
+                    placed = True
+            return "".join(out)
+        text, n = pat.subn(repl, text)
+        count += n
+    return text, count
+
+
 def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int:
-    text = _decode_text_bytes(input_path.read_bytes())
+    suffix = input_path.suffix.lower()
+    text = _unescape_text_for(_decode_text_bytes(input_path.read_bytes()), suffix)
     new_text, count = apply_rules(text, rules)
+    if suffix in _MARKUP_SUFFIXES:
+        new_text, n = _apply_markup_rules(new_text, rules)
+        count += n
     output_path.write_text(new_text, encoding="utf-8")
     return count
 
@@ -950,9 +1021,13 @@ def scan_docx_candidates(source, extra_patterns: list[dict] | None = None) -> li
     return scan_text_candidates(extract_docx_text(source), extra_patterns)
 
 
-def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = None) -> list[dict]:
-    """テキストファイルの内容からマスク候補を検出して返す"""
-    return scan_text_candidates(_decode_text_bytes(raw), extra_patterns)
+def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = None,
+                               suffix: str = "") -> list[dict]:
+    """テキストファイルの内容からマスク候補を検出して返す（HTML/XML/JSONは文字参照を直し、タグを除いて読む）"""
+    text = _unescape_text_for(_decode_text_bytes(raw), suffix)
+    if suffix in _MARKUP_SUFFIXES:
+        text = _TAG.sub(" ", text)
+    return scan_text_candidates(text, extra_patterns)
 
 
 def scan_file_candidates(filename: str, raw: bytes, extra_patterns: list[dict] | None = None) -> list[dict]:
@@ -972,7 +1047,7 @@ def scan_file_candidates(filename: str, raw: bytes, extra_patterns: list[dict] |
         import io
         return scan_pptx_candidates(io.BytesIO(raw), extra_patterns)
     elif suffix in TEXT_SUFFIXES or suffix == "":
-        return scan_plain_text_candidates(raw, extra_patterns)
+        return scan_plain_text_candidates(raw, extra_patterns, suffix=suffix)
     return []
 
 
@@ -1162,9 +1237,23 @@ def audit_docx(source, literal_texts: list[str] | None = None,
 
 def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
                      regex_rules: list[MaskRule] | None = None,
-                     generalize: bool = False) -> list[dict]:
-    """マスク済みテキストファイルを再スキャンし、対象文字列・形式・パターンが残っている行を返す"""
-    return audit_text_blob(_decode_text_bytes(raw), literal_texts, regex_rules, generalize, unit="行")
+                     generalize: bool = False, suffix: str = "") -> list[dict]:
+    """マスク済みテキストファイルを再スキャンし、対象文字列・形式・パターンが残っている行を返す。
+    HTML/XML/JSON は文字参照・エスケープを普通の文字に直して読み、HTML/XML はタグを除いた本文も調べる"""
+    text = _unescape_text_for(_decode_text_bytes(raw), suffix)
+    if suffix in _MARKUP_SUFFIXES:
+        import html as _html
+        text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
+    flagged = audit_text_blob(text, literal_texts, regex_rules, generalize, unit="行")
+    if suffix in _MARKUP_SUFFIXES:
+        seen = {h for f in flagged for h in f["hits"]}
+        body = _TAG.sub("", text)
+        for f in audit_text_blob(re.sub(r"\s+", "", body), literal_texts, regex_rules, generalize,
+                                 unit="タグを除いた本文"):
+            f["hits"] = [h for h in f["hits"] if h not in seen]
+            if f["hits"]:
+                flagged.append(f)
+    return flagged
 
 
 def audit_file(filename: str, raw: bytes, literal_texts: list[str] | None = None,
@@ -1182,7 +1271,7 @@ def audit_file(filename: str, raw: bytes, literal_texts: list[str] | None = None
         import io
         return audit_pptx(io.BytesIO(raw), literal_texts, regex_rules, generalize)
     elif suffix in TEXT_SUFFIXES or suffix == "":
-        return audit_text_file(raw, literal_texts, regex_rules, generalize)
+        return audit_text_file(raw, literal_texts, regex_rules, generalize, suffix=suffix)
     elif suffix in IMAGE_SUFFIXES:
         return audit_image(raw, literal_texts)
     return []

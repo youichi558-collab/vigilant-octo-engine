@@ -515,3 +515,20 @@ def test_unreadable_text_shows_error(page, tmp_path):
     page.wait_for_function("() => getComputedStyle(document.getElementById('errorBox')).display !== 'none'")
     assert "文字コード" in page.text_content("#errorBox") or "読めない" in page.text_content("#errorBox")
     assert not page.locator("#downloadLink").is_visible()
+
+
+def test_word_exported_html_via_screen(page, tmp_path):
+    """Word の「Webページとして保存」のように語の途中にタグ・文字参照が入ったHTMLでも値が消える"""
+    import html as _html
+    import re as _re
+    head, tail = CUSTOMER[:2], CUSTOMER[2:]
+    src = tmp_path / "spec.html"
+    src.write_text(f"<html><body><p class=MsoNormal>宛先 {head}<span lang=EN-US>{tail}</span> 御中</p>"
+                   f"<p>控え: {''.join(f'&#{ord(c)};' for c in CUSTOMER)}</p></body></html>", encoding="utf-8")
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    _value_field(page, "customer_full").fill(CUSTOMER)
+    out = _run(page, tmp_path)
+    masked = out.read_text(encoding="utf-8")
+    assert CUSTOMER not in _html.unescape(_re.sub(r"<[^>]*>", "", masked)), masked
+    assert "<span lang=EN-US>" in masked and "御中" in masked
