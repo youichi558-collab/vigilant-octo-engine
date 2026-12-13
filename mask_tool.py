@@ -466,6 +466,63 @@ def _drop_ooxml_printer_settings(path: Path) -> int:
     return len(targets)
 
 
+# ---- 中身を調べられない部品（ActiveX コントロール・マクロ・種類の分からないバイナリ） ----
+# XML でも画像でもない部品は、文字がどの形で入っているか分からず（マクロのソースは圧縮されている等）
+# 掃除も検査もかからない。中身を空にして知らせる（埋め込みオブジェクトと同じ扱い）。
+
+_IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8", b"GIF8", b"BM", b"II*\x00", b"MM\x00*",
+                b"\xd7\xcd\xc6\x9a", b"\x01\x00\x09\x00", b"\x02\x00\x09\x00")
+_FONT_SUFFIXES = (".odttf", ".fntdata", ".ttf", ".otf", ".ttc")
+
+
+def _opaque_part_kind(name: str, data: bytes) -> str | None:
+    """中身を調べられない部品なら、画面に出す種類の名前を返す（調べられる・扱い済みなら None）"""
+    low = name.lower()
+    if not data or name.endswith("/") or low.endswith((".xml", ".rels", ".vml")) or name == "[Content_Types].xml":
+        return None
+    if data.lstrip()[:1] == b"<":
+        return None  # XML・SVG・HTML（全パートの掃除にかかる）
+    if "/embeddings/" in low or low.startswith("docprops/thumbnail"):
+        return None  # 埋め込みオブジェクト・プレビュー画像は別に扱う
+    if data.startswith(_IMAGE_MAGIC) or data[40:44] == b" EMF" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return None
+    if low.endswith(_FONT_SUFFIXES):
+        return None  # 埋め込みフォント（字形のデータ。文書の文字は入らない）
+    if low.endswith(_PPTX_AV_SUFFIXES):
+        return None  # 動画・音声（別に知らせる）
+    if "activex" in low:
+        return "ActiveXコントロール"
+    if "vbaproject" in low or "vbadata" in low:
+        return "マクロ"
+    if low.endswith(".wdp") or data[:3] == b"II\xbc":
+        return "画像の編集前の元画像（HD Photo）"
+    return "種類の分からない部品"
+
+
+def _empty_opaque_ooxml_parts(path: Path) -> int:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    emptied = []
+    for name, data in parts.items():
+        kind = _opaque_part_kind(name, data)
+        if kind:
+            parts[name] = b""
+            emptied.append(f"{name}（{kind}）")
+    if not emptied:
+        return 0
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info in infos:
+            z.writestr(info, parts[info.filename])
+    _warn("中身を検査・マスクできない部品を空にしました（文字がどの形で入っているか分からず、"
+          "残っても見つけられないため。その部分の動作・表示は失われます）: " + "、".join(emptied))
+    return len(emptied)
+
+
 # ---- OOXML 全パートの最終掃除 ----
 # 個別の処理（本文・表・コメント・図形・プロパティ等）は場所ごとに書いているため、
 # 想定していない場所（リンク先、フィールドコード、名前の定義、入力規則、グラフの
@@ -3589,6 +3646,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _empty_opaque_ooxml_parts(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     # グラフ・SmartArt・図形の DrawingML の段落（書式の切れ目で分かれた値）
@@ -4766,6 +4824,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _empty_opaque_ooxml_parts(output_path)
 
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
     total += _mask_drawingml_paragraphs(output_path, "xl/", rules)
@@ -5057,6 +5116,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _empty_opaque_ooxml_parts(output_path)
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
