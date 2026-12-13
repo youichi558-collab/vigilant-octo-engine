@@ -2439,9 +2439,18 @@ _HUMAN_TITLE_OWNERS = {"cNvPr", "docPr"}  # title・name はこの要素のも�
 # 旧式フォームの既定値・ヘルプ。val は他の要素では書式の値なので、この要素のものだけ）
 _HUMAN_OWNER_ATTRS = {"alias": {"val"}, "tag": {"val"}, "docVar": {"val"}, "listItem": {"displayText", "value"},
                       "default": {"val"}, "helpText": {"val"}, "statusText": {"val"},
-                      "cfRule": {"text"}}  # 条件付き書式「文字列を含む」の文字（113周目）
+                      "cfRule": {"text"},  # 条件付き書式「文字列を含む」の文字（113周目）
+                      # 122周目: スマートタグ・ユーザー定義タグの属性値（人名のスマートタグは名前そのもの）、
+                      # 差し込み印刷の接続先・抽出条件・件名・列名、編集を許可した人（メールアドレス）、
+                      # Excel のシナリオの名前・作成者・説明・値、PowerPoint のセクション名・目的別スライドショーの名前
+                      "attr": {"val"}, "connectString": {"val"}, "query": {"val"}, "udl": {"val"},
+                      "table": {"val"}, "mailSubject": {"val"}, "name": {"val"}, "permStart": {"ed"},
+                      "scenario": {"name", "user", "comment"}, "inputCells": {"val"},
+                      "section": {"name"}, "custShow": {"name"}}
 _HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="'
-                              rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText|cfRule)\b')
+                              rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText|cfRule|attr'
+                              rb'|connectString|query|udl|table|mailSubject|name|permStart|scenario|inputCells'
+                              rb'|section|custShow)\b')
 
 
 # ピボットテーブル・スライサー・タイムラインは、元の表の値を属性に写して持つ（元データの s v="…"・項目名 n・
