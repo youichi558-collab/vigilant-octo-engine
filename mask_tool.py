@@ -4159,6 +4159,58 @@ def _blank_hidden_pdf_image_parts(doc) -> int:
     return changed
 
 
+_PDF_MARKUP_ANNOTS = {"Highlight", "Underline", "Squiggly", "StrikeOut"}
+
+
+def _remove_text_under_opaque_shapes(page) -> int:
+    """上に重ねた不透明な四角（黒塗りのつもりの黒い四角・白い四角・塗った注釈）で隠れた文字を、
+    値に関係なく取り除く。見た目は隠れていても文字は残り、選択・コピー・取り出しで読めるため。
+    隠れているので、取り除いても見た目は変わらない。取り除いた文字の数を返す"""
+    import fitz
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return 0
+    marks = [a.rect for a in (page.annots() or []) if a.type[1] in _PDF_MARKUP_ANNOTS]
+    boxes = []
+    for d in drawings:
+        if d.get("fill") is None or "f" not in (d.get("type") or ""):
+            continue
+        if (d.get("fill_opacity") if d.get("fill_opacity") is not None else 1.0) < 0.99:
+            continue
+        if not d.get("items") or any(it[0] not in ("re", "qu") for it in d["items"]):
+            continue
+        r = fitz.Rect(d["rect"])
+        if r.is_empty or any(abs(r & m) > 0.8 * abs(r) for m in marks if r.intersects(m)):
+            continue  # 蛍光ペンの注釈（文字に重ねて掛け合わせるので文字は見える）
+        boxes.append((d.get("seqno", -1), r))
+    if not boxes:
+        return 0
+    try:
+        spans = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return 0
+    count = 0
+    for span in spans:
+        seq = span.get("seqno", 0)
+        above = [r for s, r in boxes if s > seq]
+        if not above:
+            continue
+        for ch in span.get("chars", []):
+            if ch[0] in (32, 0x3000):
+                continue
+            bb = fitz.Rect(ch[3])
+            if bb.is_empty:
+                continue
+            c = fitz.Point((bb.x0 + bb.x1) / 2, (bb.y0 + bb.y1) / 2)
+            if any(r.contains(c) for r in above):
+                page.add_redact_annot(fitz.Rect(c.x - 0.2, c.y - 0.2, c.x + 0.2, c.y + 0.2), fill=False)
+                count += 1
+    if count:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    return count
+
+
 _PDF_DO_NAME = re.compile(rb"/([^\s/\[\]()<>{}%]+)\s*Do\b")
 _PDF_REF_ENTRY = re.compile(r"/([^\s/\[\]()<>{}%]+)\s+(\d+)\s+0\s+R")
 
@@ -4324,11 +4376,16 @@ def mask_pdf(
     outside_pages = []
     unreadable_pages = []
     clipped_pages: set[int] = set()
+    covered_text, covered_text_pages = 0, []
     for i, page in enumerate(doc):
         # 表示範囲の外（切り抜き範囲の外・用紙の外）の文字は画面に出ず、検索・黒塗りにも
         # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
         if _remove_pdf_text_outside_view(doc, page):
             outside_pages.append(i + 1)
+        n_cov = _remove_text_under_opaque_shapes(page)
+        if n_cov:
+            covered_text += n_cov
+            covered_text_pages.append(i + 1)
         if _pdf_has_unreadable_font(doc, page):
             unreadable_pages.append(i + 1)
         if _pdf_has_stroked_text(page):
@@ -4456,6 +4513,10 @@ def mask_pdf(
     if _PDF_PATHS_STRIPPED[0]:
         _warn(f"文書情報・XMP・その他の文字列に入っていた手元・共有フォルダーの場所（{_PDF_PATHS_STRIPPED[0]}件）を"
               "取り除きました（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
+    if covered_text:
+        _warn(f"上に重ねた四角（黒い四角・白い四角・塗った注釈）で隠れていた文字（{covered_text}文字）を取り除きました"
+              "（見た目だけの黒塗りは、文字が残っていて選択・コピーで読めるため。見た目は変わりません。"
+              f"ページ {_page_list(covered_text_pages)}）")
     if clipped_pages:
         _warn("切り抜きの形の外に置かれて見えていなかった文字に値があったので、取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(sorted(clipped_pages))}）")
