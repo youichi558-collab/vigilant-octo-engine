@@ -143,3 +143,26 @@ def test_selected_cropped_picture_still_blackened(tmp_path):
     for _, data in _media(out, "ppt/media/"):
         im = Image.open(io.BytesIO(data)).convert("RGB")
         assert max(max(p) for p in im.getdata()) < 30, "選んだ画像が黒くない"
+
+
+@pytest.mark.parametrize("crop", ['cropleft="32768f"', 'cropleft="0.5"'])
+def test_vml_picture_crop_applied(tmp_path, crop):
+    """古い形式の図（VML の v:imagedata。互換モードの文書等）のトリミングも、切り抜いた形に切り詰める（89周目）"""
+    import docx
+    d = docx.Document()
+    d.add_picture(io.BytesIO(_half_image()))
+    src, out = tmp_path / "in.docx", tmp_path / "out.docx"
+    d.save(src)
+    rid = re.search(r'r:embed="([^"]+)"', zipfile.ZipFile(src).read("word/document.xml").decode()).group(1)
+    vml = ('<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" '
+           'xmlns:o="urn:schemas-microsoft-com:office:office" style="width:100pt;height:100pt">'
+           f'<v:imagedata r:id="{rid}" {crop} o:title=""/></v:shape></w:pict></w:r></w:p>')
+
+    def edit(x):
+        x = re.sub(r"<w:p>(?:(?!<w:p>).)*?<w:drawing>.*?</w:drawing>.*?</w:p>", "", x, flags=re.S)
+        return x.replace("<w:sectPr", vml + "<w:sectPr", 1)
+
+    rewrite_zip(src, {"word/document.xml": edit})
+    process_file(src, out, RULES)
+    _assert_cropped(out, "word/media/")
+    assert "cropleft" not in zipfile.ZipFile(out).read("word/document.xml").decode()

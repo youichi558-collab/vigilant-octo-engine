@@ -6220,6 +6220,9 @@ def extract_xlsx_images(source) -> list[dict]:
 
 _BLIPFILL = re.compile(r"<((?:\w+:)?blipFill)\b[^>]*>.*?</\1>", re.S)
 _SRC_RECT = re.compile(r"<a:srcRect\b([^>]*?)/>")
+_VML_IMAGEDATA = re.compile(r"<v:imagedata\b[^>]*>")
+_VML_CROP_ATTR = re.compile(r'\bcrop(left|top|right|bottom)="(-?\d+f|-?[\d.]+)"')
+_VML_CROP_ATTR_FULL = re.compile(r'\s+crop(?:left|top|right|bottom)="[^"]*"')
 _REL_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
 
 
@@ -6243,14 +6246,14 @@ def _apply_ooxml_image_crops(path: Path) -> int:
     rel_add: dict[str, list[str]] = {}
 
     for name in list(order):
-        if not name.endswith(".xml") or "/_rels/" in name or b"srcRect" not in parts[name]:
+        if not name.endswith(".xml") or "/_rels/" in name or (b"srcRect" not in parts[name]
+                                                               and b"imagedata" not in parts[name]):
             continue
         xml = parts[name].decode("utf-8")
         rels = _rel_targets_in(parts, name)
         d, base = posixpath.split(name)
 
         def crop_block(m):
-            nonlocal cropped
             block = m.group(0)
             rect = _SRC_RECT.search(block)
             em = re.search(r'\br:embed="([^"]+)"', block)
@@ -6265,19 +6268,47 @@ def _apply_ooxml_image_crops(path: Path) -> int:
             if "svgBlip" in block:
                 failed.append(target)
                 return block
+            rid = crop_to_part(target, vals)
+            if not rid:
+                return block
+            block = block[:em.start(1)] + rid + block[em.end(1):]
+            return _SRC_RECT.sub("<a:srcRect/>", block, count=1)
+
+        def vml_block(m):
+            # 古い形式の図（VML。Word の互換モード・テキストボックス内の図等）のトリミング:
+            # cropleft="32768f"（65536 分の 1 単位）や cropleft="0.5"（割合）
+            block = m.group(0)
+            em = re.search(r'\br:id="([^"]+)"', block)
+            vals = {}
+            for side, v in _VML_CROP_ATTR.findall(block):
+                frac = int(v[:-1]) / 65536 if v.endswith("f") else float(v)
+                vals[side[0]] = max(0, round(frac * 100000))
+            if not em or not any(vals.values()):
+                return block
+            target = rels.get(em.group(1))
+            if not target or target not in parts:
+                return block
+            rid = crop_to_part(target, vals)
+            if not rid:
+                return block
+            block = block[:em.start(1)] + rid + block[em.end(1):]
+            return _VML_CROP_ATTR_FULL.sub("", block)
+
+        def crop_to_part(target, vals):
+            nonlocal cropped
             try:
                 im = Image.open(io.BytesIO(parts[target]))
                 fmt = im.format
                 im.load()
             except Exception:  # noqa: BLE001 EMF/WMF 等。切り詰められない
                 failed.append(target)
-                return block
+                return None
             w, h = im.size
             box = (round(w * vals.get("l", 0) / 100000), round(h * vals.get("t", 0) / 100000),
                    round(w * (1 - vals.get("r", 0) / 100000)), round(h * (1 - vals.get("b", 0) / 100000)))
             if box[2] - box[0] < 1 or box[3] - box[1] < 1:
                 failed.append(target)
-                return block
+                return None
             out = im.crop(box)
             if fmt == "JPEG" and out.mode not in ("RGB", "L", "CMYK"):
                 out = out.convert("RGB")
@@ -6296,10 +6327,10 @@ def _apply_ooxml_image_crops(path: Path) -> int:
                 f'Target="{posixpath.relpath(new_name, d or ".")}"/>')
             touched.add(target)
             cropped += 1
-            block = block[:em.start(1)] + rid + block[em.end(1):]
-            return _SRC_RECT.sub("<a:srcRect/>", block, count=1)
+            return rid
 
         new_xml = _BLIPFILL.sub(crop_block, xml)
+        new_xml = _VML_IMAGEDATA.sub(vml_block, new_xml)
         if new_xml != xml:
             parts[name] = new_xml.encode("utf-8")
 
