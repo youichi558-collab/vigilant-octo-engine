@@ -100,6 +100,8 @@ _KANJI_VARIANT_GROUPS = (
     "県縣", "与與", "豊豐", "礼禮", "会會", "伝傳", "静靜", "晋晉", "塚塚", "隆隆", "神神",
     "福福", "都都", "郎郞", "朗朗", "羽羽", "海海", "祐祐", "禎禎", "德德", "瀬瀨", "蓮蓮",
     "鴎鷗", "躯軀", "庄荘", "舘館", "柳栁", "籠篭", "藪薮", "檜桧", "萩萩", "櫛櫛",
+    # 地名・社名の「ヶ」と「ケ」（霞ヶ関⇔霞ケ関）
+    "ケヶ",
 )
 _KANJI_VARIANTS: dict[str, set[str]] = {}
 for _g in _KANJI_VARIANT_GROUPS:
@@ -112,6 +114,51 @@ _KANJI_CANON.update({unicodedata.normalize("NFKC", c): unicodedata.normalize("NF
 _VS_CHARS = "\ufe00-\ufe0f\U000e0100-\U000e01ef"
 _VS_OPT = f"[{_VS_CHARS}]?"
 _VS_RE = re.compile(f"[{_VS_CHARS}]")
+
+
+# 漢数字と数字（第一工場⇔第1工場、一号機⇔1号機）。1字ずつ同じ数字として扱う（十・百は対応しない）
+_KANJI_DIGITS = "〇一二三四五六七八九"
+_KANJI_DIGIT_OF = {k: str(i) for i, k in enumerate(_KANJI_DIGITS)}
+
+# 会社の種類の書き方（株式会社⇔(株)⇔㈱）。どれで入れても、どれで書かれていても同じ値として扱う
+_CORP_FORMS = (
+    ("株式会社", "株", "㈱"), ("有限会社", "有", "㈲"), ("合同会社", "同", None), ("合資会社", "資", "㈾"),
+    ("合名会社", "名", "㈴"), ("一般社団法人", "一社", None), ("一般財団法人", "一財", None),
+    ("公益社団法人", "公社", None), ("公益財団法人", "公財", None), ("医療法人", "医", None),
+    ("社会福祉法人", "福", None), ("学校法人", "学", None), ("特定非営利活動法人", "特非", "NPO法人"),
+)
+_PAREN_OPEN, _PAREN_CLOSE = "[(（]", "[)）]"
+
+
+def _corp_regex(long: str, short: str, sym: str | None) -> str:
+    # 長い書き方は、ほかの文字と同じく字の間に空白・改行（HTML ではタグ）が入ってよい
+    alts = [f"{_SPACE_CLASS}*".join(re.escape(ch) for ch in long),
+            f"{_PAREN_OPEN}[ 　]*{re.escape(short)}[ 　]*{_PAREN_CLOSE}"]
+    if sym:
+        alts.append(re.escape(sym))
+    return "(?:" + "|".join(alts) + ")"
+
+
+_CORP_TOKEN = re.compile("|".join(
+    [re.escape(l) for l, _, _ in _CORP_FORMS]
+    + [f"{_PAREN_OPEN}[ 　]*{re.escape(sh)}[ 　]*{_PAREN_CLOSE}" for _, sh, _ in _CORP_FORMS]
+    + [re.escape(sy) for _, _, sy in _CORP_FORMS if sy]))
+
+
+def _corp_form_of(token: str):
+    t = re.sub(r"[ 　]", "", unicodedata.normalize("NFKC", token))
+    for long, short, sym in _CORP_FORMS:
+        if t in (long, f"({short})") or (sym and t == unicodedata.normalize("NFKC", sym)):
+            return long, short, sym
+    return None
+
+
+# 濁点・半濁点などを別の文字で後ろに付けた書き方（Mac で作ったファイル名等。ス＋゛）を1文字にまとめる
+_COMBINING_SEQ = re.compile(r".[\u0300-\u036f\u3099\u309a]+")
+
+
+def _compose_marks(s: str) -> str:
+    return _COMBINING_SEQ.sub(lambda m: unicodedata.normalize("NFC", m.group(0)), s) if s else s
 
 
 def tolerant_pattern(value: str) -> str:
@@ -134,6 +181,27 @@ def tolerant_pattern(value: str) -> str:
     # 半角カナの濁点・半濁点は別の文字なので、先に1文字にまとめる（ｶﾞ→ガ）
     value = re.sub(r"[\uff66-\uff9d][\uff9e\uff9f]",
                    lambda m: unicodedata.normalize("NFKC", m.group(0)), value)
+    value = _compose_marks(value)
+    # 会社の種類（株式会社・(株)・㈱ 等）は、どの書き方にも一致する1つのまとまりにする
+    pieces, last = [], 0
+    for m in _CORP_TOKEN.finditer(value):
+        form = _corp_form_of(m.group(0))
+        if form:
+            pieces += [value[last:m.start()], form]
+            last = m.end()
+    pieces.append(value[last:])
+    parts = []
+    for piece in pieces:
+        if isinstance(piece, tuple):
+            parts.append(_corp_regex(*piece))
+            continue
+        parts += _tolerant_char_parts(piece)
+    # 文字の間に挿入されうる空白を許容する(値自体が空白を含む位置は上で処理済み)。
+    # 字の後ろの異体字の選択子も許す
+    return f"{_VS_OPT}{_SPACE_CLASS}*".join(parts) + (_VS_OPT if parts else "")
+
+
+def _tolerant_char_parts(value: str) -> list[str]:
     parts = []
     for c in value:
         nc = unicodedata.normalize("NFKC", c)
@@ -147,6 +215,13 @@ def tolerant_pattern(value: str) -> str:
             parts.append(f"{_SPACE_CLASS}*")
         elif len(nc) == 1:
             alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ()), *_KANJI_VARIANTS.get(nc, ())}
+            if nc in _KANJI_DIGIT_OF:  # 漢数字 → 数字（全角/半角）
+                d = _KANJI_DIGIT_OF[nc]
+                alts |= {d, *_WIDTH_VARIANTS.get(d, ())}
+            elif nc.isascii() and nc.isdigit():  # 数字 → 漢数字
+                alts.add(_KANJI_DIGITS[int(nc)])
+            # 濁点を別の文字で付けた書き方（ス＋゛）
+            alts |= {unicodedata.normalize("NFD", x) for x in list(alts)} - alts
             if nc.isascii() and nc.isalpha():
                 # 英字は大文字/小文字を問わない（Mizuho ⇔ MIZUHO ⇔ ｍｉｚｕｈｏ）
                 for other in (nc.lower(), nc.upper()):
@@ -157,9 +232,7 @@ def tolerant_pattern(value: str) -> str:
                 parts.append("(?:" + "|".join(re.escape(x) for x in sorted(alts, key=len, reverse=True)) + ")")
         else:  # ㈱ のように複数文字に展開される文字は、そのままの形だけ
             parts.append(re.escape(c))
-    # 文字の間に挿入されうる空白を許容する(値自体が空白を含む位置は上で処理済み)。
-    # 字の後ろの異体字の選択子も許す
-    return f"{_VS_OPT}{_SPACE_CLASS}*".join(parts) + (_VS_OPT if parts else "")
+    return parts
 
 
 def _build_width_variants() -> dict[str, list[str]]:
@@ -2015,7 +2088,7 @@ def _norm_char(c: str) -> str:
     if _VS_RE.fullmatch(c) or c in _ZERO_WIDTH:
         return ""  # 異体字の選択子・幅ゼロの文字は見えないので照合では無視する
     c = unicodedata.normalize("NFKC", c)
-    c = "".join(ch.lower() if ch.isascii() else _KANJI_CANON.get(ch, ch) for ch in c)
+    c = "".join(ch.lower() if ch.isascii() else _KANJI_DIGIT_OF.get(ch) or _KANJI_CANON.get(ch, ch) for ch in c)
     # ハイフン・ダッシュ類はすべて '-' に寄せる
     return "".join("-" if ch in HYPHEN_CHARS else ch for ch in c)
 
@@ -2036,7 +2109,16 @@ def _generalize_pattern(tn: str) -> str:
     return "".join(parts)
 
 
+def _canon_corp_forms(s: str) -> str:
+    """会社の種類の書き方を (株) の形にそろえる（照合用）"""
+    def one(m):
+        form = _corp_form_of(m.group(0))
+        return f"({form[1]})" if form else m.group(0)
+    return _CORP_TOKEN.sub(one, s)
+
+
 def _norm_str(s: str) -> str:
+    s = _canon_corp_forms(_compose_marks(s))
     return "".join(_norm_char(c) for c in s if not c.isspace())
 
 
