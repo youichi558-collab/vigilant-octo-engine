@@ -532,3 +532,16 @@ def test_word_exported_html_via_screen(page, tmp_path):
     masked = out.read_text(encoding="utf-8")
     assert CUSTOMER not in _html.unescape(_re.sub(r"<[^>]*>", "", masked)), masked
     assert "<span lang=EN-US>" in masked and "御中" in masked
+
+
+# ---------- 13周目 ----------
+
+def test_download_name_hides_customer(page, tmp_path):
+    """ファイル名に客先名が入っていても、ダウンロードの名前・画面の表示には残らない"""
+    src = tmp_path / f"{CUSTOMER}様_打合せメモ.txt"
+    src.write_bytes((FILES / "07_打合せメモ.txt").read_bytes())
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    out = _run(page, tmp_path)
+    assert CUSTOMER not in out.name and out.name.endswith("_masked.txt"), out.name
+    assert CUSTOMER not in page.text_content("#resultBox")

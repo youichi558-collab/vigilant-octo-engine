@@ -163,3 +163,49 @@ def test_too_large_file_says_so(client, monkeypatch):
                            content_type="multipart/form-data")
         assert resp.status_code == 413
         assert "大きすぎ" in resp.get_json()["error"], path
+
+
+# ---------- 13周目: ダウンロードのファイル名 ----------
+# 「瑞穂野ケミカル様_納入仕様書.docx」のように客先名をファイル名に入れるのは普通。
+# 中身を消しても、出力名にそのまま残ると共有した時点で漏れる。
+
+def _download_name(resp) -> str:
+    from urllib.parse import unquote
+    cd = resp.headers["Content-Disposition"]
+    return unquote(cd.split("filename*=UTF-8''", 1)[1]) if "filename*=" in cd else cd
+
+
+@pytest.mark.parametrize("how", ["entered", "candidate", "pdf_line"])
+def test_value_removed_from_download_name(client, tmp_path, secrets, secret_map, how):
+    company = secrets[0]
+    src = make_pdf(tmp_path / "x.pdf", secret_map)
+    named = tmp_path / f"{company}様_納入仕様書(EQ-2024-0815).pdf"
+    named.write_bytes(src.read_bytes())
+    form = {"entered": {"val_0": company, "val_1": secrets[3]},
+            "candidate": {"auto_scan_candidates": json.dumps(
+                [{"value": company, "label": "会社名"}, {"value": secrets[3], "label": "設備番号"}])},
+            "pdf_line": {"candidate_texts": json.dumps([company, secrets[3]])}}[how]
+    resp = post(client, named, form)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    name = _download_name(resp)
+    assert company not in name and "EQ-2024-0815" not in name, name
+    assert name.endswith("_masked.pdf") and "納入仕様書" in name
+    warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
+    assert any("ファイル名" in w for w in warnings), "ファイル名を変えたことを知らせていない"
+
+
+def test_download_name_unchanged_when_no_value(client, tmp_path, secrets, secret_map):
+    src = make_docx(tmp_path / "納入仕様書_改3.docx", secret_map)
+    resp = post(client, src, {"val_0": secrets[0]})
+    assert _download_name(resp) == "納入仕様書_改3_masked.docx"
+
+
+def test_candidates_include_name_only_in_file_name(client, tmp_path):
+    """客先名がファイル名にしか無い（本文は「貴社」等）ときも候補に出る"""
+    src = tmp_path / "瑞穂野ケミカル様_打合せメモ.txt"
+    src.write_text("貴社ご担当者様\n打合せ内容\n", encoding="utf-8")
+    resp = client.post("/scan_candidates", data={"file": (io.BytesIO(src.read_bytes()), src.name)},
+                       content_type="multipart/form-data")
+    cands = resp.get_json()["candidates"]
+    hit = [c for c in cands if c["value"] == "瑞穂野ケミカル"]
+    assert hit and "ファイル名" in hit[0]["label"], cands

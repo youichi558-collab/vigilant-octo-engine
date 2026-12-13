@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_file_candidates, tolerant_pattern
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_text_candidates, scan_file_candidates, tolerant_pattern
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -171,6 +171,12 @@ def scan_candidates():
         candidates = scan_file_candidates(file.filename, raw)
     except UnsupportedFormatError as e:
         return jsonify({"candidates": [], "error": str(e)})
+    # ファイル名にしか無い客先名（本文は「貴社」等）も候補に出す。出力のファイル名も同じ規則で置き換わる
+    seen = {c["value"] for c in candidates}
+    for c in scan_text_candidates(Path(file.filename).stem.replace("_", " ")):
+        if c["value"] not in seen:
+            candidates.append({**c, "label": f"{c['label']}（ファイル名）"})
+            seen.add(c["value"])
     return jsonify({"candidates": candidates})
 
 
@@ -290,7 +296,15 @@ def process():
     except Exception as e:
         return jsonify({"error": f"処理エラー: {e}"}), 500
 
-    output_name = Path(file.filename).stem + "_masked" + out_suffix
+    # ファイル名にも客先名・設備番号を入れることが多い（「○○様_納入仕様書.docx」）。
+    # 中身を消しても出力名に残ると、共有した時点で漏れるので同じ規則で置き換える
+    stem = Path(file.filename).stem
+    masked_stem, _ = apply_rules(stem, _literal_rules(candidate_texts) + rules)
+    masked_stem = re.sub(r'[\\/:*?"<>|]', "_", masked_stem).strip() or "masked"
+    if masked_stem != stem:
+        warnings = list(warnings or []) + [
+            "ファイル名にマスク対象の値が入っていたため、ダウンロードするファイル名も置き換えました"]
+    output_name = masked_stem + "_masked" + out_suffix
     response = send_file(str(tmp_out), as_attachment=True, download_name=output_name)
 
     # 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）。画面に表示する
