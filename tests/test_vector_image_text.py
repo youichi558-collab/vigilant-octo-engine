@@ -139,3 +139,20 @@ def test_emf_value_in_unknown_record_blackens_figure(tmp_path):
     assert ooxml_leaks(out, [VALUE]) == {}
     assert audit_file(out.name, out.read_bytes(), [VALUE]) == []
     assert any("図全体を黒塗り" in w for w in warnings), warnings
+
+
+@pytest.mark.parametrize("kind", ["emz", "wmz"])
+def test_compressed_figure_masked_not_emptied(tmp_path, kind):
+    # 古い Office・Excel から貼った図は圧縮した形（.emz・.wmz）。空にせず、中の文字をマスクする（66周目）
+    import gzip
+    plain = make_emf([("w", f"{VALUE} 御中")]) if kind == "emz" else make_wmf(f"{VALUE} 御中")
+    src, part = _doc_with(tmp_path, ".pptx", f"image9.{kind}", gzip.compress(plain), f"image/x-{kind}")
+    assert audit_file(src.name, src.read_bytes(), [VALUE]), "マスク後検査が見つけられない"
+    out = tmp_path / "out.pptx"
+    warnings = process_file(src, out, RULES)
+    data = gzip.decompress(zipfile.ZipFile(out).read(part))
+    texts = _emf_texts(data) if kind == "emz" else _wmf_texts(data)
+    assert VALUE not in texts and "御中" in texts, texts
+    assert len(data) == len(plain)
+    assert audit_file(out.name, out.read_bytes(), [VALUE]) == []
+    assert not any("空にしました" in w for w in warnings), warnings

@@ -698,6 +698,8 @@ def _opaque_part_kind(name: str, data: bytes) -> str | None:
         return None  # 埋め込みオブジェクト・プレビュー画像・Word の取り込み部分（altChunk）は別に扱う
     if data.startswith(_IMAGE_MAGIC) or data[40:44] == b" EMF" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
         return None
+    if _gunzip_vector(data) is not None:
+        return None  # 圧縮した図（.emz・.wmz）。中の文字は別に扱う
     if low.endswith(_FONT_SUFFIXES):
         return None  # 埋め込みフォント（字形のデータ。文書の文字は入らない）
     if low.endswith(_PPTX_AV_SUFFIXES):
@@ -1128,6 +1130,19 @@ def _wmf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
     return [r for r in runs if r]
 
 
+def _gunzip_vector(data: bytes) -> bytes | None:
+    """圧縮した図（.emz・.wmz。古い Office・Excel から貼った図）なら、戻した EMF/WMF を返す"""
+    if data[:2] != b"\x1f\x8b":
+        return None
+    import zlib
+    try:
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        plain = d.decompress(data, 256 * 1024 * 1024)
+    except (zlib.error, OSError, EOFError):
+        return None
+    return plain if _vector_kind(plain) else None
+
+
 def _vector_text_runs(data: bytes):
     kind = _vector_kind(data)
     if kind == "EMF":
@@ -1210,6 +1225,18 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
             data = z.read(name)
             if low.endswith(".svg") or _looks_like_svg(data):
                 new, n = _mask_svg_text(data, rules)
+            elif _gunzip_vector(data) is not None:  # 圧縮した図（.emz・.wmz）
+                import gzip
+                plain = _gunzip_vector(data)
+                new, n = _mask_vector_text(plain, rules)
+                raw = _vector_raw_text(new)
+                if any(r.pattern.search(raw) for r in rules if r.literal):
+                    black = _black_emf(new) if _vector_kind(new) == "EMF" else _black_wmf(new)
+                    if black:
+                        new, n = black, n + 1
+                        blacked += 1
+                vec_parts += 1 if n else 0
+                new = gzip.compress(new) if n else data
             elif _vector_kind(data):
                 new, n = _mask_vector_text(data, rules)
                 vec_parts += 1 if n else 0
@@ -1605,7 +1632,7 @@ def _iter_ooxml_all_part_texts(source):
                             svg = data.decode("utf-8", "replace")
                             yield name, html.unescape(svg + "\n" + re.sub(r"<[^>]*>", "", svg))
                         else:
-                            vt = _vector_text(data)
+                            vt = _vector_text(_gunzip_vector(data) or data)
                             if vt:
                                 yield name, vt
                     continue
