@@ -3224,31 +3224,65 @@ def _bbox_center(bbox):
     return fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
 
 
-def _remove_strokes_inside(page) -> int:
-    """これから塗る範囲（redact 注釈）にすっぽり入った線を、黒塗りの前に取り除く。
-    取り除けずに残った本数を返す。塗る範囲の注釈はいったん外し、線を消してから同じ範囲で付け直す"""
+def _is_grid_like(d) -> bool:
+    """四角と縦横の線だけの図形（背景・表の枠・罫線）。塗る範囲にかかっても、その部分は中身を持たない"""
+    for it in d.get("items") or []:
+        if it[0] in ("re", "qu"):
+            continue
+        if it[0] == "l" and (abs(it[1][0] - it[2][0]) < 0.01 or abs(it[1][1] - it[2][1]) < 0.01):
+            continue
+        return False
+    return True
+
+
+def _remove_paths_under_redactions(page) -> tuple[int, int]:
+    """これから塗る範囲（redact 注釈）の中の線を、黒塗りの前に取り除く。
+
+    MuPDF は範囲に覆われた図形を部分（サブパス）ごとに消すが、線は太さの約10倍の余白を含めて
+    「覆われたか」を判定するので、範囲に入った細い線（線で描いた文字・線のロゴ・署名）が黒い四角の
+    下に残って取り出せた。範囲を線の余白ぶん広げ、文字を残す指定で線だけを先に消す（範囲のすぐ外
+    （余白の中）の小さな線も消えることがある）。範囲から大きくはみ出す線（四角・縦横の線だけのものを
+    除く）は、範囲の中の部分も残るので数を返して知らせる。
+    戻り値: (古い PyMuPDF のため消せなかった数, はみ出して残した数)。
+    塗る範囲の注釈はいったん外し、線を消してから同じ範囲で付け直す"""
     import fitz
-    pending = list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or [])
-    rects = [a.rect for a in pending]
+    rects = [a.rect for a in page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []]
     if not rects:
-        return 0
-    targets = []
+        return 0, 0
+    # 図形の一覧には注釈の見た目（塗る範囲の枠も）が入るので、塗る範囲の注釈を外してから読む
+    for a in list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []):
+        page.delete_annot(a)
+    try:
+        return _remove_strokes_in(page, rects)
+    finally:
+        for r in rects:
+            page.add_redact_annot(r, fill=(0, 0, 0))
+
+
+def _remove_strokes_in(page, rects) -> tuple[int, int]:
+    import fitz
+    widths = {}  # 範囲の番号 → かかる線の最大の太さ
+    large = 0
     for d in page.get_cdrawings():
         if "s" not in (d.get("type") or ""):
             continue
         r = fitz.Rect(d["rect"])
-        if r.is_empty and r.width == 0 and r.height == 0:
-            continue
-        if any((R + (-0.01, -0.01, 0.01, 0.01)).contains(r) for R in rects):
-            w = d.get("width") or 1.0
-            margin = max(10 * w, 8.0) + 2.0
-            targets.append(r + (-margin, -margin, margin, margin))
-    if not targets or not hasattr(fitz, "PDF_REDACT_TEXT_NONE"):
-        return len(targets)  # 文字を残して線だけ消す指定ができない（古い PyMuPDF）
-    for a in pending:
-        page.delete_annot(a)
-    for t in targets:
-        page.add_redact_annot(t, fill=False)
+        probe = r + (-0.5, -0.5, 0.5, 0.5)
+        w = d.get("width") or 1.0
+        margin = max(10 * w, 8.0) + 2.0
+        hit = [k for k, R in enumerate(rects) if probe.intersects(R)]
+        for k in hit:
+            widths[k] = max(widths.get(k, 0.0), w)
+        if hit and not any((rects[k] + (-margin, -margin, margin, margin)).contains(r) for k in hit) \
+                and not _is_grid_like(d):
+            large += 1
+    if not widths:
+        return 0, large
+    if not hasattr(fitz, "PDF_REDACT_TEXT_NONE"):
+        return len(widths), large  # 文字を残して線だけ消す指定ができない（古い PyMuPDF）
+    for k, w in widths.items():
+        m = min(max(10 * w, 8.0) + 2.0, 30.0)
+        page.add_redact_annot(rects[k] + (-m, -m, m, m), fill=False)
     left = 0
     try:
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
@@ -3257,10 +3291,8 @@ def _remove_strokes_inside(page) -> int:
     except (TypeError, AttributeError):
         for a in list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []):
             page.delete_annot(a)
-        left = len(targets)
-    for r in rects:
-        page.add_redact_annot(r, fill=(0, 0, 0))
-    return left
+        left = len(widths)
+    return left, large
 
 
 _STROKE_SHORT = 6.0     # 線で描いた文字の1画の長さの目安（ポイント）
@@ -3693,6 +3725,7 @@ def mask_pdf(
     _PDF_SHX_REDACTED[0] = 0
     covered_annots = 0
     stroke_left = 0
+    large_paths_pages = []
     # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
     doc, hidden_layers = _open_pdf_all_layers(input_path)
     total_pages = len(doc)
@@ -3786,9 +3819,12 @@ def mask_pdf(
         # 表示されるので、黒塗りの上に残って見える。取り除く
         covered_annots += _remove_annots_over_redactions(page)
 
-        # 線（ストローク）は線の太さの約10倍の余白を含めて「覆われた」か判定されるので、塗る範囲に
-        # すっぽり入った細い線（線で描いた文字・線のロゴ）が黒い四角の下に残る。取り出せるので先に消す
-        stroke_left += _remove_strokes_inside(page)
+        # 範囲にかかる図形のうち、黒い四角の下に中身が残るもの（範囲に入った細い線・範囲から
+        # はみ出したアウトライン化した文字等）を先に消す（理由は _remove_paths_under_redactions）
+        left, large = _remove_paths_under_redactions(page)
+        stroke_left += left
+        if large:
+            large_paths_pages.append(i + 1)
         # 画像・ベクターグラフィックにも黒塗りを適用
         try:
             page.apply_redactions(
@@ -3820,8 +3856,12 @@ def mask_pdf(
     _remove_pdf_private_data(doc)
 
     if stroke_left:
-        _warn(f"黒塗りした範囲の中の線（{stroke_left}本）を取り除けませんでした（PyMuPDF が古いため）。"
-              "黒い四角の下に線が残り、取り出すと見えるので、PyMuPDF を新しくしてからやり直してください")
+        _warn(f"黒塗りした範囲にかかる図形・線（{stroke_left}個）を取り除けませんでした（PyMuPDF が古いため）。"
+              "黒い四角の下に残り、取り出すと見えるので、PyMuPDF を新しくしてからやり直してください")
+    if large_paths_pages:
+        _warn("黒塗りした範囲から大きくはみ出す線の図形は、消すと範囲の外まで消えるため残しました。"
+              "黒い四角の下にその線の一部が残り、取り出すと見えます（線で描いた文字なら、その部分も）"
+              f"（ページ {_page_list(large_paths_pages)}）")
     if _PDF_SHX_REDACTED[0]:
         _warn(f"CAD の SHX 文字（線で描いた文字。{_PDF_SHX_REDACTED[0]}か所）に値があったので、"
               "その範囲の線を黒塗りしました（同じ文字を持つ見えない注釈で見つけました）")
