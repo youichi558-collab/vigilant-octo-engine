@@ -217,3 +217,26 @@ def test_docx_chart_title_split(tmp_path):
     out = tmp_path / "out.docx"
     mask_docx(src, out, RULES)
     assert not ooxml_leaks(out, [SECRET])
+
+
+def test_pptx_math_split(tmp_path):
+    """PowerPoint の数式（a14:m の中の m:t）で分かれた値（31周目）"""
+    from pptx import Presentation
+    from pptx.util import Inches
+    from builders import rewrite_zip
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+    s.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = "MATHHERE"
+    src = tmp_path / "a.pptx"
+    prs.save(src)
+    m = ('<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+         '<mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"><a14:m>'
+         '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath>'
+         '<m:r><m:t>瑞穂</m:t></m:r><m:r><m:t>野ケミカル</m:t></m:r></m:oMath></m:oMathPara></a14:m></mc:Choice>'
+         '<mc:Fallback><a:r><a:t>x</a:t></a:r></mc:Fallback></mc:AlternateContent>')
+    rewrite_zip(src, {"ppt/slides/slide1.xml":
+                      lambda x: re.sub(r"<a:r>(?:<a:rPr[^>]*/>)?<a:t>MATHHERE</a:t></a:r>", m, x)})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.pptx"
+    mask_pptx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])

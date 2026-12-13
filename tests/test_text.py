@@ -302,3 +302,42 @@ def test_numeric_value_does_not_break_xlsx(tmp_path):
     assert ooxml_leaks(out, ["4500012345", "20240815"]) == {}
     wb2 = openpyxl.load_workbook(out)   # 開ける
     assert wb2.active["B3"].value == 20261201  # 関係ない数字は残る
+
+
+# ---------- 31周目: Word が書き出した HTML の作成者・手元のフォルダー・埋め込み画像 ----------
+# Office の文書では作成者名・手元のフォルダーのパスを値に関係なく消しているが、Word が「Webページ」
+# として書き出した HTML（.htm）では残っていた。HTML に直接埋め込んだ画像（data:）は黙って通っていた
+
+_WORD_HTML = '''<html xmlns:o="urn:schemas-microsoft-com:office:office"><head>
+<meta name="author" content="Ichiro Suzuki">
+<!--[if gte mso 9]><xml><o:DocumentProperties><o:Author>suzuki.ichiro</o:Author>
+<o:LastAuthor>Taro Yamada</o:LastAuthor></o:DocumentProperties></xml><![endif]-->
+</head><body><p>本文 hello suzuki.ichiro</p>
+<a href="file:///C:/Users/suzuki.ichiro/Desktop/case/mitsumori.xlsx">見積</a>
+<a href="\\\\fileserver\\share\\Yamada\\a.docx">共有</a>
+<img src="C:\\Users\\suzuki.ichiro\\Pictures\\logo.png">
+<img src="spec.files/image001.png"><a href="https://example.com/a/b">web</a>
+</body></html>'''
+
+
+def test_word_html_authors_and_local_paths_removed(tmp_path):
+    from mask_tool import process_file
+    from app import build_literal_rules
+    src, out = tmp_path / "spec.htm", tmp_path / "out.htm"
+    src.write_text(_WORD_HTML, encoding="utf-8")
+    warnings = process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
+    text = out.read_text(encoding="utf-8")
+    assert not find_in_text(text, ["suzuki.ichiro", "Ichiro Suzuki", "Taro Yamada", "fileserver", "Yamada"]), text
+    assert "mitsumori.xlsx" in text and "logo.png" in text, "ファイル名は残す"
+    assert "spec.files/image001.png" in text and "https://example.com/a/b" in text, "相対パス・Webのリンクは変えない"
+    assert any("作成者" in w for w in warnings) and any("フォルダー" in w for w in warnings), warnings
+
+
+def test_html_data_uri_image_warned(tmp_path):
+    from mask_tool import process_file
+    from app import build_literal_rules
+    src, out = tmp_path / "a.html", tmp_path / "out.html"
+    src.write_text('<p>x</p><img src="data:image/png;base64,iVBORw0KGgo="><div style="background:url(data:image/jpeg;base64,/9j/)">',
+                   encoding="utf-8")
+    warnings = process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
+    assert any("埋め込まれた画像" in w and "2" in w for w in warnings), warnings

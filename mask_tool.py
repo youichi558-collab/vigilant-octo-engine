@@ -1005,8 +1005,47 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     if suffix in _MARKUP_SUFFIXES:
         new_text, n = _apply_markup_rules(new_text, rules)
         count += n
+        new_text = _strip_html_local_paths(new_text)
+        _warn_html_embedded_images(new_text)
     output_path.write_bytes(_encode_text_like(new_text, enc, bom))
     return count
+
+
+# HTML のリンク先・画像の場所のうち、手元・共有フォルダーの絶対パス（Word が書き出した HTML 等）
+_HTML_URL_ATTR = re.compile(r"""(\s(?:href|src|background|action|data|poster)\s*=\s*)(["'])([^"']*)\2""", re.I)
+_LOCAL_ABS = re.compile(r"(?i)^(?:file:|[a-z]:[\\/]|\\\\|//[^/])")
+_HTML_DATA_IMAGE = re.compile(r"""(?i)(?:src\s*=\s*["']?|url\(\s*["']?)data:image/""")
+
+
+def _strip_html_local_paths(text: str) -> str:
+    """Office と同じく、手元・共有フォルダーのパス（C:\\Users\\<ユーザー名>\\…、\\\\サーバー\\…、file:）を
+    ファイル名だけにする。相対パス（spec.files/image001.png）・Web のリンクは変えない"""
+    import html as _html
+    count = 0
+
+    def fix(m):
+        nonlocal count
+        target = _html.unescape(m.group(3))
+        if not _LOCAL_ABS.match(target):
+            return m.group(0)
+        base = _local_target_basename(target)
+        if base is None:
+            return m.group(0)
+        count += 1
+        return m.group(1) + m.group(2) + base + m.group(2)
+
+    new = _HTML_URL_ATTR.sub(fix, text)
+    if count:
+        _warn(f"リンク先・画像の場所に入っていた手元・共有フォルダーの場所（{count}件）を取り除きました"
+              "（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
+    return new
+
+
+def _warn_html_embedded_images(text: str) -> None:
+    n = len(_HTML_DATA_IMAGE.findall(text))
+    if n:
+        _warn(f"HTML に直接埋め込まれた画像（{n}件）は、写っている内容を検査・マスクできないため、そのまま残っています。"
+              "内容を確認し、必要なら元のファイルで削除してください")
 
 
 # ---------- PDF ----------
@@ -4018,8 +4057,9 @@ _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
 def _drawingml_paragraph_nodes(p_element) -> list:
-    """DrawingML段落の文字要素(a:t)。a:r と a:fld（日付・スライド番号等）の中にある"""
-    return list(p_element.iter(f"{{{_A_NS}}}t"))
+    """DrawingML段落の文字要素(a:t)。a:r と a:fld（日付・スライド番号等）の中にある。
+    数式（a14:m の中の m:t）の文字も並べて照合する"""
+    return list(p_element.iter(f"{{{_A_NS}}}t", _M_T))
 
 
 def _embedded_office_kind(name: str, data: bytes) -> str | None:
@@ -4458,6 +4498,11 @@ _USER_ID_ATTR = re.compile(r'\s(?:\w+:)?userId="([^"]+)"')
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
+_HTML_AUTHOR_ELEM = re.compile(r"<o:(?:Author|LastAuthor)>([^<]+)</o:(?:Author|LastAuthor)>")
+_HTML_AUTHOR_META = re.compile(
+    r"""<meta\s+(?=[^>]*\bname\s*=\s*["']?author["']?)[^>]*\bcontent\s*=\s*(["'])([^"']*)\1""", re.I)
+
+
 def _usable_author(name: str) -> str | None:
     name = name.strip()
     if len(name) < 2 or name.isdigit() or name.casefold() in _GENERIC_AUTHORS:
@@ -4472,7 +4517,12 @@ def _collect_author_names(path: Path) -> list[str]:
     names: set[str] = set()
     suffix = path.suffix.lower()
     try:
-        if suffix == ".pdf":
+        if suffix in _MARKUP_SUFFIXES:
+            # Word・Excel が書き出した HTML の文書情報（o:Author 等）と、<meta name="author">
+            text = _decode_text_bytes(path.read_bytes())
+            names.update(_html.unescape(m) for m in _HTML_AUTHOR_ELEM.findall(text))
+            names.update(_html.unescape(m[1]) for m in _HTML_AUTHOR_META.findall(text))
+        elif suffix == ".pdf":
             import fitz
             doc = fitz.open(str(path))
             names.add(doc.metadata.get("author") or "")
@@ -4532,7 +4582,7 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
         reject_locked(input_path.name, input_path.read_bytes())
     _reset_warnings()
-    if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
+    if suffix in (".pdf", ".docx", ".xlsx", ".pptx") or suffix in _MARKUP_SUFFIXES:
         authors = _collect_author_names(input_path)
         if authors:
             rules = list(rules) + _literal_rules(authors, "《作成者》")
