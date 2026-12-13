@@ -9,7 +9,7 @@
 客先名・人名・番号はすべて架空（SAMPLE_VALUES）。実在の客先・人物とは無関係。
 
 使い方:
-  cd tools/mask
+  （リポジトリの直下で）
   python samples/make_samples.py            # samples/files/ に出力
   python samples/make_samples.py --legacy   # LibreOffice があれば .doc/.xls/.ppt も作る
 """

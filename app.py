@@ -3,7 +3,7 @@
 マスクツール Web UI
 
 起動:
-  cd tools/mask
+  （リポジトリの直下で）
   python app.py
   → ブラウザで http://localhost:5000 を開く
 """

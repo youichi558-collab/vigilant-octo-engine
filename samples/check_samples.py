@@ -11,7 +11,7 @@
   - 範囲指定: スキャンPDFの2ページ目（文字の層が無い名刺）と、写真の銘板を囲む
 
 使い方:
-  cd tools/mask
+  （リポジトリの直下で）
   python samples/check_samples.py
 出力: samples/masked/（コミットしない）
 """

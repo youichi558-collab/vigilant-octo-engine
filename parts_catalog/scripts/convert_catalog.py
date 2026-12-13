@@ -16,7 +16,7 @@ CLAUDE.mdの方針どおり、部品参照の基本は `index.csv` で該当ペ�
 低い表は元のPDFページを読むこと。
 
 使用方法:
-    python scripts/convert_catalog.py <pdf_path> <pages> <output_name> [オプション]
+    python parts_catalog/scripts/convert_catalog.py <pdf_path> <pages> <output_name> [オプション]
 
 引数:
     pdf_path     ローカルPDFパス (例: /tmp/三菱ブレーカー総合カタログ.pdf)
@@ -28,12 +28,12 @@ CLAUDE.mdの方針どおり、部品参照の基本は `index.csv` で該当ペ�
     --fallback   camelot失敗時にtabulaへフォールバック [デフォルト: 有効]
 
 出力先:
-    database/parts_master/catalog_tables/<output_name>/
+    parts_catalog/database/parts_master/catalog_tables/<output_name>/
         tables.json         全テーブルのメタデータと内容
         table_NNN_pPP.csv   テーブルごとの個別CSV
 
 例:
-    python scripts/convert_catalog.py \\
+    python parts_catalog/scripts/convert_catalog.py \\
         /tmp/三菱ブレーカー総合カタログ.pdf \\
         145-186 \\
         mitsubishi_breaker_selection
@@ -46,8 +46,8 @@ from datetime import datetime
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).parent.parent
-OUTPUT_BASE = REPO_ROOT / "database" / "parts_master" / "catalog_tables"
+CATALOG_ROOT = Path(__file__).parent.parent  # parts_catalog/
+OUTPUT_BASE = CATALOG_ROOT / "database" / "parts_master" / "catalog_tables"
 
 
 def parse_args():

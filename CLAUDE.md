@@ -10,10 +10,10 @@
 
 ## 対象範囲
 
-**開発の主対象はマスクツール（`tools/mask/`）。**
+**開発の主対象はマスクツール（リポジトリ直下）。**
 客先名・氏名・設備番号等を隠して、社外共有用のファイル（PDF・DOCX・XLSX・PPTX・テキスト・画像。旧形式 DOC/XLS/PPT は Office で変換して対応）を作るツール。
 
-副次的に、部品カタログの整理（`database/parts_master/index.csv` 等）も維持する。
+副次的に、部品カタログの整理（`parts_catalog/` 以下。`parts_catalog/database/parts_master/index.csv` 等）も維持する。
 カタログ側は現状維持が基本で、指示があったときだけ手を入れる。
 
 以前の「設備設計AIエージェントシステム」構想（Agent00〜08、案件管理、質疑書、安全設計、
@@ -66,7 +66,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
   ヘッダー/フッター・PDFメタデータ等。新しい形式や経路を扱うときは「見えない場所」を必ず洗う
 - **マスクできない場合は黙って通さない。** 非対応の形式・経路は画面で明示する
   （マスクではなく欠落になる場合もそう分かるようにする）
-- **変更したら自動テストを通す。** `cd tools/mask && pip install -r requirements-dev.txt && python -m pytest`。
+- **変更したら自動テストを通す。** リポジトリ直下で `pip install -r requirements-dev.txt && python -m pytest`。
   テストはマスク後ファイルのZIP内全パート／PDFの全領域を、ツール自身の検査とは
   独立した方法で調べる（`tests/leak_check.py`）。ツールの検査だけで合否を決めると
   ツールと同じ見落としをテストも共有するため
@@ -75,19 +75,19 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
 - 新しい「見えない場所」に対応するときは、まずそこに値を入れたテストを書いて落ちることを確認する
 - 自動テストに加え、実ファイルでもマスク→マスク後検査まで通して確認する
 - 実在の氏名・客先名が入る設定ファイル（`*マスク設定*.json`）やサンプルはコミットしない
-- 動かし方: `cd tools/mask && pip install -r requirements.txt && python app.py`
+- 動かし方: リポジトリ直下で `pip install -r requirements.txt && python app.py`
   → http://localhost:5000（Windowsは `起動.bat`）
 - 既知の制約は `HANDOVER.md` を参照
 
 ## 部品カタログの運用方針（副次）
 
 - カタログPDF(各20〜60MB、総合カタログは124MB)は事前に全文DB化しない
-- 代わりに `database/parts_master/index.csv` に軽量インデックスを保持する
+- 代わりに `parts_catalog/database/parts_master/index.csv` に軽量インデックスを保持する
   - メーカー・カテゴリ・シリーズ・PDFファイル名・ページ範囲・選定基準ページ 等
 - 詳細が必要な場合のみ、index.csvで該当箇所を特定し、
   「部品カタログ」フォルダ内の対象PDFの該当ページのみを読み込む
-- 選定基準がカタログのどこにあるかは `database/rules/選定ルール.md` に記録する
-- 表が複雑でページを読むだけでは判断しづらい場合に限り `scripts/convert_catalog.py` で
+- 選定基準がカタログのどこにあるかは `parts_catalog/database/rules/選定ルール.md` に記録する
+- 表が複雑でページを読むだけでは判断しづらい場合に限り `parts_catalog/scripts/convert_catalog.py` で
   その表だけを変換する。出力の `accuracy` を必ず確認し、低い表は元のPDFページを読む
 
 ## 動作ルール
@@ -103,22 +103,27 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
 ```
 /CLAUDE.md
 /HANDOVER.md       ← 現在の状態・直近の作業・次にやること(作業ごとに上書き)
-/database/
-  parts_master/
-    index.csv      ← メーカー・カテゴリ・PDFファイル名・ページ範囲・選定基準ページ
-  rules/
-    選定ルール.md  ← カタログ内の選定基準の場所・早見表
-/scripts/
-  convert_catalog.py  ← カタログPDFの表をCSV/JSONに変換(単発利用)
-/tools/
-  mask/            ← マスクツール（開発の主対象）
-    app.py           ← 画面(Flask)
-    mask_tool.py     ← マスク処理本体(PDF/DOCX/XLSX/PPTX/テキスト)・候補検出・マスク後検査
-    legacy_office.py ← 旧形式(.doc/.xls/.ppt)を Microsoft Office で新形式に変換(Windowsのみ)
-    image_mask.py    ← 画像ファイル単体: 囲んだ範囲の黒塗り・埋め込み情報の除去
-    mask_config.yaml ← 既定の検出ルール
-    templates/index.html
-    tests/           ← 自動テスト(pytest)。builders.py=入力ファイル生成、leak_check.py=独立した残存チェック
+/README.md
+── マスクツール（開発の主対象。リポジトリ直下）──
+/起動.bat          ← Windows用。git pull → 依存インストール → ブラウザ起動
+/app.py            ← 画面(Flask)
+/mask_tool.py      ← マスク処理本体(PDF/DOCX/XLSX/PPTX/テキスト)・候補検出・マスク後検査
+/legacy_office.py  ← 旧形式(.doc/.xls/.ppt)を Microsoft Office で新形式に変換(Windowsのみ)
+/image_mask.py     ← 画像ファイル単体: 囲んだ範囲の黒塗り・埋め込み情報の除去
+/mask_config.yaml  ← 既定の検出ルール
+/requirements.txt, requirements-dev.txt, pytest.ini
+/templates/index.html
+/tests/            ← 自動テスト(pytest)。builders.py=入力ファイル生成、leak_check.py=独立した残存チェック
+/samples/          ← 実ファイル風のサンプル(架空の値)・作成/一括確認スクリプト・確認表.md
+── 部品カタログ（副次）──
+/parts_catalog/
+  database/
+    parts_master/
+      index.csv      ← メーカー・カテゴリ・PDFファイル名・ページ範囲・選定基準ページ
+    rules/
+      選定ルール.md  ← カタログ内の選定基準の場所・早見表
+  scripts/
+    convert_catalog.py  ← カタログPDFの表をCSV/JSONに変換(単発利用)
 ```
 
 ## 未決事項（部品カタログ）
