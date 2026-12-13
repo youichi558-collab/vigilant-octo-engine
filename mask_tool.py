@@ -2427,9 +2427,10 @@ _HUMAN_TITLE_OWNERS = {"cNvPr", "docPr"}  # title・name はこの要素のも�
 # 要素ごとに人が書く文字を持つ属性（108周目。Word のコンテンツコントロールの名前・タグ・選択肢、文書変数、
 # 旧式フォームの既定値・ヘルプ。val は他の要素では書式の値なので、この要素のものだけ）
 _HUMAN_OWNER_ATTRS = {"alias": {"val"}, "tag": {"val"}, "docVar": {"val"}, "listItem": {"displayText", "value"},
-                      "default": {"val"}, "helpText": {"val"}, "statusText": {"val"}}
+                      "default": {"val"}, "helpText": {"val"}, "statusText": {"val"},
+                      "cfRule": {"text"}}  # 条件付き書式「文字列を含む」の文字（113周目）
 _HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="'
-                              rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText)\b')
+                              rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText|cfRule)\b')
 
 
 # ピボットテーブル・スライサー・タイムラインは、元の表の値を属性に写して持つ（元データの s v="…"・項目名 n・
