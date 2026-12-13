@@ -1708,6 +1708,34 @@ def _mask_xml_b64(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     return xml, total
 
 
+def _mask_xml_byte_forms(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """XMLの文字・属性値の中の、バイト・文字の番号を並べて書いた値（セルに貼ったログ等）"""
+    import html
+    from xml.sax.saxutils import escape
+    total = 0
+
+    def text_repl(m):
+        nonlocal total
+        new, n = _mask_byte_forms(html.unescape(m.group(1)), rules)
+        if not n:
+            return m.group(0)
+        total += n
+        return ">" + escape(new) + "<"
+
+    def attr_repl(m):
+        nonlocal total
+        raw = m.group(3) if m.group(3) is not None else m.group(4)
+        new, n = _mask_byte_forms(html.unescape(raw), rules)
+        if not n:
+            return m.group(0)
+        total += n
+        q = m.group(2)[0]
+        return m.group(1) + q + escape(new, {'"': "&quot;", "'": "&apos;"}) + q
+
+    xml = re.sub(r"<[^<>!?][^<>]*>", lambda m: _OOXML_ATTR_VALUE.sub(attr_repl, m.group(0)), xml)
+    return _OOXML_TEXT_SEGMENT.sub(text_repl, xml), total
+
+
 def _xml_b64_readings(xml: str) -> list[str]:
     """検査用: XMLの中の Base64 の値を戻して読んだもの"""
     import html
@@ -1755,6 +1783,8 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             n += n2
             new_xml, n3 = _mask_xml_b64(new_xml, literal_rules)
             n += n3
+            new_xml, n4 = _mask_xml_byte_forms(new_xml, literal_rules)
+            n += n4
             if n:
                 data = new_xml.encode("utf-8")
                 total += n
@@ -2238,6 +2268,21 @@ def _byte_form_texts(text: str) -> list[str]:
             p = _codepoint_plain(m.group(0))
             if p:
                 out.append(p)
+    return out
+
+
+def _byte_form_tokens_matching(text: str, rules: list[MaskRule]) -> list[str]:
+    """戻すと値に一致する、バイト・文字の番号の並び（PDFで並びごと黒塗りする用）"""
+    out = []
+    for kind, (tok, _) in _BYTE_FORMS.items():
+        for m in tok.finditer(text):
+            if any(r.pattern.search(p) for p, _ in _byte_form_plains(kind, m.group(0)) for r in rules):
+                out.append(m.group(0))
+    for tok in _CODEPOINT_FORMS.values():
+        for m in tok.finditer(text):
+            p = _codepoint_plain(m.group(0))
+            if p and any(r.pattern.search(p) for r in rules):
+                out.append(m.group(0))
     return out
 
 
@@ -2908,6 +2953,9 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
         plain = unquote(raw_val)
         if plain != raw_val:
             stream += "\n" + _norm_str(plain)
+    # バイト・文字の番号を並べて書いた値（\xe9\x88…・16進ダンプ・=E9=88…・%u9234・U+9234）
+    for plain in _byte_form_texts(raw_val):
+        stream += "\n" + _norm_str(plain)
     hits = []
     for lit in literals:
         if lit in stream:
@@ -4727,6 +4775,8 @@ def mask_pdf(
         for rule in rules:
             for m in rule.pattern.finditer(page_text):
                 matched_strings.add(m.group())
+        # バイト・文字の番号を並べて書いた値（印刷したログの \xe9\x88…・16進ダンプ等）は、その並びごと塗る
+        matched_strings.update(_byte_form_tokens_matching(page_text, rules))
         for s in matched_strings:
             for rect in page.search_for(s):
                 page.add_redact_annot(rect, fill=(0, 0, 0))

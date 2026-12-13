@@ -57,3 +57,44 @@ def test_unrelated_hex_kept(tmp_path):
     src.write_text(body, encoding="utf-8")
     process_file(src, out, RULES)
     assert out.read_text(encoding="utf-8") == body
+
+
+# ---- 同じ書き方が Office・PDF の中にある場合（セルに貼ったログ・印刷したダンプ。82周目） ----
+
+def _make(kind, path, text):
+    if kind == "xlsx":
+        import openpyxl
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = text
+        wb.save(path)
+    elif kind == "docx":
+        import docx
+        d = docx.Document()
+        d.add_paragraph(text)
+        d.save(path)
+    elif kind == "pptx":
+        from pptx import Presentation
+        pr = Presentation()
+        pr.slides.add_slide(pr.slide_layouts[5]).shapes.title.text = text
+        pr.save(path)
+    else:
+        import fitz
+        doc = fitz.open()
+        doc.new_page().insert_text((50, 100), text, fontsize=9)
+        doc.save(path)
+
+
+@pytest.mark.parametrize("kind", ["xlsx", "docx", "pptx", "pdf"])
+@pytest.mark.parametrize("case", ["hex_upper", "python_utf8", "js_escape"])
+def test_byte_forms_in_documents(tmp_path, kind, case):
+    from leak_check import ooxml_leaks, pdf_leaks
+    from mask_tool import audit_pdf
+    src, out = tmp_path / f"in.{kind}", tmp_path / f"out.{kind}"
+    _make(kind, src, CASES[case])
+    leaks = (lambda p: pdf_leaks(p, [VALUE])) if kind == "pdf" else (lambda p: ooxml_leaks(p, [VALUE]))
+    audit = ((lambda p: audit_pdf(p, [VALUE])) if kind == "pdf"
+             else (lambda p: audit_file(p.name, p.read_bytes(), [VALUE])))
+    assert leaks(src) and audit(src)
+    process_file(src, out, RULES)
+    assert not leaks(out)
+    assert not audit(out)
