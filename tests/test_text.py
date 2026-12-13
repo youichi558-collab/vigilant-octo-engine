@@ -261,3 +261,44 @@ def test_shift_jis_csv_stays_shift_jis(tmp_path, rules, secrets):
     mask_text_file(src, dst, rules)
     text = dst.read_bytes().decode("cp932")  # Shift_JIS として読める
     assert text.startswith("設備番号,客先\r\n") and "《マスク》,《マスク》" in text
+
+
+# ---------- 13周目: 数字は同じ数字にだけ一致させる ----------
+# 値の数字が「どの数字でも」一致していたため、製造番号 20240815 を入れると日付・金額など
+# 同じ桁数の数字が全部消え、Officeの全パートの掃除では色の定義（00000000）まで書き換えて
+# Excel が開けなくなっていた。許すのは全角/半角の違いだけ。
+
+@pytest.mark.parametrize("entered,other", [
+    ("20240815", "20261201"),
+    ("03-1234-5678", "09-9999-9999"),
+    ("EQ-2024-0815", "EQ-1999-0000"),
+    ("4500012345", "1234567890"),
+])
+def test_digits_match_only_same_digits(entered, other):
+    from app import build_literal_rules
+    from mask_tool import apply_rules
+    rules = build_literal_rules([(entered, "《マスク》")])
+    assert apply_rules(f"対象 {other} 以上", rules)[0] == f"対象 {other} 以上"
+    wide = entered.translate(str.maketrans("0123456789-", "０１２３４５６７８９－"))
+    assert apply_rules(f"対象 {wide} 以上", rules)[0] == "対象 《マスク》 以上"
+
+
+def test_numeric_value_does_not_break_xlsx(tmp_path):
+    """数字だけの値を入れても、Excel の色・書式などの定義を書き換えず、開けるまま"""
+    import openpyxl
+    from openpyxl import Workbook
+    from app import build_literal_rules
+    from leak_check import ooxml_leaks
+    from mask_tool import process_file
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"], ws["B1"] = "発注番号", "4500012345"
+    ws["A2"], ws["B2"] = "製造番号", 20240815          # 数値として入ったセル
+    ws["A3"], ws["B3"] = "日付", 20261201
+    src = tmp_path / "n.xlsx"
+    wb.save(src)
+    out = tmp_path / "o.xlsx"
+    process_file(src, out, build_literal_rules([("4500012345", "《マスク》"), ("20240815", "《マスク》")]))
+    assert ooxml_leaks(out, ["4500012345", "20240815"]) == {}
+    wb2 = openpyxl.load_workbook(out)   # 開ける
+    assert wb2.active["B3"].value == 20261201  # 関係ない数字は残る

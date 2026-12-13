@@ -52,7 +52,6 @@ class MaskRule(NamedTuple):
 # 監査用の文字正規化(_norm_char)の両方で同じ集合を使う。
 HYPHEN_CHARS = "‐‑‒–—―−ー－-"
 _HYPHEN_ALT = "|".join(re.escape(ch) for ch in dict.fromkeys(HYPHEN_CHARS))
-_DIGIT_CLASS = "[0-9０-９]"
 # 全角/半角スペース（「姓　名」のように区切りに使われる。全角スペースは通常の
 # 空白文字とは別扱いされるため、単純な\sだけでは拾えない）
 SPACE_CHARS = " 　"
@@ -110,9 +109,10 @@ def tolerant_pattern(value: str) -> str:
     parts = []
     for c in value:
         nc = unicodedata.normalize("NFKC", c)
-        if len(nc) == 1 and nc.isdigit():
-            parts.append(_DIGIT_CLASS)
-        elif c in HYPHEN_CHARS:
+        # 数字は同じ数字の全角/半角だけに一致させる（下の字幅の扱いと同じ）。以前は「どの数字でも」
+        # 一致していて、20240815 と入れると同じ桁数の日付・金額まで消え、Officeの全パートの
+        # 掃除では色の定義（00000000）まで書き換えてファイルを壊していた
+        if c in HYPHEN_CHARS:
             parts.append(f"(?:{_HYPHEN_ALT})")
         elif c in SPACE_CHARS:
             # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
@@ -2833,6 +2833,15 @@ def _mask_formula_cell(cell, ws_cached, rules: list[MaskRule]) -> int:
     return 0
 
 
+def _xlsx_number_text(val) -> str:
+    """数値のセルを、表示に近い文字（4500012345.0 → 4500012345）にする。数値でなければ空"""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return ""
+    if isinstance(val, float) and val.is_integer() and abs(val) < 1e16:
+        return str(int(val))
+    return str(val)
+
+
 def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     try:
@@ -2855,6 +2864,13 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                     val = cell.value
                     if isinstance(val, str) and val:
                         new_val, n = apply_rules(val, rules)
+                        if n:
+                            cell.value = new_val
+                            total += n
+                    elif _xlsx_number_text(val):
+                        # 発注番号・製造番号を数値として入れたセル。一致したら文字列のセルにする
+                        # （数値の欄に《マスク》を書くと Excel が開けなくなる）
+                        new_val, n = apply_rules(_xlsx_number_text(val), rules)
                         if n:
                             cell.value = new_val
                             total += n
