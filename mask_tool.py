@@ -1407,6 +1407,79 @@ def _strip_ooxml_image_metadata(path: Path) -> int:
     return len(changed)
 
 
+# ---- JPEG 2000（PDF の JPXDecode の画像） ----
+# 画像の箱（box）に XML・uuid（XMP 等）・知的財産の情報・URL を、画素の符号の中にコメント（COM）を持てる。
+# 画素・色に要る箱だけを残し、符号の中のコメントを除く（92周目まで残り、マスク後検査も見ていなかった）
+_JP2_KEEP_BOXES = {b"jP  ", b"ftyp", b"jp2h", b"jp2c", b"jpch", b"jplh", b"rreq", b"dtbl"}
+
+
+def _strip_j2k_comments(cs: bytes) -> bytes | None:
+    """JPEG 2000 の符号（FF4F で始まる）から COM（FF64）を除く。読めなければ None"""
+    if cs[:2] != b"\xff\x4f":
+        return None
+    out = bytearray(b"\xff\x4f")
+    pos, n = 2, len(cs)
+    # 本体の見出し（SOT まで）
+    while pos + 4 <= n and cs[pos:pos + 2] != b"\xff\x90":
+        if cs[pos] != 0xFF:
+            return None
+        seg_len = int.from_bytes(cs[pos + 2:pos + 4], "big")
+        if cs[pos + 1] != 0x64:
+            out += cs[pos:pos + 2 + seg_len]
+        pos += 2 + seg_len
+    # タイルごとの見出し（SOT〜SOD）。COM を除いたら、タイルの長さ（Psot）を直す
+    while pos + 12 <= n and cs[pos:pos + 2] == b"\xff\x90":
+        psot = int.from_bytes(cs[pos + 6:pos + 10], "big")
+        end = n - 2 if psot == 0 else pos + psot
+        sot = bytearray(cs[pos:pos + 12])
+        q = pos + 12
+        head = bytearray()
+        while q + 2 <= end and cs[q:q + 2] != b"\xff\x93":
+            if cs[q] != 0xFF or q + 4 > end:
+                return None
+            seg_len = int.from_bytes(cs[q + 2:q + 4], "big")
+            if cs[q + 1] != 0x64:
+                head += cs[q:q + 2 + seg_len]
+            q += 2 + seg_len
+        body = cs[q:end]
+        if psot:
+            sot[6:10] = (12 + len(head) + len(body)).to_bytes(4, "big")
+        out += sot + head + body
+        pos = end
+    out += cs[pos:]
+    return bytes(out)
+
+
+def _strip_jp2_metadata(data: bytes) -> bytes | None:
+    """JPEG 2000（JP2 の箱の形・符号だけの形）の情報を除いたものを返す。読めなければ None"""
+    if data[:2] == b"\xff\x4f":
+        return _strip_j2k_comments(data)
+    if data[4:8] != b"jP  ":
+        return None
+    out = bytearray()
+    pos, n = 0, len(data)
+    while pos + 8 <= n:
+        lbox = int.from_bytes(data[pos:pos + 4], "big")
+        tbox = data[pos + 4:pos + 8]
+        hdr = 8
+        if lbox == 1:
+            lbox = int.from_bytes(data[pos + 8:pos + 16], "big")
+            hdr = 16
+        elif lbox == 0:
+            lbox = n - pos
+        if lbox < hdr or pos + lbox > n:
+            return None
+        if tbox == b"jp2c":
+            cs = _strip_j2k_comments(data[pos + hdr:pos + lbox])
+            if cs is None:
+                return None
+            out += (8 + len(cs)).to_bytes(4, "big") + b"jp2c" + cs
+        elif tbox in _JP2_KEEP_BOXES:
+            out += data[pos:pos + lbox]
+        pos += lbox
+    return bytes(out)
+
+
 def _strip_pdf_image_metadata(path: Path) -> int:
     """PDFに貼った JPEG（DCTDecode のまま入る）の埋め込み情報を取り除く"""
     import fitz
@@ -1420,6 +1493,19 @@ def _strip_pdf_image_metadata(path: Path) -> int:
         except Exception:  # noqa: BLE001
             continue
         new = _strip_jpeg_metadata(raw)
+        if new is not None and new != raw:
+            filt = doc.xref_get_key(xref, "Filter")[1]
+            doc.update_stream(xref, new, compress=False)
+            doc.xref_set_key(xref, "Filter", filt)
+            count += 1
+    for xref in range(1, doc.xref_length()):  # JPEG 2000 の画像
+        try:
+            if not doc.xref_is_stream(xref) or "JPXDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+                continue
+            raw = doc.xref_stream_raw(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        new = _strip_jp2_metadata(raw)
         if new is not None and new != raw:
             filt = doc.xref_get_key(xref, "Filter")[1]
             doc.update_stream(xref, new, compress=False)
@@ -3197,6 +3283,20 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     # 入力した値・選んだ候補（リテラル）だけで調べる
     for xref, text in _iter_pdf_data_stream_texts(doc):
         meta_hits += [f"PDF内部のデータ(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
+    # 画像（JPEG・JPEG 2000）の埋め込み情報が残っていないか（値の有無に関係なく。マスクが取り除くはずのもの）
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref):
+                continue
+            filt = doc.xref_get_key(xref, "Filter")[1]
+            if "DCTDecode" not in filt and "JPXDecode" not in filt:
+                continue
+            raw = doc.xref_stream_raw(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        new = _strip_jpeg_metadata(raw) if "DCTDecode" in filt else _strip_jp2_metadata(raw)
+        if new is not None and new != raw:
+            meta_hits.append(f"画像の埋め込み情報(xref {xref})")
     # 名前（/名前。名前付きのリンク先の見出し・タグ名等）
     lit_lower = [str(t).lower().encode("utf-8", "ignore") for t in (literal_texts or []) if str(t).isascii()]
 
