@@ -176,3 +176,64 @@ def test_chart_cache_and_title(tmp_path, rules, secrets):
     assert ooxml_leaks(out, secrets) == {}
     with zipfile.ZipFile(out) as z:
         assert "xl/charts/chart1.xml" in z.namelist()  # グラフ自体は残る
+
+
+# ---------- 13周目: シート名を置き換えたときの参照 ----------
+# シート名の客先名を《マスク》にすると、他のシートを参照する数式が =《マスク》_台帳!A1 と
+# 引用符なしになり、記号を含むシート名は引用符が要るため数式エラー（Err:501 / #NAME?）になっていた。
+
+def _sheet_ref_book(path):
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.workbook.defined_name import DefinedName
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "山田工業_台帳"
+    ws["A1"], ws["A2"] = 41, 7
+    ws2 = wb.create_sheet("集計")
+    ws2["A1"] = "=山田工業_台帳!A1+山田工業_台帳!A2"
+    ws2["A2"] = "=SUM(山田工業_台帳!A1:A2)"
+    wb.defined_names["件数"] = DefinedName("件数", attr_text="山田工業_台帳!$A$1")
+    ch = BarChart()
+    ch.add_data(Reference(ws, min_col=1, min_row=1, max_row=2))
+    ws2.add_chart(ch, "C1")
+    wb.save(path)
+    return path
+
+
+def test_sheet_reference_quoted_after_rename(tmp_path):
+    import re
+    import zipfile
+    from app import build_literal_rules
+    src = _sheet_ref_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    from mask_tool import process_file
+    process_file(src, out, build_literal_rules([("山田工業", "《マスク》")]))
+    assert ooxml_leaks(out, ["山田工業"]) == {}
+    with zipfile.ZipFile(out) as z:
+        texts = []
+        for n in z.namelist():
+            if n.endswith(".xml"):
+                x = __import__("html").unescape(z.read(n).decode("utf-8"))
+                texts += re.findall(r"<(?:\w+:)?(?:f|definedName)\b[^>]*>([^<]*)<", x)
+    refs = [t for t in texts if "!" in t]
+    assert refs, "前提: 参照がある"
+    for t in refs:
+        assert "'《マスク》_台帳'!" in t, f"引用符なし: {t}"
+
+
+@pytest.mark.skipif(not __import__("shutil").which("soffice"), reason="LibreOffice が無い")
+def test_sheet_reference_still_computes(tmp_path):
+    import re
+    import subprocess
+    import zipfile
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _sheet_ref_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, build_literal_rules([("山田工業", "《マスク》")]))
+    subprocess.run(["soffice", "--headless", "--convert-to", "ods", "--outdir", str(tmp_path), str(out)],
+                   capture_output=True, timeout=180, check=True)
+    x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
+    cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
+    assert "Err:" not in x and cells.count("48") == 2, cells

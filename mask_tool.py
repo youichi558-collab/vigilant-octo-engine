@@ -2141,6 +2141,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     total += _sweep_ooxml_literals(output_path, rules)
+    _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
 
 
@@ -2833,6 +2834,44 @@ def _mask_formula_cell(cell, ws_cached, rules: list[MaskRule]) -> int:
     return 0
 
 
+# 数式を持つ要素（セルの数式・名前の定義・グラフの参照・入力規則・条件付き書式）
+_XLSX_FORMULA_ELEM = re.compile(
+    r"(<(?:\w+:)?(?:f|definedName|formula|formula1|formula2)\b[^>]*>)([^<]*)(</(?:\w+:)?(?:f|definedName|formula|formula1|formula2)>)")
+# 引用符の無いシート参照のうち、置き換えたラベル（《…》）を含むもの
+_UNQUOTED_MASKED_SHEET = re.compile(
+    r"(?<![\w'\]])([^\s'\"!=(),;:&+\-*/<>^{}\[\]]*《[^》]*》[^\s'\"!=(),;:&+\-*/<>^{}\[\]]*)!")
+
+
+def _quote_masked_sheet_refs(path: Path) -> int:
+    """シート名の客先名を《マスク》にすると、参照が =《マスク》_台帳!A1 と引用符なしになり、
+    記号を含むシート名は引用符が要るため数式エラーになる。'《マスク》_台帳'!A1 に直す"""
+    import html as _html
+    import zipfile
+
+    def fix_elem(m):
+        text = _html.unescape(m.group(2))
+        fixed = _UNQUOTED_MASKED_SHEET.sub(r"'\1'!", text)
+        if fixed == text:
+            return m.group(0)
+        return m.group(1) + fixed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + m.group(3)
+
+    changed = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if (name.startswith("xl/") or "/charts/" in name) and name.endswith(".xml"):
+                xml = z.read(name).decode("utf-8")
+                new = _XLSX_FORMULA_ELEM.sub(fix_elem, xml)
+                if new != xml:
+                    changed[name] = new.encode("utf-8")
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+    return len(changed)
+
+
 def _xlsx_number_text(val) -> str:
     """数値のセルを、表示に近い文字（4500012345.0 → 4500012345）にする。数値でなければ空"""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -2951,6 +2990,8 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     total += _sweep_ooxml_literals(output_path, rules)
+    # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
+    _quote_masked_sheet_refs(output_path)
     return total
 
 
@@ -3184,6 +3225,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
+    _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
 
 

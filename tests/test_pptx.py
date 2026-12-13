@@ -116,3 +116,19 @@ def test_video_audio_warned(tmp_path, rules, secret_map):
     rewrite_zip(src, {}, add={"ppt/media/media1.mp4": "dummy"})
     warnings = process_file(src, tmp_path / "out.pptx", rules)
     assert any("media1.mp4" in w for w in warnings)
+
+
+def test_chart_sheet_reference_quoted_after_rename(tmp_path):
+    """グラフが参照する埋め込みExcelのシート名を置き換えても、参照に引用符が付く（データの編集で壊れない）"""
+    import html
+    import re
+    import zipfile
+    from mask_tool import _quote_masked_sheet_refs
+    p = tmp_path / "x.pptx"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("ppt/charts/chart1.xml",
+                   "<c:chartSpace xmlns:c='c'><c:f>《マスク》_台帳!$A$1:$A$2</c:f>"
+                   "<c:f>'既に'!$B$1</c:f></c:chartSpace>")
+    _quote_masked_sheet_refs(p)
+    x = html.unescape(zipfile.ZipFile(p).read("ppt/charts/chart1.xml").decode())
+    assert re.findall(r"<c:f>([^<]*)</c:f>", x) == ["'《マスク》_台帳'!$A$1:$A$2", "'既に'!$B$1"]
