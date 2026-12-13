@@ -30,6 +30,9 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
     if "%" in text:  # リンク先URLの中で %E7%91%9E… とエンコードされた値も見る
         from urllib.parse import unquote
         stream += "\n" + _norm(unquote(text))
+    if "&#" in text or "\\u" in text:  # 文字参照・\uXXXX で書かれた値（Markdown は文字参照を文字で表示する）
+        dec = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), html.unescape(text))
+        stream += "\n" + _norm(dec)
     return [s for s in secrets if _norm(s) in stream]
 
 

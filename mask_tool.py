@@ -1321,6 +1321,58 @@ def _unescape_text_for(text: str, suffix: str) -> str:
     return text
 
 
+_ANY_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|&#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));")
+
+
+def _escaped_char_map(text: str):
+    """文字参照（&#37428; / &#x9234;）・\\u9234 を戻した文字列と、戻した各文字の元の位置 [(開始, 終了)]"""
+    out, spans, last = [], [], 0
+    for m in _ANY_ESCAPE.finditer(text):
+        for k in range(last, m.start()):
+            out.append(text[k])
+            spans.append((k, k + 1))
+        cp = int(m.group(1), 16) if m.group(1) else int(m.group(2)) if m.group(2) else int(m.group(3), 16)
+        ch = _plain_char(cp)
+        if ch:
+            out.append(ch)
+            spans.append((m.start(), m.end()))
+        else:
+            for k in range(m.start(), m.end()):
+                out.append(text[k])
+                spans.append((k, k + 1))
+        last = m.end()
+    for k in range(last, len(text)):
+        out.append(text[k])
+        spans.append((k, k + 1))
+    return "".join(out), spans
+
+
+def _decode_text_escapes(text: str) -> str:
+    """検査・候補の検出用: 文字参照と \\u を戻す（読むだけ）"""
+    return _escaped_char_map(text)[0] if _ANY_ESCAPE.search(text) else text
+
+
+def _mask_escaped_values(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """テキスト・Markdown 等の中で、文字参照（&#37428;）や \\u9234 で書かれた値を消す。
+    Markdown は文字参照を文字として表示し、ログ等の \\u も読めば分かる。値に当たった所だけを書き換え、
+    ほかのエスケープはそのまま残す"""
+    if not _ANY_ESCAPE.search(text):
+        return text, 0
+    total = 0
+    for rule in rules:
+        dec, spans = _escaped_char_map(text)
+        hits = [m for m in rule.pattern.finditer(dec) if m.end() > m.start()
+                and any(spans[i][1] - spans[i][0] > 1 for i in range(m.start(), m.end()))]
+        for m in reversed(hits):
+            a, b = spans[m.start()][0], spans[m.end() - 1][1]
+            new, _ = apply_rules(m.group(0), [rule])
+            text = text[:a] + new + text[b:]
+            total += 1
+        if not _ANY_ESCAPE.search(text):
+            break
+    return text, total
+
+
 _TOLERANT_JOIN = f"{_SPACE_CLASS}*"
 _MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|<[^<>]*>)*"
 
@@ -1355,6 +1407,9 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     new_text, count = apply_rules(text, rules)
     new_text, n = _mask_pct_encoded(new_text, rules)
     count += n
+    if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
+        new_text, n = _mask_escaped_values(new_text, rules)
+        count += n
     if suffix in _MARKUP_SUFFIXES:
         new_text, n = _apply_markup_rules(new_text, rules)
         count += n
@@ -1722,6 +1777,8 @@ def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = N
     text = _unescape_text_for(_decode_text_bytes(raw), suffix)
     if suffix in _MARKUP_SUFFIXES:
         text = _TAG.sub(" ", text)
+    elif suffix != ".json":
+        text = _decode_text_escapes(text)
     return scan_text_candidates(text, extra_patterns)
 
 
@@ -1961,6 +2018,8 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
     """マスク済みテキストファイルを再スキャンし、対象文字列・形式・パターンが残っている行を返す。
     HTML/XML/JSON は文字参照・エスケープを普通の文字に直して読み、HTML/XML はタグを除いた本文も調べる"""
     text = _unescape_text_for(_decode_text_bytes(raw), suffix)
+    if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
+        text = _decode_text_escapes(text)  # 文字参照・\u で書かれた値（Markdown は文字参照を文字で表示する）
     if suffix in _MARKUP_SUFFIXES:
         import html as _html
         text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
