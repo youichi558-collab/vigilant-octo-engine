@@ -70,3 +70,23 @@ def test_value_in_signature_and_widget_appearance(tmp_path, kind, warning):
     assert not pdf_leaks(out, [NAME])
     assert audit_pdf(out, [NAME]) == []
     assert "本文" in fitz.open(out)[0].get_text()
+
+
+def test_long_term_signature_store_is_removed(tmp_path):
+    """長期署名用の証明書の保管場所（DSS）の証明書に入った名前（116周目）"""
+    src = tmp_path / "in.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "本文", fontname="japan")
+    cert = doc.get_new_xref()
+    doc.update_object(cert, "<< >>")
+    doc.update_stream(cert, b"\x30\x82\x01\x00\x0c\x0c" + NAME.encode("utf-8") + bytes(50))
+    dss = doc.get_new_xref()
+    doc.update_object(dss, f"<< /Type /DSS /Certs [{cert} 0 R] >>")
+    doc.xref_set_key(doc.pdf_catalog(), "DSS", f"{dss} 0 R")
+    doc.save(src)
+    out = tmp_path / "out.pdf"
+    warnings = process_file(src, out, RULES)
+    assert any("電子署名" in w for w in warnings), warnings
+    assert not pdf_leaks(out, [NAME])
+    assert audit_pdf(out, [NAME]) == []

@@ -5343,6 +5343,10 @@ def _remove_pdf_signatures(doc) -> int:
             continue
     if doc.xref_get_key(cat, "Perms")[0] != "null":
         doc.xref_set_key(cat, "Perms", "null")
+    # 長期署名用の証明書・失効情報の保管場所（DSS。証明書に署名者の名前が入る。116周目）
+    if doc.xref_get_key(cat, "DSS")[0] != "null":
+        doc.xref_set_key(cat, "DSS", "null")
+        removed += 1
     kind, val = doc.xref_get_key(cat, "AcroForm")
     if kind != "null":
         form = int(val.split()[0]) if kind == "xref" else None
@@ -5355,7 +5359,7 @@ def _remove_pdf_signatures(doc) -> int:
         elif "SigFlags" in val:
             doc.xref_set_key(cat, "AcroForm/SigFlags", "null")
     if removed:
-        _warn("電子署名（署名者の名前・証明書・署名欄の見た目）を取り除きました（名前・会社名・メールアドレスが"
+        _warn("電子署名（署名者の名前・証明書・署名欄の見た目・長期署名用の証明書の保管場所）を取り除きました（名前・会社名・メールアドレスが"
               "マスクできない形で入っているため。マスクで中身が変わると署名はどのみち無効になります）。"
               "マスクではなく欠落です")
     return removed
