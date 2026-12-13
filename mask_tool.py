@@ -2444,6 +2444,52 @@ def _is_pivot_part(name: str) -> bool:
     return name.startswith(_PIVOT_PARTS) and name.endswith(".xml")
 
 
+def _is_custom_data_part(name: str) -> bool:
+    """ユーザー定義のデータの部品（customXml/item1.xml 等。SharePoint の列の値＝担当者のメールアドレス等、
+    コンテンツコントロールの連動先の値が入る。111周目: 書式パターンの値が残っていた）"""
+    low = name.lower()
+    return low.startswith("customxml/item") and low.endswith(".xml") and "itemprops" not in low
+
+
+def _iter_custom_data_values(root):
+    """(要素, 属性名 or None=文字, 値)。名前空間の宣言・スキーマの場所は除く"""
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if el.text and el.text.strip():
+            yield el, None, el.text
+        for key, val in el.attrib.items():
+            if val and _local_name(key) not in ("schemaLocation", "noNamespaceSchemaLocation", "nil", "type"):
+                yield el, key, val
+
+
+def _audit_custom_data(source, regex_rules) -> list[dict]:
+    import zipfile
+    from lxml import etree
+    if not regex_rules:
+        return []
+    if hasattr(source, "seek"):
+        source.seek(0)
+    found = []
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if not _is_custom_data_part(name):
+                    continue
+                try:
+                    root = etree.fromstring(z.read(name))
+                except etree.XMLSyntaxError:
+                    continue
+                hits = set()
+                for _, _, val in _iter_custom_data_values(root):
+                    hits.update(_collect_hits(val, [], [], regex_rules))
+                if hits:
+                    found.append({"location": f"ユーザー定義のデータ({name})", "hits": sorted(hits)})
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return found
+
+
 def _is_chart_part(name: str) -> bool:
     """グラフの部品（110周目: 値の写しに書式パターンの値が残っていた）"""
     return "/charts/" in name and name.endswith(".xml") and "/_rels/" not in name
@@ -2529,6 +2575,20 @@ def _iter_ooxml_human_attr_texts(source):
         return
 
 
+def _xml_bytes_like(root, original: bytes) -> bytes:
+    """書き換えた XML を、元の部品と同じ文字コード・BOM で書き出す（UTF-16 の部品を UTF-8 にしない）"""
+    from lxml import etree
+    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    dec = _decode_xml_part(original)
+    if not dec or dec[1] == "utf-8":
+        return data
+    _, enc, bom = dec
+    text = data.decode("utf-8")
+    label = {"utf-16-le": "UTF-16", "utf-16-be": "UTF-16", "cp932": "Shift_JIS"}.get(enc, enc)
+    text = re.sub(r'encoding=[\'"][^\'"]+[\'"]', f'encoding="{label}"', text, count=1)
+    return bom + text.encode(enc, "xmlcharrefreplace")
+
+
 def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSX/PPTXの、リンク先・フィールドコード・コメント本文に全ルールを適用する"""
     import zipfile
@@ -2552,7 +2612,8 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
         is_ppt = name.startswith("ppt/") and name.endswith(".xml")
         has_attrs = name.endswith(".xml") and (_HUMAN_ATTR_HINT.search(data) is not None or _is_pivot_part(name))
         is_chart = _is_chart_part(name)
-        if not (is_rels or is_word or is_ppt or has_attrs or is_chart):
+        is_data = _is_custom_data_part(name)
+        if not (is_rels or is_word or is_ppt or has_attrs or is_chart or is_data):
             new_items.append((info, data))
             continue
         try:
@@ -2589,6 +2650,15 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
                     if k:
                         el.text = new
                         n += k
+        if is_data:  # ユーザー定義のデータ（SharePoint の列の値・入力欄の連動先。111周目）
+            for el, key, val in _iter_custom_data_values(root):
+                new, k = apply_rules(val, rules)
+                if k:
+                    if key is None:
+                        el.text = new
+                    else:
+                        el.set(key, new)
+                    n += k
         if is_chart:  # グラフが持つ値の写し（項目名・系列名の c:v、新しいグラフの cx:pt）
             for el in _iter_chart_cache_values(root):
                 new, k = apply_rules(el.text, rules)
@@ -2602,7 +2672,7 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
                     el.set(key, new)
                     n += k
         if n:
-            data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            data = _xml_bytes_like(root, data)
             total += n
             changed = True
         new_items.append((info, data))
@@ -3859,6 +3929,7 @@ def audit_docx(source, literal_texts: list[str] | None = None,
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
     flagged += _audit_chart_caches(source, regex_rules)
+    flagged += _audit_custom_data(source, regex_rules)
     return flagged
 
 
@@ -7961,6 +8032,7 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
     flagged += _audit_xlsx_formula_texts(source, regex_rules)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
     flagged += _audit_chart_caches(source, regex_rules)
+    flagged += _audit_custom_data(source, regex_rules)
     return flagged
 
 
@@ -8432,6 +8504,7 @@ def audit_pptx(source, literal_texts: list[str] | None = None,
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
     flagged += _audit_chart_caches(source, regex_rules)
+    flagged += _audit_custom_data(source, regex_rules)
     return flagged
 
 
