@@ -1280,28 +1280,51 @@ def _rename_masked_parts(path: Path, rules: list[MaskRule]) -> int:
 _PCT_TOKEN = re.compile(r"(?:%[0-9A-Fa-f]{2}|[\w\-.~])*%[0-9A-Fa-f]{2}(?:%[0-9A-Fa-f]{2}|[\w\-.~])*")
 
 
+# URLの %XX の中身の文字コード。UTF-8 で戻せないときは、古い社内システム・日本のサイトが使う
+# Shift_JIS・EUC-JP として戻す（?q=%90%A3%95%E4… ）
+_PCT_ENCODINGS = ("utf-8", "cp932", "euc_jp")
+
+
+def _pct_decodings(token: str) -> list[tuple[str, str]]:
+    """%XX を含む文字列を、戻せる文字コードごとに [(元の文字, 文字コード)] で返す"""
+    from urllib.parse import unquote_to_bytes
+    raw = unquote_to_bytes(token)
+    if raw == token.encode("latin-1", "ignore"):
+        return []
+    out = []
+    for enc in _PCT_ENCODINGS:
+        try:
+            plain = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if plain != token and all(plain != p for p, _ in out):
+            out.append((plain, enc))
+        if enc == "utf-8":
+            break  # UTF-8 で戻せるものは UTF-8（偶然 Shift_JIS としても読めることがある）
+    return out
+
+
 def _mask_pct_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     """URLの中で %E7%91%9E… とエンコードされた値を、元の文字に戻して照合し、一致したら
     置き換えた結果をエンコードし直して入れる（SharePoint・Teams のリンクはフォルダー名をこの形で持つ）"""
     if "%" not in text:
         return text, 0
-    from urllib.parse import quote, unquote
+    from urllib.parse import quote
     total = 0
 
     def fix(m):
         nonlocal total
         token = m.group(0)
-        try:
-            plain = unquote(token, errors="strict")
-        except UnicodeDecodeError:
-            return token
-        if plain == token:
-            return token
-        new, n = apply_rules(plain, rules)
-        if not n:
-            return token
-        total += n
-        return quote(new, safe="-._~")
+        for plain, enc in _pct_decodings(token):
+            new, n = apply_rules(plain, rules)
+            if not n:
+                continue
+            total += n
+            try:
+                return quote(new.encode(enc), safe="-._~")
+            except UnicodeEncodeError:
+                return quote(new, safe="-._~")
+        return token
 
     return _PCT_TOKEN.sub(fix, text), total
 
@@ -2159,7 +2182,10 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
                   regex_rules: list[MaskRule] | None) -> list[str]:
     """1つの文字列に対する残存検出の内訳を返す（監査の共通処理）"""
     stream = _norm_str(raw_val)
-    if "%" in raw_val:  # URLの中でエンコードされた値（%E7%91%9E…）も見る
+    if "%" in raw_val:  # URLの中でエンコードされた値（%E7%91%9E…・Shift_JIS の %90%A3…）も見る
+        for m in _PCT_TOKEN.finditer(raw_val):
+            for plain, _enc in _pct_decodings(m.group(0)):
+                stream += "\n" + _norm_str(plain)
         from urllib.parse import unquote
         plain = unquote(raw_val)
         if plain != raw_val:
