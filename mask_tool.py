@@ -1835,7 +1835,8 @@ def _unescape_text_for(text: str, suffix: str) -> str:
     return text
 
 
-_ANY_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|&#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));")
+# \u9234（JSON・JavaScript）、&#37428; / &#x9234;（HTML・XML）、\9234 （CSS の content 等。後ろの空白1つまで）
+_ANY_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|&#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));|\\([0-9a-fA-F]{4,6}) ?")
 
 
 def _escaped_char_map(text: str):
@@ -1845,7 +1846,8 @@ def _escaped_char_map(text: str):
         for k in range(last, m.start()):
             out.append(text[k])
             spans.append((k, k + 1))
-        cp = int(m.group(1), 16) if m.group(1) else int(m.group(2)) if m.group(2) else int(m.group(3), 16)
+        cp = (int(m.group(1), 16) if m.group(1) else int(m.group(2)) if m.group(2)
+              else int(m.group(3), 16) if m.group(3) else int(m.group(4), 16))
         ch = _plain_char(cp)
         if ch:
             out.append(ch)
@@ -2072,7 +2074,7 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     new_text, count = apply_rules(text, rules)
     new_text, n = _mask_pct_encoded(new_text, rules)
     count += n
-    if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
+    if suffix != ".json":  # HTML の中のスクリプト・スタイルの \u9234 / \9234 も
         new_text, n = _mask_escaped_values(new_text, rules)
         count += n
     new_text, n = _mask_encoded_words(new_text, rules)  # メールの件名の形・Base64 の語
@@ -2717,7 +2719,7 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
     """マスク済みテキストファイルを再スキャンし、対象文字列・形式・パターンが残っている行を返す。
     HTML/XML/JSON は文字参照・エスケープを普通の文字に直して読み、HTML/XML はタグを除いた本文も調べる"""
     text = _unescape_text_for(_decode_text_bytes(raw), suffix)
-    if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
+    if suffix != ".json":
         text = _decode_text_escapes(text)  # 文字参照・\u で書かれた値（Markdown は文字参照を文字で表示する）
     if suffix in _MARKUP_SUFFIXES:
         import html as _html

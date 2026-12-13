@@ -8,7 +8,7 @@ import pytest
 
 from app import build_literal_rules
 from leak_check import find_in_text
-from mask_tool import audit_text_file, process_file
+from mask_tool import audit_file, audit_text_file, process_file
 
 V = "鈴木一郎"
 RULES = build_literal_rules([(V, "《氏名》")])
@@ -51,3 +51,24 @@ def test_markdown_marks_inside_value(tmp_path, written):
 
 def test_audit_reads_markdown_shown_text():
     assert audit_text_file("担当: 鈴木**一郎**\n".encode("utf-8"), [V], suffix=".md")
+
+
+# HTML のスクリプトの中の 鈴（保存した Web ページのデータ）・スタイルの \9234 （69周目）
+@pytest.mark.parametrize("body", [
+    '<script>window.DATA = {"name": "\\u9234\\u6728\\u4e00\\u90ce"};</script><p>本文</p>',
+    '<style>.who::after { content: "\\9234 \\6728 \\4e00 \\90ce"; }</style><p>本文</p>',
+], ids=["script", "css"])
+def test_html_script_and_css_escapes(tmp_path, body):
+    from leak_check import find_in_text
+    name = "鈴木一郎"
+    rules = build_literal_rules([(name, "《氏名》")])
+    src, out = tmp_path / "in.html", tmp_path / "out.html"
+    src.write_text(body, encoding="utf-8")
+    assert audit_file(src.name, src.read_bytes(), [name]), "マスク後検査が見つけられない"
+    process_file(src, out, rules)
+    text = out.read_text(encoding="utf-8")
+    import re
+    css = re.sub(r"\\([0-9a-fA-F]{4,6}) ?", lambda m: chr(int(m.group(1), 16)), text)
+    assert not find_in_text(text, [name]) and name not in css, text
+    assert "<p>本文</p>" in text
+    assert audit_file(out.name, out.read_bytes(), [name]) == []
