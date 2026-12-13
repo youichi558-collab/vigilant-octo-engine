@@ -6243,6 +6243,44 @@ def _warn_dropped_ooxml_parts(input_path: Path, output_path: Path) -> None:
               "必要なら元のファイルで確認してください）: " + "、".join(dict.fromkeys(lost)))
 
 
+def _xlsx_hidden_places(wb) -> list[str]:
+    """画面に見えない所にある値の場所（非表示のシート・値のある非表示の行と列・;;; で隠したセル）"""
+    from openpyxl.utils import get_column_letter
+    out = []
+    for ws in wb.worksheets:
+        if ws.sheet_state != "visible":
+            if any(c.value not in (None, "") for row in ws.iter_rows() for c in row):
+                out.append(f"シート「{ws.title}」（{'再表示できない' if ws.sheet_state == 'veryHidden' else ''}非表示）")
+            continue
+        rows = {r for r, d in ws.row_dimensions.items() if d.hidden}
+        cols = set()
+        for key, d in ws.column_dimensions.items():
+            if d.hidden:
+                lo, hi = (d.min or 0), (d.max or 0)
+                cols.update(range(lo, hi + 1) if lo and hi else [])
+        hr, hc, fmt = set(), set(), []
+        for row in ws.iter_rows():
+            for c in row:
+                if c.value in (None, ""):
+                    continue
+                if c.row in rows:
+                    hr.add(c.row)
+                if c.column in cols:
+                    hc.add(c.column)
+                if isinstance(c.number_format, str) and c.number_format.replace(" ", "").startswith(";;;"):
+                    fmt.append(c.coordinate)
+        parts = []
+        if hr:
+            parts.append("行 " + ",".join(str(r) for r in sorted(hr)[:10]) + ("…" if len(hr) > 10 else ""))
+        if hc:
+            parts.append("列 " + ",".join(get_column_letter(x) for x in sorted(hc)[:10]) + ("…" if len(hc) > 10 else ""))
+        if fmt:
+            parts.append("表示形式 ;;; で隠したセル " + ",".join(fmt[:10]) + ("…" if len(fmt) > 10 else ""))
+        if parts:
+            out.append(f"シート「{ws.title}」の" + "・".join(parts))
+    return out
+
+
 def _mask_split_over_cells(ws, rules: list[MaskRule]) -> int:
     """隣り合う2つのセル（右・下）に分けて入れた値を置き換える。値そのもののルールだけを、
     2つのセルの文字をつないで照合する（セルごとの置き換えは済んでいるので、ここで一致するのは
@@ -6362,6 +6400,12 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
         used.add(candidate)
         ws.title = candidate
         total += n
+
+    # 名前はマスクした後のもので知らせる（画面の警告にも客先名を出さない）
+    hidden_places = _xlsx_hidden_places(wb)
+    if hidden_places:
+        _warn("画面に見えない所に値があります: " + "、".join(hidden_places) + "。中の値もマスクの対象ですが、"
+              "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
 
     wb.save(str(output_path))
     wb.close()
