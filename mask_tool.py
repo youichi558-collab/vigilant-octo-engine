@@ -3184,6 +3184,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += blacked
     for part in failed:
         _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
+    # トリミングで隠した部分を画像から切り取る（表示で隠すだけで画像には残っている）。
+    # 塗りつぶしの後に行う（選んだ画像の名前のまま塗るため）
+    _apply_ooxml_image_crops(output_path)
 
     # 校閲コメント・脚注・文末脚注と作成者名（コメント・変更履歴・共同編集者一覧）
     total += _mask_docx_parts(output_path, rules)
@@ -3731,6 +3734,138 @@ def extract_xlsx_images(source) -> list[dict]:
     return result
 
 
+_BLIPFILL = re.compile(r"<((?:\w+:)?blipFill)\b[^>]*>.*?</\1>", re.S)
+_SRC_RECT = re.compile(r"<a:srcRect\b([^>]*?)/>")
+_REL_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+
+
+def _apply_ooxml_image_crops(path: Path) -> int:
+    """トリミング（a:srcRect）した画像を、切り抜いた形に切り詰める。
+
+    トリミングは表示の上で端を隠すだけで、ファイルの中の画像は元のまま残る（取り出す・トリミングを
+    戻すだけで見える）。切り抜くたびに切り詰めた画像を新しい部品として作って差し替え、表示の切り抜きは
+    外す。元の画像は、切り抜かずに使っている所が無ければ取り除く。
+    """
+    import io
+    import posixpath
+    import zipfile
+    from PIL import Image
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        parts = {i.filename: z.read(i.filename) for i in infos}
+    order = [i.filename for i in infos]
+    cropped, failed, touched = 0, [], set()
+    new_parts: dict[str, bytes] = {}
+    rel_add: dict[str, list[str]] = {}
+
+    for name in list(order):
+        if not name.endswith(".xml") or "/_rels/" in name or b"srcRect" not in parts[name]:
+            continue
+        xml = parts[name].decode("utf-8")
+        rels = _rel_targets_in(parts, name)
+        d, base = posixpath.split(name)
+
+        def crop_block(m):
+            nonlocal cropped
+            block = m.group(0)
+            rect = _SRC_RECT.search(block)
+            em = re.search(r'\br:embed="([^"]+)"', block)
+            if not rect or not em:
+                return block
+            vals = {k: max(0, int(v)) for k, v in re.findall(r'\b([ltrb])="(-?\d+)"', rect.group(1))}
+            if not any(vals.values()):
+                return block
+            target = rels.get(em.group(1))
+            if not target or target not in parts:
+                return block
+            if "svgBlip" in block:
+                failed.append(target)
+                return block
+            try:
+                im = Image.open(io.BytesIO(parts[target]))
+                fmt = im.format
+                im.load()
+            except Exception:  # noqa: BLE001 EMF/WMF 等。切り詰められない
+                failed.append(target)
+                return block
+            w, h = im.size
+            box = (round(w * vals.get("l", 0) / 100000), round(h * vals.get("t", 0) / 100000),
+                   round(w * (1 - vals.get("r", 0) / 100000)), round(h * (1 - vals.get("b", 0) / 100000)))
+            if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+                failed.append(target)
+                return block
+            out = im.crop(box)
+            if fmt == "JPEG" and out.mode not in ("RGB", "L", "CMYK"):
+                out = out.convert("RGB")
+            buf = io.BytesIO()
+            save_kw = {"quality": 95} if fmt == "JPEG" else {}
+            out.save(buf, fmt or "PNG", **save_kw)
+            stem, ext = posixpath.splitext(target)
+            k = 1
+            while f"{stem}_crop{k}{ext}" in parts or f"{stem}_crop{k}{ext}" in new_parts:
+                k += 1
+            new_name = f"{stem}_crop{k}{ext}"
+            new_parts[new_name] = buf.getvalue()
+            rid = f"rIdCrop{len(new_parts)}"
+            rel_add.setdefault(name, []).append(
+                f'<Relationship Id="{rid}" Type="{_REL_IMAGE}" '
+                f'Target="{posixpath.relpath(new_name, d or ".")}"/>')
+            touched.add(target)
+            cropped += 1
+            block = block[:em.start(1)] + rid + block[em.end(1):]
+            return _SRC_RECT.sub("<a:srcRect/>", block, count=1)
+
+        new_xml = _BLIPFILL.sub(crop_block, xml)
+        if new_xml != xml:
+            parts[name] = new_xml.encode("utf-8")
+
+    if not cropped and not failed:
+        return 0
+    for name, rels_xml in rel_add.items():
+        d, base = posixpath.split(name)
+        rp = posixpath.join(d, "_rels", base + ".rels")
+        text = parts[rp].decode("utf-8")
+        parts[rp] = text.replace("</Relationships>", "".join(rels_xml) + "</Relationships>").encode("utf-8")
+    for n, data in new_parts.items():
+        parts[n] = data
+        order.append(n)
+
+    # 元の画像は、ほかに使っている所が無ければ取り除く（残すと切り抜く前の全体が残る）
+    def still_used(target):
+        for rp in [n for n in parts if n.endswith(".rels")]:
+            owner = rp.replace("_rels/", "").rsplit(".rels", 1)[0]
+            if owner not in parts:
+                continue
+            for rid, t in _rel_targets_in(parts, owner).items():
+                if t == target and re.search(rf'="{re.escape(rid)}"', parts[owner].decode("utf-8", "ignore")):
+                    return True
+        return False
+
+    for target in touched:
+        if still_used(target):
+            continue
+        del parts[target]
+        order.remove(target)
+        for rp in [n for n in parts if n.endswith(".rels")]:
+            text = parts[rp].decode("utf-8")
+            owner_dir = posixpath.dirname(posixpath.dirname(rp))
+            rel_target = posixpath.relpath(target, owner_dir or ".")
+            new = re.sub(rf'<Relationship\b[^>]*Target="(?:{re.escape(rel_target)}|/{re.escape(target)})"[^>]*/>', "", text)
+            if new != text:
+                parts[rp] = new.encode("utf-8")
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in order:
+            z.writestr(n, parts[n])
+    if cropped:
+        _warn(f"トリミングで隠していた画像の外側を切り取りました（{cropped}か所。トリミングは表示で隠すだけで、"
+              "画像の中には元のまま残っていたため。見た目は変わりません）")
+    if failed:
+        _warn("トリミングで隠した部分を切り取れない画像があります（" + ", ".join(sorted(set(failed))[:10]) +
+              "。EMF・SVG 等）。画像の中には隠した部分も残っているので、必要なら画像を選んで黒塗りしてください")
+    return cropped
+
+
 def _blacken_xlsx_images(output_path: Path, image_parts: list[str]) -> tuple[int, list[str]]:
     """指定した画像パートを黒画像に差し替える。戻り値: (塗った枚数, 塗れなかったパート)"""
     import zipfile
@@ -4228,6 +4363,9 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += blacked
     for part in failed:
         _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
+    # トリミングで隠した部分を画像から切り取る（表示で隠すだけで画像には残っている）。
+    # 塗りつぶしの後に行う（選んだ画像の名前のまま塗るため）
+    _apply_ooxml_image_crops(output_path)
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
@@ -4512,6 +4650,9 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += blacked
     for part in failed:
         _warn(f"画像を塗りつぶせませんでした（対応していない形式）: {part}")
+    # トリミングで隠した部分を画像から切り取る（表示で隠すだけで画像には残っている）。
+    # 塗りつぶしの後に行う（選んだ画像の名前のまま塗るため）
+    _apply_ooxml_image_crops(output_path)
 
     # 動画・音声は中身（映像・話し声）をマスクできない。残ることを知らせる
     for name in parts:
