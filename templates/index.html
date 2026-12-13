@@ -7,425 +7,99 @@
 <link rel="icon" href="data:,">
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-  body {
-    font-family: "Hiragino Sans", "Meiryo", sans-serif;
-    font-size: 14px;
-    background: #f4f5f7;
-    color: #1a1a2e;
-    min-height: 100vh;
-  }
-
-  header {
-    background: #1a1a2e;
-    color: #fff;
-    padding: 16px 32px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
+  body { font-family: "BIZ UDPGothic", "Yu Gothic UI", "Hiragino Sans", "Meiryo", sans-serif; font-size: 14px; line-height: 1.5; background: #f3f5f7; color: #1b1f24; min-height: 100vh; }
+  header { background: #1b1f24; color: #fff; padding: 14px 32px; display: flex; align-items: baseline; gap: 14px; }
   header h1 { font-size: 18px; font-weight: 700; letter-spacing: .04em; }
-  header .badge {
-    background: #e63946;
-    color: #fff;
-    font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 10px;
-    font-weight: 700;
-  }
-
-  .layout {
-    display: grid;
-    grid-template-columns: 420px 1fr;
-    gap: 0;
-    min-height: calc(100vh - 57px);
-  }
+  header .badge { font-size: 12px; color: #b6bec7; }
+  .layout { display: grid; grid-template-columns: 480px minmax(0, 1fr); min-height: calc(100vh - 55px); }
 
   /* ---- 左パネル ---- */
-  .left-panel {
-    background: #fff;
-    border-right: 1px solid #e0e0e0;
-    display: flex;
-    flex-direction: column;
-  }
-  .panel-title {
-    background: #f8f8fa;
-    border-bottom: 1px solid #e0e0e0;
-    padding: 12px 20px;
-    font-size: 12px;
-    font-weight: 700;
-    color: #666;
-    letter-spacing: .06em;
-    text-transform: uppercase;
-  }
-  .section {
-    padding: 16px 20px;
-    border-bottom: 1px solid #f0f0f0;
-  }
-  .section-label {
-    font-size: 12px;
-    font-weight: 700;
-    color: #1a1a2e;
-    margin-bottom: 10px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .section-label::before {
-    content: '';
-    display: inline-block;
-    width: 3px;
-    height: 14px;
-    background: #e63946;
-    border-radius: 2px;
-  }
-
-  .field-row {
-    margin-bottom: 8px;
-  }
-  .field-wrap { position: relative; }
-  .field-wrap input {
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid #d0d0d8;
-    border-radius: 6px;
-    font-size: 13px;
-    font-family: inherit;
-    transition: border-color .15s;
-    background: #fff;
-  }
-  .field-wrap input:focus {
-    outline: none;
-    border-color: #e63946;
-    box-shadow: 0 0 0 2px rgba(230,57,70,.12);
-  }
-  .field-wrap input.has-value {
-    border-color: #2ecc71;
-    background: #f6fff9;
-  }
-  .arrow-label {
-    font-size: 12px;
-    color: #888;
-    white-space: nowrap;
-    font-weight: 600;
-  }
-  .mask-badge {
-    display: inline-block;
-    background: #fff3cd;
-    border: 1px solid #e0c060;
-    color: #7a5c00;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-size: 12px;
-    font-weight: 700;
-  }
+  .left-panel { background: #fff; border-right: 1px solid #dfe3e8; display: flex; flex-direction: column; }
+  .panel-title { padding: 18px 24px 0; font-size: 12px; font-weight: 700; color: #5b6570; letter-spacing: .06em; }
+  .section { padding: 18px 24px; border-bottom: 1px solid #eef0f3; }
+  .section-label { font-size: 15px; font-weight: 700; color: #1b1f24; margin-bottom: 10px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+  .field-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 10px; }
+  .field-group { grid-column: 1 / -1; font-size: 12px; font-weight: 700; color: #5b6570; margin-top: 10px; }
+  .field-group:first-child { margin-top: 0; }
+  .field-wrap { display: block; position: relative; }
+  .field-name { display: block; font-size: 11px; color: #5b6570; margin-bottom: 2px; }
+  .field-wrap input { width: 100%; padding: 7px 9px; border: 1px solid #b9c1ca; border-radius: 5px; font-size: 13px; font-family: inherit; color: inherit; transition: border-color .15s; background: #fff; }
+  .field-wrap input::placeholder { color: #8a939d; }
+  .field-wrap input:focus { outline: none; border-color: #1f6f78; box-shadow: 0 0 0 2px rgba(31,111,120,.18); }
+  .field-wrap input.has-value { border-color: #1f6f78; }
 
   /* パターン切り替え */
-  .pattern-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 7px 0;
-    border-bottom: 1px solid #f4f4f4;
-  }
+  .pattern-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid #eef0f3; }
   .pattern-row:last-child { border-bottom: none; }
-  .pattern-info { flex: 1; }
+  .pattern-info { flex: 1; min-width: 0; }
   .pattern-name { font-size: 13px; font-weight: 600; }
-  .pattern-regex { font-size: 10px; color: #999; font-family: monospace; margin-top: 1px; }
-
+  .pattern-regex { font-size: 11px; color: #7a838d; font-family: ui-monospace, Consolas, monospace; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .toggle-wrap { display: flex; align-items: center; gap: 8px; }
-  .toggle {
-    position: relative;
-    width: 40px;
-    height: 22px;
-    flex-shrink: 0;
-  }
+  .toggle { position: relative; width: 34px; height: 20px; flex-shrink: 0; }
   .toggle input { opacity: 0; width: 0; height: 0; }
-  .toggle-slider {
-    position: absolute;
-    inset: 0;
-    background: #ccc;
-    border-radius: 11px;
-    cursor: pointer;
-    transition: background .2s;
-  }
-  .toggle-slider::before {
-    content: '';
-    position: absolute;
-    width: 16px; height: 16px;
-    left: 3px; top: 3px;
-    background: #fff;
-    border-radius: 50%;
-    transition: transform .2s;
-    box-shadow: 0 1px 3px rgba(0,0,0,.2);
-  }
-  .toggle input:checked + .toggle-slider { background: #2ecc71; }
-  .toggle input:checked + .toggle-slider::before { transform: translateX(18px); }
+  .toggle-slider { position: absolute; inset: 0; background: #aab2bb; border-radius: 10px; cursor: pointer; transition: background .2s; }
+  .toggle-slider::before { content: ''; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: transform .2s; }
+  .toggle input:checked + .toggle-slider { background: #1f6f78; }
+  .toggle input:checked + .toggle-slider::before { transform: translateX(14px); }
+  .toggle input:focus-visible + .toggle-slider { box-shadow: 0 0 0 2px rgba(31,111,120,.35); }
 
   /* ---- 右パネル ---- */
-  .right-panel {
-    padding: 32px;
-    display: flex;
-    flex-direction: column;
-    gap: 24px;
-  }
-
-  .drop-zone {
-    border: 2px dashed #c0c4cc;
-    border-radius: 12px;
-    padding: 48px 32px;
-    text-align: center;
-    cursor: pointer;
-    transition: all .2s;
-    background: #fff;
-    position: relative;
-  }
-  .drop-zone:hover, .drop-zone.dragover {
-    border-color: #e63946;
-    background: #fff8f8;
-  }
-  .drop-zone input[type=file] {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .drop-icon { font-size: 48px; margin-bottom: 12px; }
-  .drop-text { font-size: 15px; font-weight: 700; color: #444; margin-bottom: 6px; }
-  .drop-sub { font-size: 12px; color: #888; }
-  .selected-file {
-    display: none;
-    align-items: center;
-    gap: 10px;
-    background: #f0faf4;
-    border: 1px solid #9ee6b8;
-    border-radius: 8px;
-    padding: 12px 16px;
-    font-size: 13px;
-    font-weight: 600;
-    color: #1a6e3e;
-  }
+  .right-panel { padding: 32px; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+  .card { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 16px 20px; }
+  .drop-zone { border: 2px dashed #aab2bb; border-radius: 10px; padding: 48px 32px; text-align: center; cursor: pointer; transition: all .2s; background: #fff; position: relative; }
+  .drop-zone:hover, .drop-zone.dragover { border-color: #1f6f78; background: #f1f7f8; }
+  .drop-zone input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop-text { font-size: 17px; font-weight: 700; margin-bottom: 8px; }
+  .drop-sub { font-size: 13px; color: #5b6570; line-height: 1.8; }
+  .selected-file { display: none; align-items: center; gap: 10px; background: #fff; border: 1px solid #cfd5dc; border-radius: 8px; padding: 12px 16px; font-size: 14px; font-weight: 600; }
   .selected-file.visible { display: flex; }
-  .file-icon { font-size: 22px; }
-
-  .btn-process {
-    width: 100%;
-    padding: 16px;
-    background: #e63946;
-    color: #fff;
-    border: none;
-    border-radius: 10px;
-    font-size: 16px;
-    font-weight: 700;
-    font-family: inherit;
-    cursor: pointer;
-    letter-spacing: .04em;
-    transition: background .15s, transform .1s;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-  }
-  .btn-process:hover { background: #c1121f; }
-  .btn-process:active { transform: scale(.98); }
-  .btn-process:disabled { background: #ccc; cursor: not-allowed; }
-
-  .result-box {
-    display: none;
-    flex-direction: column;
-    gap: 12px;
-  }
+  .btn-process { width: 100%; padding: 16px; background: #1b1f24; color: #fff; border: none; border-radius: 8px; font-size: 17px; font-weight: 700; font-family: inherit; cursor: pointer; letter-spacing: .04em; transition: background .15s, transform .1s; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .btn-process:hover { background: #000; }
+  .btn-process:active { transform: scale(.99); }
+  .btn-process:disabled { background: #b9c1ca; cursor: not-allowed; }
+  .result-box { display: none; flex-direction: column; gap: 12px; }
   .result-box.visible { display: flex; }
-
-  .result-ok {
-    background: #f0faf4;
-    border: 1px solid #9ee6b8;
-    border-radius: 10px;
-    padding: 16px 20px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .result-ok .check { font-size: 28px; }
-  .result-ok .msg { font-weight: 700; font-size: 14px; color: #1a6e3e; }
-  .result-ok .sub { font-size: 12px; color: #555; margin-top: 2px; }
-
-  .btn-download {
-    padding: 14px;
-    background: #1a6e3e;
-    color: #fff;
-    border: none;
-    border-radius: 10px;
-    font-size: 15px;
-    font-weight: 700;
-    font-family: inherit;
-    cursor: pointer;
-    text-align: center;
-    text-decoration: none;
-    display: block;
-    transition: background .15s;
-  }
-  .btn-download:hover { background: #145732; }
-
-  .error-box {
-    display: none;
-    background: #fff0f0;
-    border: 1px solid #f5a0a0;
-    border-radius: 10px;
-    padding: 14px 18px;
-    color: #c0392b;
-    font-size: 13px;
-    font-weight: 600;
-  }
+  .result-ok { background: #fff; border: 1px solid #9fcdb4; border-radius: 8px; padding: 14px 20px; }
+  .result-ok .msg { font-weight: 700; font-size: 16px; color: #1f7a4d; }
+  .result-ok .sub { font-size: 13px; color: #48515b; margin-top: 2px; }
+  .btn-download { padding: 13px; background: #1f7a4d; color: #fff; border: none; border-radius: 8px; font-size: 15px; font-weight: 700; font-family: inherit; cursor: pointer; text-align: center; text-decoration: none; display: block; transition: background .15s; }
+  .btn-download:hover { background: #17603c; }
+  .error-box { display: none; background: #fbeceb; border: 1px solid #e9a7a2; border-radius: 8px; padding: 14px 18px; color: #a52a23; font-size: 13px; font-weight: 600; }
   .error-box.visible { display: block; }
-
-  .spinner {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    font-size: 14px;
-    color: #888;
-    padding: 12px;
-  }
+  .spinner { display: none; align-items: center; justify-content: center; gap: 10px; font-size: 14px; color: #5b6570; padding: 12px; }
   .spinner.visible { display: flex; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .spin-icon { animation: spin 1s linear infinite; font-size: 20px; }
+  .spin-icon { width: 18px; height: 18px; border: 2px solid #cfd5dc; border-top-color: #1f6f78; border-radius: 50%; animation: spin 1s linear infinite; }
 
-  .candidate-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 0;
-    border-bottom: 1px solid #f0f0f0;
-    font-size: 13px;
-  }
+  .candidate-item { display: flex; align-items: center; gap: 10px; padding: 6px 2px; border-bottom: 1px solid #eef0f3; font-size: 13px; }
   .candidate-item:last-child { border-bottom: none; }
-  .candidate-item input[type=checkbox] { accent-color: #e63946; width: 15px; height: 15px; flex-shrink: 0; }
-  .btn-config {
-    flex: 1;
-    padding: 8px 10px;
-    background: #fff;
-    border: 1px solid #d0d0d8;
-    border-radius: 6px;
-    font-family: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    color: #1a1a2e;
-    cursor: pointer;
-    transition: border-color .15s, background .15s;
-  }
-  .btn-config:hover { border-color: #1a1a2e; background: #f8f8fa; }
+  .candidate-item input[type=checkbox] { accent-color: #1f6f78; width: 16px; height: 16px; flex-shrink: 0; }
+  .btn-config { padding: 6px 14px; background: #fff; border: 1px solid #b9c1ca; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #1b1f24; cursor: pointer; transition: border-color .15s, background .15s; }
+  .btn-config:hover { border-color: #1b1f24; background: #f3f5f7; }
   /* 一覧の見出しに置く「すべて選択／すべて解除」。.btn-config と同じ見た目を小さくしたもの */
-  .bulk-btns { margin-left: auto; display: flex; gap: 4px; }
-  .btn-bulk {
-    padding: 2px 8px;
-    background: #fff;
-    border: 1px solid #d0d0d8;
-    border-radius: 6px;
-    font-family: inherit;
-    font-size: 11px;
-    font-weight: 600;
-    color: #1a1a2e;
-    cursor: pointer;
-    transition: border-color .15s, background .15s;
-  }
-  .btn-bulk:hover { border-color: #1a1a2e; background: #f8f8fa; }
-
-  .candidate-val { flex: 1; font-weight: 600; color: #1a1a2e; word-break: break-all; }
+  .bulk-btns { margin-left: auto; display: flex; gap: 6px; }
+  .btn-bulk { padding: 3px 10px; background: #fff; border: 1px solid #b9c1ca; border-radius: 5px; font-family: inherit; font-size: 12px; font-weight: 600; color: #1b1f24; cursor: pointer; transition: border-color .15s, background .15s; }
+  .btn-bulk:hover { border-color: #1b1f24; background: #f3f5f7; }
+  .candidate-val { flex: 1; font-weight: 600; word-break: break-all; }
   /* 検出結果はそのまま使えるとは限らないため、実行前に直せる入力欄にする */
-  .candidate-val-input {
-    flex: 1;
-    min-width: 0;
-    font-family: inherit;
-    font-size: 13px;
-    font-weight: 600;
-    color: #1a1a2e;
-    padding: 3px 6px;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    background: transparent;
-    transition: border-color .15s, background .15s;
-  }
-  .candidate-val-input:hover { border-color: #d0d0d8; background: #fafafc; }
-  .candidate-val-input:focus {
-    outline: none;
-    border-color: #e63946;
-    background: #fff;
-    box-shadow: 0 0 0 2px rgba(230,57,70,.12);
-  }
-  .candidate-val-input.edited { border-color: #2ecc71; background: #f6fff9; }
-  .candidate-tag {
-    font-size: 10px;
-    padding: 1px 6px;
-    border-radius: 8px;
-    background: #f0f0f8;
-    color: #555;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
+  .candidate-val-input { flex: 1; min-width: 0; font-family: inherit; font-size: 13px; font-weight: 600; color: #1b1f24; padding: 3px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; transition: border-color .15s, background .15s; }
+  .candidate-val-input:hover { border-color: #b9c1ca; background: #f8f9fa; }
+  .candidate-val-input:focus { outline: none; border-color: #1f6f78; background: #fff; box-shadow: 0 0 0 2px rgba(31,111,120,.18); }
+  .candidate-val-input.edited { border-color: #1f6f78; background: #f1f7f8; }
+  .candidate-tag { font-size: 11px; padding: 1px 8px; border-radius: 9px; background: #eef0f3; color: #48515b; white-space: nowrap; flex-shrink: 0; }
 
-  .page-card {
-    width: 100%;
-  }
-  .page-card-label {
-    font-size: 11px;
-    color: #666;
-    margin-bottom: 4px;
-  }
-  .page-img-wrap {
-    position: relative;
-    display: inline-block;
-    width: 100%;
-    cursor: crosshair;
-    border: 1px solid #ddd;
-    border-radius: 4px;
-    overflow: hidden;
-    user-select: none;
-  }
-  .page-img-wrap img {
-    display: block;
-    width: 100%;
-    pointer-events: none;
-  }
+  .page-card { width: 100%; max-width: 900px; }
+  .page-card-label { font-size: 12px; color: #5b6570; margin-bottom: 4px; }
+  .page-img-wrap { position: relative; display: inline-block; width: 100%; cursor: crosshair; border: 1px solid #cfd5dc; overflow: hidden; user-select: none; }
+  .page-img-wrap img { display: block; width: 100%; pointer-events: none; }
   .page-img-wrap canvas {
     touch-action: none;  /* 指でなぞったときに画面がスクロールせず、範囲を描けるように */
-    position: absolute;
-    top: 0; left: 0;
-    width: 100%; height: 100%;
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
   }
-  .region-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    background: #fff0f0;
-    border: 1px solid #f5a0a0;
-    border-radius: 4px;
-    padding: 2px 6px;
-    margin: 2px;
-    color: #c0392b;
-  }
-  .region-tag button {
-    border: none;
-    background: none;
-    cursor: pointer;
-    color: #c0392b;
-    font-size: 12px;
-    padding: 0;
-    line-height: 1;
-  }
-
-  .tips {
-    background: #f8f9ff;
-    border: 1px solid #dde0f0;
-    border-radius: 8px;
-    padding: 14px 16px;
-    font-size: 12px;
-    color: #555;
-    line-height: 1.8;
-  }
-  .tips b { color: #1a1a2e; }
+  .region-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: #fbeceb; border: 1px solid #e9a7a2; border-radius: 4px; padding: 2px 8px; margin: 2px; color: #a52a23; }
+  .region-tag button { border: none; background: none; cursor: pointer; color: #a52a23; font-size: 12px; padding: 0; line-height: 1; }
+  .tips { border: 1px solid #dfe3e8; border-radius: 8px; padding: 14px 18px; font-size: 13px; color: #48515b; line-height: 1.9; }
+  .tips b { color: #1b1f24; }
 </style>
 </head>
 <body>
@@ -433,7 +107,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v28 (2026-12-13)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;">v29 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -446,12 +120,12 @@
     <div class="section">
       <div class="section-label">設定の保存・読込</div>
       <div style="display:flex; gap:8px;">
-        <button type="button" class="btn-config" onclick="exportSettings()">💾 保存</button>
-        <button type="button" class="btn-config" onclick="document.getElementById('importConfig').click()">📂 読込</button>
+        <button type="button" class="btn-config" onclick="exportSettings()">保存</button>
+        <button type="button" class="btn-config" onclick="document.getElementById('importConfig').click()">読込</button>
         <input type="file" id="importConfig" accept=".json" style="display:none"
                onchange="importSettings(this)">
       </div>
-      <div id="configMsg" style="font-size:11px; color:#666; margin-top:6px; line-height:1.6;">
+      <div id="configMsg" style="font-size:12px; color:#5b6570; margin-top:8px; line-height:1.7;">
         入力した値・自動検出パターン・チェックした検出候補を保存できます。<br>
         同じ客先の案件では読み込むだけで再利用できます。<br>
         読み込んだ検出候補は、今回のファイルで検出されなくても必ずマスクされます。
@@ -459,11 +133,16 @@
     </div>
 
     <div class="section">
-      <div class="section-label">置き換えリスト（実際の値を入力）<span style="font-size:11px;font-weight:400;color:#888;">すべて《マスク》に置換</span></div>
-      <div style="font-size:11px;color:#888;margin:-2px 0 6px;">1つの欄に複数入れるときは「、」で区切る（例: 霧島 遥人、綾瀬 真琴）</div>
+      <div class="section-label">置き換えリスト（実際の値を入力）<span style="font-size:12px;font-weight:400;color:#5b6570;">すべて《マスク》に置換</span></div>
+      <div style="font-size:12px;color:#5b6570;margin:-4px 0 12px;">1つの欄に複数入れるときは「、」で区切る（例: 霧島 遥人、綾瀬 真琴）</div>
+      {# 欄のまとまりの見出し。そのまとまりの最初の欄の key で出す #}
+      {% set field_groups = {'customer_full': '客先情報', 'project_name': '案件・設備情報', 'customer_person1': '担当者名', 'own_company': '自社・取引先'} %}
+      <div class="field-grid">
       {% for rule in value_rules %}
+      {% if rule.key in field_groups %}<div class="field-group">{{ field_groups[rule.key] }}</div>{% endif %}
       <div class="field-row">
-        <div class="field-wrap">
+        <label class="field-wrap">
+          {% if rule.name %}<span class="field-name">{{ rule.name }}</span>{% endif %}
           <input
             type="text"
             name="val_{{ loop.index0 }}"
@@ -474,9 +153,10 @@
             spellcheck="false"
             oninput="onValueInput(this)"
           >
-        </div>
+        </label>
       </div>
       {% endfor %}
+      </div>
     </div>
 
     <div class="section" style="flex:1; overflow-y:auto;">
@@ -505,122 +185,115 @@
       <input type="file" name="file" id="fileInput"
              accept=".pdf,.docx,.xlsx,.pptx,.doc,.xls,.ppt,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp,.txt,.md,.csv,.html"
              onchange="onFileSelect(this)">
-      <div class="drop-icon">📄</div>
       <div class="drop-text">ファイルをドロップ、またはクリックして選択</div>
       <div class="drop-sub">対応形式: PDF（黒塗り）・DOCX・XLSX・PPTX・TXT・MD・CSV・画像（PNG/JPEG等。範囲を囲んで黒塗り）<br>旧形式 DOC・XLS・PPT は Microsoft Office で新形式に変換してから処理し、新形式で出力します</div>
     </div>
 
     <div class="selected-file" id="selectedFile">
-      <span class="file-icon">📎</span>
       <span id="selectedFileName"></span>
     </div>
 
     <!-- 自動検出候補パネル（全形式共通: PDF/DOCX/XLSX/PPTX/TXT等） -->
-    <div id="autoScanPanel" style="display:none; margin-bottom:12px;">
-      <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
-        <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
+    <div id="autoScanPanel" class="card" style="display:none;">
+      <div class="section-label">
         自動検出した候補
-        <span style="font-size:11px; font-weight:400; color:#888;">チェックしたものをマスク／文字列は直接編集できます</span>
+        <span style="font-size:12px; font-weight:400; color:#5b6570;">チェックしたものをマスク／文字列は直接編集できます</span>
         <span class="bulk-btns">
           <button type="button" class="btn-bulk" onclick="setAllChecked('autoScanList', true)">すべて選択</button>
           <button type="button" class="btn-bulk" onclick="setAllChecked('autoScanList', false)">すべて解除</button>
         </span>
       </div>
-      <div id="autoScanLoading" style="font-size:12px; color:#888; padding:4px 0;">候補を検出中…</div>
-      <div id="autoScanList" style="max-height:200px; overflow-y:auto;"></div>
+      <div id="autoScanLoading" style="font-size:12px; color:#5b6570; padding:4px 0;">候補を検出中…</div>
+      <div id="autoScanList" style="max-height:280px; overflow-y:auto;"></div>
     </div>
 
     <!-- 候補検出パネル（PDFのみ表示） -->
-    <div id="candidatePanel" style="display:none; margin-bottom:12px;">
-      <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
-        <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
+    <div id="candidatePanel" class="card" style="display:none;">
+      <div class="section-label">
         ページのテキスト一覧
-        <span style="font-size:11px; font-weight:400; color:#888;">チェックしたものを黒塗り</span>
+        <span style="font-size:12px; font-weight:400; color:#5b6570;">チェックしたものを黒塗り</span>
         <span class="bulk-btns">
           <button type="button" class="btn-bulk" onclick="setAllChecked('candidateList', true)">すべて選択</button>
           <button type="button" class="btn-bulk" onclick="setAllChecked('candidateList', false)">すべて解除</button>
         </span>
       </div>
-      <div id="candidateLoading" style="font-size:12px; color:#888; padding:4px 0;">候補を検出中…</div>
-      <div id="candidateList" style="max-height:200px; overflow-y:auto;"></div>
-      <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:#555; cursor:pointer;">
-        <input type="checkbox" name="generalize" style="accent-color:#e63946; width:14px; height:14px;">
+      <div id="candidateLoading" style="font-size:12px; color:#5b6570; padding:4px 0;">候補を検出中…</div>
+      <div id="candidateList" style="max-height:280px; overflow-y:auto;"></div>
+      <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:#48515b; cursor:pointer;">
+        <input type="checkbox" name="generalize" style="accent-color:#1f6f78; width:14px; height:14px;">
         同じ形式もマスクする（例: <b>5263-1649F</b> をチェック → <b>数字4桁-数字4桁+英字</b> の形式を全ページ黒塗り。図番がページごとに違う場合に使用）
       </label>
     </div>
 
     <!-- ページプレビュー・範囲選択パネル（PDF・画像ファイル） -->
-    <div id="pagePreviewPanel" style="display:none; margin-bottom:12px;">
-      <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
-        <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
+    <div id="pagePreviewPanel" class="card" style="display:none;">
+      <div class="section-label">
         <span id="previewTitle">ロゴ・範囲を直接指定（ドラッグで選択）</span>
-        <span id="previewApplyNote" style="font-size:11px;font-weight:400;color:#888;">全ページ適用</span>
+        <span id="previewApplyNote" style="font-size:12px;font-weight:400;color:#5b6570;">全ページ適用</span>
       </div>
-      <div id="imageOnlyNote" style="display:none;font-size:12px;color:#8a5a00;background:#fff6e0;border:1px solid #f0d9a0;border-radius:6px;padding:6px 8px;margin-bottom:8px;">
+      <div id="imageOnlyNote" style="display:none;font-size:12px;color:#6b4a00;background:#fbf3df;border:1px solid #e6cf94;border-radius:6px;padding:8px 12px;margin-bottom:12px;line-height:1.7;">
         画像の中の文字は自動では見つけられません。隠したい部分（社名・氏名・設備番号・看板など）をすべてドラッグで囲んでください。<br>
         撮影日時・位置情報・作成者などの埋め込み情報は、囲まなくても自動で取り除きます。
       </div>
       <div id="pageNumRow" style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-        <label style="font-size:12px;color:#555;">ページ番号</label>
+        <label style="font-size:12px;color:#48515b;">ページ番号</label>
         <input id="pageNumInput" type="number" min="1" value="1"
-               style="width:64px;padding:4px 8px;border:1px solid #d0d0d8;border-radius:6px;font-size:13px;"
+               style="width:64px;padding:4px 8px;border:1px solid #b9c1ca;border-radius:5px;font-size:13px;font-family:inherit;"
                onkeydown="if(event.key==='Enter')loadPreviewPage()">
         <button type="button" id="loadPageBtn" onclick="loadPreviewPage()"
-                style="padding:4px 12px;background:#1a1a2e;color:#fff;border:none;border-radius:6px;font-size:12px;cursor:pointer;">読込</button>
-        <span id="pageTotalLabel" style="font-size:12px;color:#888;"></span>
+                style="padding:4px 12px;background:#1b1f24;color:#fff;border:none;border-radius:6px;font-size:12px;cursor:pointer;">読込</button>
+        <span id="pageTotalLabel" style="font-size:12px;color:#5b6570;"></span>
       </div>
-      <div id="pagePreviewLoading" style="font-size:12px;color:#888;padding:4px 0;display:none;">読み込み中…</div>
+      <div id="pagePreviewLoading" style="font-size:12px;color:#5b6570;padding:4px 0;display:none;">読み込み中…</div>
       <div id="pagePreviewList" style="padding:4px 0 6px;"></div>
       <div id="regionTagList" style="margin-top:4px; min-height:24px;"></div>
     </div>
 
     <!-- 画像選択パネル（PDF・XLSX・PPTXで表示） -->
-    <div id="imagePanel" style="display:none;">
-      <div class="section-label" style="margin:12px 0 8px; font-size:12px; font-weight:700; color:#1a1a2e; display:flex; align-items:center; gap:6px;">
-        <span style="display:inline-block;width:3px;height:14px;background:#e63946;border-radius:2px;"></span>
+    <div id="imagePanel" class="card" style="display:none;">
+      <div class="section-label">
         ロゴ・画像の黒塗り選択
-        <span style="font-size:11px; font-weight:400; color:#888;">クリックで選択</span>
+        <span style="font-size:12px; font-weight:400; color:#5b6570;">クリックで選択</span>
         <span class="bulk-btns">
           <button type="button" class="btn-bulk" onclick="setAllImagesSelected(true)">すべて選択</button>
           <button type="button" class="btn-bulk" onclick="setAllImagesSelected(false)">すべて解除</button>
         </span>
       </div>
       <div id="imageGrid" style="display:flex; flex-wrap:wrap; gap:8px; padding:4px 0 8px;"></div>
-      <div id="imageLoading" style="font-size:12px; color:#888; padding:8px 0;">画像を読み込み中…</div>
+      <div id="imageLoading" style="font-size:12px; color:#5b6570; padding:8px 0;">画像を読み込み中…</div>
     </div>
 
     <button type="submit" class="btn-process" id="btnProcess" disabled>
-      <span>🔒</span> <span id="btnProcessLabel">マスク実行</span>
+      <span id="btnProcessLabel">マスク実行</span>
     </button>
 
     <div class="spinner" id="spinner">
-      <span class="spin-icon">⏳</span> 処理中です…
+      <span class="spin-icon"></span> 処理中です…
     </div>
 
     <div class="error-box" id="errorBox"></div>
 
     <div class="result-box" id="resultBox">
       <div class="result-ok">
-        <span class="check">✅</span>
         <div>
           <div class="msg">マスク完了</div>
           <div class="sub" id="resultSub"></div>
         </div>
       </div>
-      <a id="downloadLink" class="btn-download">⬇ マスク済みファイルをダウンロード</a>
-      <div id="auditBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
-        <b>⚠ 残存の可能性がある箇所</b>（マスク済みファイルを開いて内容を確認してください）
+      <a id="downloadLink" class="btn-download">マスク済みファイルをダウンロード</a>
+      <div id="auditBox" style="display:none; padding:10px 12px; background:#fbf3df; border:1px solid #e6cf94; border-radius:8px; font-size:13px; color:#6b4a00;">
+        <b>残存の可能性がある箇所</b>（マスク済みファイルを開いて内容を確認してください）
         <div id="auditList" style="margin-top:6px; line-height:1.8;"></div>
       </div>
-      <div id="auditOkBox" style="display:none; margin-top:10px; padding:8px 12px; background:#f0fff4; border:1px solid #9fd9ae; border-radius:8px; font-size:12px; color:#1d7a3a;">
-        <span id="auditOkText">✅ 全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした</span>
+      <div id="auditOkBox" style="display:none; padding:8px 12px; background:#eef7f1; border:1px solid #9fcdb4; border-radius:8px; font-size:13px; color:#1f7a4d;">
+        <span id="auditOkText">全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした</span>
       </div>
-      <div id="auditFailBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
-        <b>⚠ マスク後検査を実行できませんでした</b>（残りが無いかを確かめていません。マスク済みファイルを開いて内容を確認してください）
+      <div id="auditFailBox" style="display:none; padding:10px 12px; background:#fbf3df; border:1px solid #e6cf94; border-radius:8px; font-size:13px; color:#6b4a00;">
+        <b>マスク後検査を実行できませんでした</b>（残りが無いかを確かめていません。マスク済みファイルを開いて内容を確認してください）
         <div id="auditFailText" style="margin-top:6px;"></div>
       </div>
-      <div id="warnBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
-        <b>⚠ マスクできなかった・取り除いた箇所</b>（内容を確認してください）
+      <div id="warnBox" style="display:none; padding:10px 12px; background:#fbf3df; border:1px solid #e6cf94; border-radius:8px; font-size:13px; color:#6b4a00;">
+        <b>マスクできなかった・取り除いた箇所</b>（内容を確認してください）
         <div id="warnList" style="margin-top:6px; line-height:1.8;"></div>
       </div>
     </div>
@@ -684,8 +357,8 @@ function buildCandidateItem(value, label, fromSettings) {
   tag.className = 'candidate-tag';
   tag.textContent = fromSettings ? label + '・設定' : label;
   if (fromSettings) {
-    tag.style.background = '#eef3ff';
-    tag.style.color = '#2f4f9e';
+    tag.style.background = '#e3eff1';
+    tag.style.color = '#16525a';
     tag.title = '設定ファイルから読み込んだ値です（このファイルでの検出有無によらず適用）';
   }
 
@@ -716,7 +389,7 @@ function renderAutoScanList() {
 
   panel.style.display = (rows.length || currentPdfFile) ? 'block' : 'none';
   if (!rows.length) {
-    list.innerHTML = '<span style="font-size:12px;color:#888;">検出候補なし</span>';
+    list.innerHTML = '<span style="font-size:12px;color:#5b6570;">検出候補なし</span>';
     return;
   }
   rows.forEach(r => list.appendChild(buildCandidateItem(r[0], r[1], r[2])));
@@ -757,7 +430,7 @@ function syncSavedCandidates() {
 function configMsg(text, color) {
   const el = document.getElementById('configMsg');
   el.textContent = text;
-  el.style.color = color || '#666';
+  el.style.color = color || '#5b6570';
 }
 
 function exportSettings() {
@@ -791,7 +464,7 @@ function exportSettings() {
   a.click();
   URL.revokeObjectURL(url);
   configMsg('保存しました（入力値 ' + Object.keys(data.values).length +
-            '件／検出候補 ' + data.candidates.length + '件）', '#1a6e3e');
+            '件／検出候補 ' + data.candidates.length + '件）', '#1f7a4d');
 }
 
 function importSettings(input) {
@@ -803,14 +476,14 @@ function importSettings(input) {
     try {
       data = JSON.parse(reader.result);
     } catch (e) {
-      configMsg('読み込めませんでした（JSONとして不正です）', '#c0392b');
+      configMsg('読み込めませんでした（JSONとして不正です）', '#a52a23');
       input.value = '';
       return;
     }
     // UTF-8 として読めない文字（Shift_JIS で保存した等）があると、文字化けした値が入って
     // 本来の値が塗られない。入れずに知らせる
     if (reader.result.includes('\ufffd')) {
-      configMsg('読み込めませんでした（文字コードがUTF-8ではありません。UTF-8で保存し直してください）', '#c0392b');
+      configMsg('読み込めませんでした（文字コードがUTF-8ではありません。UTF-8で保存し直してください）', '#a52a23');
       input.value = '';
       return;
     }
@@ -818,7 +491,7 @@ function importSettings(input) {
     if (!isObj(data) || ('values' in data && !isObj(data.values)) ||
         ('patterns' in data && !isObj(data.patterns)) ||
         ('candidates' in data && !Array.isArray(data.candidates))) {
-      configMsg('読み込めませんでした（このツールの設定ファイルの形ではありません）', '#c0392b');
+      configMsg('読み込めませんでした（このツールの設定ファイルの形ではありません）', '#a52a23');
       input.value = '';
       return;
     }
@@ -856,7 +529,7 @@ function importSettings(input) {
 
     let msg = '読み込みました（入力値 ' + applied + '件／検出候補 ' + savedCandidates.length + '件）';
     if (missing.length) msg += ' ／ 該当欄なし: ' + missing.join('、');
-    configMsg(msg, missing.length ? '#7a5c00' : '#1a6e3e');
+    configMsg(msg, missing.length ? '#6b4a00' : '#1f7a4d');
     input.value = '';
   };
   reader.readAsText(file, 'utf-8');
@@ -932,7 +605,7 @@ async function loadPreviewPageInner(file, gen, seq) {
 
     if (data.error) {  // 画像を読めない（アニメーション・壊れている等）
       const msg = document.createElement('span');
-      msg.style.cssText = 'font-size:12px;color:#c0392b;';
+      msg.style.cssText = 'font-size:12px;color:#a52a23;';
       msg.textContent = data.error;
       list.appendChild(msg);
       showError(data.error);
@@ -972,11 +645,11 @@ async function loadPreviewPageInner(file, gen, seq) {
         candidateList.appendChild(item);
       });
     } else {
-      candidateList.innerHTML = '<span style="font-size:12px;color:#888;">テキストなし</span>';
+      candidateList.innerHTML = '<span style="font-size:12px;color:#5b6570;">テキストなし</span>';
     }
 
     if (!data.pages || data.pages.length === 0) {
-      list.innerHTML = '<span style="font-size:12px;color:#888;">ページなし</span>';
+      list.innerHTML = '<span style="font-size:12px;color:#5b6570;">ページなし</span>';
       return;
     }
 
@@ -1020,7 +693,7 @@ async function loadPreviewPageInner(file, gen, seq) {
   } catch (e) {
     if (gen !== fileGen || seq !== previewSeq) return;
     loading.style.display = 'none';
-    list.innerHTML = '<span style="font-size:12px;color:#c0392b;">読み込みエラー</span>';
+    list.innerHTML = '<span style="font-size:12px;color:#a52a23;">読み込みエラー</span>';
     // 範囲を囲めないまま実行すると塗れないので、目立つ所にも出す
     showError('プレビューを読み込めませんでした（範囲を囲めません）: ' + e.message);
   }
@@ -1075,21 +748,21 @@ function drawRegionsOnCanvas(canvas, pageNum, tempRect) {
   selectedRegions.forEach(r => {
     const applies = r.allPages || r.page === pageNum;
     if (!applies) return;
-    ctx.fillStyle = 'rgba(230,57,70,0.35)';
+    ctx.fillStyle = 'rgba(214,66,58,0.35)';
     ctx.fillRect(r.x0 * scaleX, r.y0 * scaleY, (r.x1 - r.x0) * scaleX, (r.y1 - r.y0) * scaleY);
-    ctx.strokeStyle = '#e63946';
+    ctx.strokeStyle = '#d6423a';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(r.x0 * scaleX, r.y0 * scaleY, (r.x1 - r.x0) * scaleX, (r.y1 - r.y0) * scaleY);
   });
 
   // ドラッグ中
   if (tempRect) {
-    ctx.strokeStyle = '#e63946';
+    ctx.strokeStyle = '#d6423a';
     ctx.lineWidth = 1.5;
     ctx.setLineDash([4, 3]);
     ctx.strokeRect(tempRect.x, tempRect.y, tempRect.w, tempRect.h);
     ctx.setLineDash([]);
-    ctx.fillStyle = 'rgba(230,57,70,0.15)';
+    ctx.fillStyle = 'rgba(214,66,58,0.15)';
     ctx.fillRect(tempRect.x, tempRect.y, tempRect.w, tempRect.h);
   }
 }
@@ -1188,7 +861,7 @@ function onFileSelect(input) {
   if (isImage) {
     autoScanLoading.style.display = 'none';
     document.getElementById('autoScanList').innerHTML =
-      '<span style="font-size:12px;color:#8a5a00;">画像の中の文字は自動検出できません。下のプレビューで隠す範囲を囲んでください</span>';
+      '<span style="font-size:12px;color:#6b4a00;">画像の中の文字は自動検出できません。下のプレビューで隠す範囲を囲んでください</span>';
   } else if (file) {
     autoScanLoading.style.display = 'block';
     beginLoad(gen);
@@ -1208,7 +881,7 @@ function onFileSelect(input) {
         if (gen !== fileGen) return;
         autoScanLoading.style.display = 'none';
         document.getElementById('autoScanList').innerHTML =
-          '<span style="font-size:12px;color:#c0392b;">検出エラー</span>';
+          '<span style="font-size:12px;color:#a52a23;">検出エラー</span>';
         // 候補が出ないまま実行すると、検出されるはずの値が残る。パネルの隅だけにしない
         showError('候補を自動検出できませんでした。検出されるはずの値は塗られません。入力欄に値を入れるか、ファイルを選び直してください: ' + e.message);
       } finally {
@@ -1285,18 +958,18 @@ async function loadImagesInner(file, gen) {
     if (data.error) {
       imageGrid.innerHTML = '';
       const msg = document.createElement('span');
-      msg.style.cssText = 'font-size:12px;color:#c0392b;';
+      msg.style.cssText = 'font-size:12px;color:#a52a23;';
       msg.textContent = data.error;
       imageGrid.appendChild(msg);
       return;
     }
     if (!data.images || data.images.length === 0) {
-      imageGrid.innerHTML = '<span style="font-size:12px;color:#888;">画像なし</span>';
+      imageGrid.innerHTML = '<span style="font-size:12px;color:#5b6570;">画像なし</span>';
       return;
     }
     data.images.forEach(img => {
       const wrap = document.createElement('div');
-      wrap.style.cssText = 'position:relative;cursor:pointer;border:2px solid #d0d0d8;border-radius:6px;padding:3px;background:#fff;transition:all .15s;';
+      wrap.style.cssText = 'position:relative;cursor:pointer;border:2px solid #cfd5dc;border-radius:6px;padding:3px;background:#fff;transition:all .15s;';
       if (img.part !== undefined) wrap.dataset.part = img.part;
       else wrap.dataset.xref = img.xref;
 
@@ -1311,7 +984,7 @@ async function loadImagesInner(file, gen) {
         thumb.style.cssText = 'display:block;max-width:100px;max-height:100px;border-radius:3px;';
       } else {
         thumb = document.createElement('div');
-        thumb.style.cssText = 'width:80px;height:60px;display:flex;align-items:center;justify-content:center;background:#f0f0f4;border-radius:3px;font-size:11px;color:#555;text-align:center;';
+        thumb.style.cssText = 'width:80px;height:60px;display:flex;align-items:center;justify-content:center;background:#f0f0f4;border-radius:3px;font-size:11px;color:#48515b;text-align:center;';
         thumb.textContent = (img.format || '画像') + '\n' + (img.part || '').split('/').pop();
         thumb.style.whiteSpace = 'pre-line';
       }
@@ -1321,7 +994,7 @@ async function loadImagesInner(file, gen) {
         ? `${img.width}×${img.height}px`
         : `${img.width}×${img.height}px ／ この形式は塗りつぶせません`;
       const badge = document.createElement('div');
-      badge.style.cssText = 'display:none;position:absolute;top:2px;right:2px;background:#e63946;color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px;font-weight:700;text-align:center;line-height:18px;';
+      badge.style.cssText = 'display:none;position:absolute;top:2px;right:2px;background:#d6423a;color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px;font-weight:700;text-align:center;line-height:18px;';
       badge.textContent = '✓';
       wrap.appendChild(thumb);
       wrap.appendChild(badge);
@@ -1329,14 +1002,14 @@ async function loadImagesInner(file, gen) {
       wrap.dataset.maskable = maskable ? '1' : '0';
       wrap.setSelected = on => {
         wrap.dataset.selected = on ? '1' : '0';
-        wrap.style.borderColor = on ? '#e63946' : '#d0d0d8';
+        wrap.style.borderColor = on ? '#d6423a' : '#cfd5dc';
         badge.style.display = on ? 'block' : 'none';
       };
       if (!maskable) {
         wrap.style.cursor = 'not-allowed';
         wrap.style.opacity = '0.45';
         const note = document.createElement('div');
-        note.style.cssText = 'font-size:10px;color:#c0392b;text-align:center;padding-top:2px;';
+        note.style.cssText = 'font-size:10px;color:#a52a23;text-align:center;padding-top:2px;';
         note.textContent = '非対応形式';
         wrap.appendChild(note);
       } else {
@@ -1347,7 +1020,7 @@ async function loadImagesInner(file, gen) {
   } catch (e) {
     if (gen !== fileGen) return;
     imageLoading.style.display = 'none';
-    imageGrid.innerHTML = '<span style="font-size:12px;color:#c0392b;">画像読み込みエラー</span>';
+    imageGrid.innerHTML = '<span style="font-size:12px;color:#a52a23;">画像読み込みエラー</span>';
     // 画像を選べないまま実行すると、ロゴ等が塗られずに残る
     showError('画像の一覧を読み込めませんでした。画像は塗られません。ファイルを選び直してください: ' + e.message);
   }
@@ -1456,7 +1129,7 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
     const link = document.getElementById('downloadLink');
     link.href = url;
     link.download = filename;
-    link.textContent = '⬇ ' + filename + ' をダウンロード';
+    link.textContent = filename + ' をダウンロード';
 
     document.getElementById('resultSub').textContent = 'ファイル: ' + filename;
     document.getElementById('resultBox').classList.add('visible');
@@ -1511,8 +1184,8 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
         } else {
           // 画像は中の文字を検査できない。「残存なし」と読める表示にしない
           document.getElementById('auditOkText').textContent = currentIsImage
-            ? '✅ 埋め込み情報（撮影日時・位置情報・作成者等）の残りはありません。画像の中の文字は検査していないので、ダウンロードした画像を目視で確認してください'
-            : '✅ 全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした';
+            ? '埋め込み情報（撮影日時・位置情報・作成者等）の残りはありません。画像の中の文字は検査していないので、ダウンロードした画像を目視で確認してください'
+            : '全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした';
           auditOkBox.style.display = 'block';
         }
       } catch (e) { auditFailed('検査結果を読めませんでした'); }
@@ -1549,7 +1222,7 @@ function decodeHeader(b64) {
 
 function showError(msg) {
   const box = document.getElementById('errorBox');
-  box.textContent = '⚠ ' + msg;
+  box.textContent = msg;
   box.classList.add('visible');
 }
 </script>

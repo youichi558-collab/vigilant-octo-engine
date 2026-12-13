@@ -203,7 +203,7 @@ def test_settings_save_and_load(page, browser, server, tmp_path):
     dropped = first.locator(".candidate-val-input").input_value()
     first.locator("input[type=checkbox]").uncheck()
     with page.expect_download() as dl:
-        page.click("text=💾 保存")
+        page.click("button.btn-config:has-text('保存')")
     saved = tmp_path / "saved.json"
     dl.value.save_as(saved)
     data = json.loads(saved.read_text(encoding="utf-8"))

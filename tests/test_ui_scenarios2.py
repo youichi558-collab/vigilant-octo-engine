@@ -99,7 +99,7 @@ def test_pattern_toggles_saved_and_loaded(page, browser, server, tmp_path):
     page.locator(".toggle").nth(0).click()
     assert not phone.is_checked()
     with page.expect_download() as dl:
-        page.click("text=💾 保存")
+        page.click("button.btn-config:has-text('保存')")
     saved = tmp_path / "s.json"
     dl.value.save_as(saved)
     ctx = browser.new_context(accept_downloads=True)

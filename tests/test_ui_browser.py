@@ -95,6 +95,13 @@ def _drag_region(page, region):
     box = canvas.bounding_box()
     pdf_w = float(page.eval_on_selector("#pagePreviewList img", "e => e.dataset.pdfW"))
     pdf_h = float(page.eval_on_selector("#pagePreviewList img", "e => e.dataset.pdfH"))
+    # プレビューが画面より高いときは、囲む所が画面に入るまでスクロールする（人と同じ）
+    top = box["y"] + region["y0"] / pdf_h * box["height"]
+    bottom = box["y"] + region["y1"] / pdf_h * box["height"]
+    view_h = page.viewport_size["height"]
+    if top < 0 or bottom > view_h:
+        page.evaluate("dy => window.scrollBy(0, dy)", (top + bottom) / 2 - view_h / 2)
+        box = canvas.bounding_box()
     x0 = box["x"] + region["x0"] / pdf_w * box["width"]
     y0 = box["y"] + region["y0"] / pdf_h * box["height"]
     x1 = box["x"] + region["x1"] / pdf_w * box["width"]
