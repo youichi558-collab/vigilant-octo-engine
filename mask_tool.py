@@ -3224,6 +3224,36 @@ def _bbox_center(bbox):
     return fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
 
 
+_STROKE_SHORT = 6.0     # 線で描いた文字の1画の長さの目安（ポイント）
+_STROKE_MIN_COUNT = 300  # これより多く短い線・曲線があれば、線で描いた文字がありそうとみなす
+
+
+def _pdf_has_stroked_text(page) -> bool:
+    """線で描いた文字（CAD の SHX 文字・アウトライン化した文字）がありそうか。
+    文字の1画にあたる短い線・曲線が多数あるかで見る（点線を1本ずつ描いた図面でも出ることがある）"""
+    try:
+        drawings = page.get_cdrawings()
+    except Exception:  # noqa: BLE001
+        return False
+    count = 0
+    for d in drawings:
+        for it in d.get("items", []):
+            if it[0] in ("l", "c"):
+                a, b = it[1], it[-1]
+                short = abs(a[0] - b[0]) + abs(a[1] - b[1]) < _STROKE_SHORT
+            elif it[0] in ("qu", "re"):  # 小さな四角（線をまとめて四角として返すことがある）
+                pts = it[1] if it[0] == "qu" else ((it[1][0], it[1][1]), (it[1][2], it[1][3]))
+                xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+                short = (max(xs) - min(xs)) + (max(ys) - min(ys)) < 2 * _STROKE_SHORT
+            else:
+                continue
+            if short:
+                count += 1
+                if count >= _STROKE_MIN_COUNT:
+                    return True
+    return False
+
+
 def _remove_annots_over_redactions(page) -> int:
     """黒塗り（redact 注釈）の範囲に重なる注釈・入力欄を取り除く。取り除いた数を返す"""
     import fitz
@@ -3642,6 +3672,7 @@ def mask_pdf(
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
     scan_no_text, scan_ocr = [], []
+    stroked_pages = []
     outside_pages = []
     unreadable_pages = []
     for i, page in enumerate(doc):
@@ -3651,6 +3682,8 @@ def mask_pdf(
             outside_pages.append(i + 1)
         if _pdf_has_unreadable_font(doc, page):
             unreadable_pages.append(i + 1)
+        if _pdf_has_stroked_text(page):
+            stroked_pages.append(i + 1)
         kind = _pdf_scan_kind(page)
         if kind == "no_text":
             scan_no_text.append(i + 1)
@@ -3751,6 +3784,10 @@ def mask_pdf(
               "検索・自動の黒塗り・マスク後検査のどれにもかからないので、目視で確認し、必要なら範囲指定で"
               f"黒塗りしてください（ページ {_page_list(unreadable_pages)}）")
     # スキャンしたページは画像に写った字を読めない。黙って「残存なし」にしない
+    if stroked_pages:
+        _warn("線で描いた文字（CAD の図面の SHX 文字・アウトライン化した文字等）がありそうなページがあります。"
+              "線は文字として読めないので、検出もマスク後検査もできません。目視で確認し、"
+              f"範囲指定で黒塗りしてください（ページ {_page_list(stroked_pages)}）")
     if scan_no_text:
         _warn("スキャン画像だけで文字の層が無いページは、自動では何も隠せません。"
               f"範囲指定で黒塗りしてください（ページ {_page_list(scan_no_text)}）")
