@@ -94,3 +94,29 @@ def test_page_label_and_layer_keep_working(tmp_path):
     d = fitz.open(out)
     assert d[0].get_label() == "《マスク》-1"
     assert [o["name"] for o in d.get_ocgs().values()] == ["《マスク》層"]
+
+
+# ---------- 28周目: ページの描画の命令の中の文字列（ActualText 等） ----------
+# 読み上げ・コピー用の「実際の文字」（/ActualText）・代替テキスト（/Alt）・略語の展開（/E）は、
+# ページの描画の命令の中に (MIZUHONO) と書かれることがある。黒塗りは字形だけを消すので残り、
+# 検査も見逃していた
+
+@pytest.mark.parametrize("key", ["ActualText", "Alt", "E"])
+@pytest.mark.parametrize("value", ["MIZUHONO", "鈴木一郎"])
+def test_marked_content_strings_masked(tmp_path, key, value):
+    d = fitz.open()
+    pg = d.new_page()
+    pg.insert_text((72, 72), "hello", fontname="helv")
+    x = pg.get_contents()[0]
+    lit = fitz.get_pdf_str(value).encode("latin-1")
+    d.update_stream(x, b"/Span <</" + key.encode() + b" " + lit + b">> BDC\n" + d.xref_stream(x) + b"\nEMC\n")
+    src = tmp_path / "in.pdf"
+    d.save(src)
+    assert pdf_leaks(src, VALUES), "前提: 独立チェックが入力の値を見つけられる"
+    assert audit_pdf(src, VALUES), "マスク後検査が、この場所の値を見つけられない"
+    out = tmp_path / "out.pdf"
+    process_file(src, out, build_literal_rules([(v, "《マスク》") for v in VALUES]))
+    assert pdf_leaks(out, VALUES) == {}
+    assert audit_pdf(out, VALUES) == []
+    if key != "ActualText":  # ActualText は文字の取り出しで字形の代わりに使われるので、字形ごと塗られる
+        assert "hello" in fitz.open(out)[0].get_text(), "本文が壊れた"

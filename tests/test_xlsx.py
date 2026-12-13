@@ -386,3 +386,39 @@ def test_table_formula_still_computes(tmp_path):
     x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
     cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
     assert "Err:" not in x and cells == ["3"], cells
+
+
+# ---------- 28周目: セル内の改行・ヘッダーの書式記号 ----------
+
+def test_value_broken_by_newline_in_cell(tmp_path):
+    """セル内で Alt+Enter で改行した値（瑞穂野⏎ケミカル）が残っていた"""
+    from app import build_literal_rules
+    from mask_tool import process_file
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "瑞穂野\nケミカル 御中"
+    wb.active["A2"] = "瑞穂野\r\nケミカル"
+    src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
+    wb.save(src)
+    process_file(src, out, build_literal_rules([("瑞穂野ケミカル", "《マスク》")]))
+    assert ooxml_leaks(out, ["瑞穂野ケミカル"]) == {}
+    assert openpyxl.load_workbook(out).active["A1"].value == "《マスク》 御中"
+
+
+@pytest.mark.parametrize("code", ["&B", "&I", "&U", "&S", "&X", "&Y", "&E", "&KFF0000"])
+def test_header_value_split_by_style_code(tmp_path, code):
+    """印刷ヘッダーで値の途中に書式の記号（&B=太字の切り替え 等）が入ると、値が残り、検査も見逃していた"""
+    from app import build_literal_rules
+    from mask_tool import audit_file, process_file
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "x"
+    ws.oddHeader.center.text = f"瑞穂{code}野ケミカル &P"
+    src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
+    wb.save(src)
+    assert ooxml_leaks(src, ["瑞穂野ケミカル"]), "前提: 独立チェックが入力の値を見つけられる"
+    assert audit_file("in.xlsx", src.read_bytes(), ["瑞穂野ケミカル"]), "マスク後検査が見つけられない"
+    process_file(src, out, build_literal_rules([("瑞穂野ケミカル", "《マスク》")]))
+    assert ooxml_leaks(out, ["瑞穂野ケミカル"]) == {}
+    assert audit_file("out.xlsx", out.read_bytes(), ["瑞穂野ケミカル"]) == []
+    text = openpyxl.load_workbook(out).active.oddHeader.center.text
+    assert "《マスク》" in text and "&P" in text, text

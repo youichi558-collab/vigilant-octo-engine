@@ -61,6 +61,12 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                 # ふりがな（Wordのルビ w:rt、Excelの読み rPh）は文字の間に挟まるので、
                 # 除いた形でも見る（「鈴木」+「すずき」+「一郎」でも「鈴木一郎」と分かる）
                 text += "\n" + html.unescape(_TAG.sub("", _READING.sub("", xml)))
+                # Excelの印刷ヘッダー/フッターは書式の記号（&B=太字の切り替え・&K文字色 等）が
+                # 値の途中に入りうるので、記号を除いた形でも見る
+                for hf in re.findall(r"<(?:\w+:)?(?:odd|even|first)(?:Header|Footer)>([^<]*)<", xml):
+                    hf = html.unescape(hf).replace("&&", "\x00")
+                    hf = re.sub(r'&(?:"[^"]*"|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|\d+|[A-Za-z])', "", hf)
+                    text += "\n" + hf.replace("\x00", "&")
                 # 属性値（name="..." descr="..." 等）にも値が入りうる
                 text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', data.decode("utf-8", "replace"))))
             hits = find_in_text(text, secrets)
@@ -148,6 +154,16 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 for s, f in forms:
                     if f in data:
                         found.setdefault(f"xref{xref}/stream", []).append(s)
+                # 描画の命令の中の文字列（/ActualText <FEFF…> 等）は16進のUTF-16で書かれる
+                utf16 = []
+                for hx in re.findall(rb"<([0-9A-Fa-f\s]{4,})>", data):
+                    hx = re.sub(rb"\s", b"", hx)
+                    if hx[:4].upper() == b"FEFF":
+                        try:
+                            utf16.append(bytes.fromhex(hx[4:].decode() + ("0" if len(hx) % 2 else "")).decode("utf-16-be", "ignore"))
+                        except ValueError:
+                            pass
+                check(f"xref{xref}/stream", " ".join(utf16))
         # ファイルの生のバイト列（参照されなくなった古い版・壊れた部分など、読み込みでは見えない所）
         raw_file = Path(path).read_bytes()
         for s, f in forms:

@@ -58,7 +58,8 @@ SPACE_CHARS = " 　"
 # 文字の間に入りうる空白。見えない幅ゼロの文字（ゼロ幅スペース・ソフトハイフン・結合子）も
 # Webやシステムから写した名前に混ざるので、空白と同じく間に入っていてよいものとして扱う
 _ZERO_WIDTH = "\u200b\u200c\u200d\u2060\u00ad"
-_SPACE_CLASS = f"[ 　{_ZERO_WIDTH}]"
+# セル内の改行（Alt+Enter）・タブも、値の途中に入っていてよい（「瑞穂野⏎ケミカル」が残っていた）
+_SPACE_CLASS = f"[ 　\\t\\r\\n{_ZERO_WIDTH}]"
 
 
 # ---- 警告の収集 ----
@@ -1863,6 +1864,10 @@ def _iter_pdf_hidden_texts(doc):
         yield 0, "添付ファイル", name
     for key, text in _pdf_object_texts(doc):
         yield 0, f"PDF内部({key})", text
+    for _, _, found in _iter_pdf_marked_content(doc):
+        for _, _, key, text in found:
+            if text.strip():
+                yield 0, f"PDF内部({key})", text
 
 
 _PDF_FONT_SUBTYPES = {"/Type1C", "/CIDFontType0C", "/OpenType"}
@@ -2061,6 +2066,66 @@ def _pdf_object_texts(doc):
         for _, _, text in spans:
             if text.strip():
                 yield key, text
+
+
+_PDF_MC_KEY = re.compile(r"/(ActualText|Alt|E)(?![\w#.])\s*(?=[(<])")
+_PDF_MC_QUICK = re.compile(rb"/(?:ActualText|Alt|E)\b")
+
+
+def _pdf_drawing_stream_xrefs(doc) -> list[int]:
+    """ページの描画の命令のストリーム（ページの中身・Form XObject）"""
+    xrefs = set()
+    for page in doc:
+        try:
+            xrefs.update(page.get_contents())
+        except Exception:  # noqa: BLE001
+            pass
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Subtype")[1] == "/Form":
+                xrefs.add(xref)
+        except Exception:  # noqa: BLE001
+            continue
+    return sorted(xrefs)
+
+
+def _iter_pdf_marked_content(doc):
+    """描画の命令の中の文字列（読み上げ・コピー用の /ActualText、代替テキスト /Alt、略語の展開 /E）を
+    (xref, ストリームの文字, [(開始, 終了, キー, 中身の文字)]) で列挙する。黒塗りは字形だけを消すので
+    これらは残り、全オブジェクトの文字列の掃除にもかからない（ストリームの中にあるため）"""
+    for xref in _pdf_drawing_stream_xrefs(doc):
+        try:
+            data = doc.xref_stream(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if not data or not _PDF_MC_QUICK.search(data):
+            continue
+        src = data.decode("latin-1")
+        found = []
+        for m in _PDF_MC_KEY.finditer(src):
+            span = next(_pdf_string_spans(src[m.end():]), None)
+            if span and span[0] == 0:
+                found.append((m.end(), m.end() + span[1], m.group(1), span[2]))
+        if found:
+            yield xref, src, found
+
+
+def _mask_pdf_marked_content(doc, rules: list[MaskRule]) -> int:
+    import fitz
+    total = 0
+    for xref, src, found in list(_iter_pdf_marked_content(doc)):
+        out, last, count = [], 0, 0
+        for a, b, _, text in found:
+            new, n = apply_rules(text, rules)
+            if n:
+                out += [src[last:a], fitz.get_pdf_str(new)]
+                last = b
+                count += n
+        if count:
+            out.append(src[last:])
+            doc.update_stream(xref, "".join(out).encode("latin-1"))
+            total += count
+    return total
 
 
 def _remove_pdf_javascript(doc) -> int:
@@ -2473,6 +2538,8 @@ def mask_pdf(
     # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
     _remove_pdf_javascript(doc)
     total += _sweep_pdf_strings(doc, hidden_rules)
+    # 描画の命令の中の ActualText・Alt 等（黒塗りは字形だけを消すので残る）
+    total += _mask_pdf_marked_content(doc, hidden_rules)
     # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
     _remove_pdf_private_data(doc)
 
@@ -3433,6 +3500,28 @@ _HF_GROUPS = ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader
 _HF_PARTS = ("left", "center", "right")
 
 
+# ヘッダー/フッターの書式の記号（&B=太字・&I=斜体・&U/&E=下線・&S=取り消し線・&X/&Y=上付き/下付き・
+# &K=文字色・&"フォント"・&数字=文字の大きさ）。値の途中に入ると（瑞穂&B野ケミカル）一致しなくなる。
+# ページ番号（&P）・日付（&D）・ファイル名（&F）等は中身なので残す。&& は & そのもの
+_HF_STYLE_CODE = re.compile(r'&&|&(?:[BIUESXY]|K(?:[0-9A-Fa-f]{6}|\d\d[+-]\d{3})|"[^"]*"|\d+)')
+
+
+def _strip_hf_style_codes(text: str) -> str:
+    return _HF_STYLE_CODE.sub(lambda m: m.group(0) if m.group(0) == "&&" else "", text)
+
+
+def _mask_hf_text(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """ヘッダー/フッターの文字にルールを適用する。書式の記号を除くと一致が増えるなら、
+    記号を除いた形で置き換える（太字等の切り替えは失われるが、値を残さない方を優先する）"""
+    new, n = apply_rules(text, rules)
+    stripped = _strip_hf_style_codes(new)
+    if stripped != new:
+        new2, n2 = apply_rules(stripped, rules)
+        if n2:
+            return new2, n + n2
+    return new, n
+
+
 def _iter_xlsx_header_footer(ws):
     """シートの印刷ヘッダー/フッターの文字列を (場所の説明, 文字列) で列挙する"""
     for group_name in _HF_GROUPS:
@@ -3443,7 +3532,7 @@ def _iter_xlsx_header_footer(ws):
             part = getattr(group, part_name, None)
             text = getattr(part, "text", None)
             if isinstance(text, str) and text.strip():
-                yield f"{group_name}.{part_name}", text
+                yield f"{group_name}.{part_name}", _strip_hf_style_codes(text)
 
 
 def _iter_xlsx_all_texts(source):
@@ -3819,7 +3908,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                 part = getattr(group, part_name, None)
                 text = getattr(part, "text", None)
                 if isinstance(text, str) and text:
-                    new_text, n = apply_rules(text, rules)
+                    new_text, n = _mask_hf_text(text, rules)
                     if n:
                         part.text = new_text
                         total += n
