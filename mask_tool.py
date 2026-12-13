@@ -55,7 +55,10 @@ _HYPHEN_ALT = "|".join(re.escape(ch) for ch in dict.fromkeys(HYPHEN_CHARS))
 # 全角/半角スペース（「姓　名」のように区切りに使われる。全角スペースは通常の
 # 空白文字とは別扱いされるため、単純な\sだけでは拾えない）
 SPACE_CHARS = " 　"
-_SPACE_CLASS = "[ 　]"
+# 文字の間に入りうる空白。見えない幅ゼロの文字（ゼロ幅スペース・ソフトハイフン・結合子）も
+# Webやシステムから写した名前に混ざるので、空白と同じく間に入っていてよいものとして扱う
+_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\u00ad"
+_SPACE_CLASS = f"[ 　{_ZERO_WIDTH}]"
 
 
 # ---- 警告の収集 ----
@@ -967,7 +970,7 @@ def _unescape_text_for(text: str, suffix: str) -> str:
 
 
 _TOLERANT_JOIN = f"{_SPACE_CLASS}*"
-_MARKUP_JOIN = r"(?:[ 　\t\r\n]|<[^<>]*>)*"
+_MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|<[^<>]*>)*"
 
 
 def _apply_markup_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
@@ -1380,8 +1383,8 @@ def render_pdf_pages(pdf_bytes: bytes, max_pages: int = 10, scale: float = 1.5, 
 
 def _norm_char(c: str) -> str:
     """照合用の文字正規化: 全角/半角の差・英字の大文字/小文字・ハイフン類の字種差を吸収する"""
-    if _VS_RE.fullmatch(c):
-        return ""  # 異体字の選択子は字形の指定だけなので照合では無視する
+    if _VS_RE.fullmatch(c) or c in _ZERO_WIDTH:
+        return ""  # 異体字の選択子・幅ゼロの文字は見えないので照合では無視する
     c = unicodedata.normalize("NFKC", c)
     c = "".join(ch.lower() if ch.isascii() else _KANJI_CANON.get(ch, ch) for ch in c)
     # ハイフン・ダッシュ類はすべて '-' に寄せる
