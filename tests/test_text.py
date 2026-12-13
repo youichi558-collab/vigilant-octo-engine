@@ -52,3 +52,17 @@ def test_process_file_refuses_unsupported(tmp_path, rules):
     with pytest.raises(UnsupportedFormatError):
         process_file(src, tmp_path / "b.odp", rules)
     assert not (tmp_path / "b.odp").exists()
+
+
+def test_number_candidates_not_cut_from_longer_codes():
+    """注文番号・図番の一部（PO-2025-08812 の 025-0881）を郵便番号・電話番号として拾わない。
+    検出候補は最初からチェックされるため、誤検出は他の番号の一部を塗りつぶしてしまう"""
+    from mask_tool import scan_text_candidates
+    text = "注文番号 PO-2025-08812\n図番 A0312-34-56789\n〒999-0123\nTEL 0299-12-3456"
+    found = {(c["label"], c["value"]) for c in scan_text_candidates(text)}
+    values = {v for _, v in found}
+    assert "025-0881" not in values
+    assert not any(v.startswith("0312-34-5678") for v in values)
+    # 本物は拾う
+    assert any("999-0123" in v for v in values)
+    assert "0299-12-3456" in values
