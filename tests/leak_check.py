@@ -59,14 +59,22 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
             stream += "\n" + _norm(raw.decode(m.group(1), "ignore"))
         except Exception:
             pass
-    for m in re.finditer(r"[A-Za-z0-9+/_-]{12,}", text):
+    import gzip
+    import zlib
+    for m in re.finditer(r"[A-Za-z0-9+/_-]{8,}", text):
         t = m.group(0)
         for alt in (t, t.replace("-", "+").replace("_", "/")):
             try:
                 raw = base64.b64decode(alt + "=" * (-len(alt) % 4))
             except Exception:
                 continue
-            stream += "\n" + _norm(raw.decode("utf-8", "ignore")) + "\n" + _norm(raw.decode("cp932", "ignore"))
+            for inflate in (gzip.decompress, zlib.decompress):  # 圧縮してから Base64 にしたもの
+                try:
+                    raw = inflate(raw)
+                    break
+                except Exception:
+                    pass
+            stream += "\n" + "\n".join(_norm(raw.decode(e, "ignore")) for e in ("utf-8", "cp932", "utf-16-le", "utf-16-be"))
     # 日本語のドメイン名（xn--… の形）
     for m in re.finditer(r"xn--[a-z0-9-]+", text, re.I):
         try:

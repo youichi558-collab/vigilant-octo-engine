@@ -2885,7 +2885,7 @@ _ENC_WORD = r"=\?([\w\-]+)(?:\*[\w\-]+)?\?([BbQq])\?([^?\s]*)\?="
 _ENC_WORD_RUN = re.compile(rf"{_ENC_WORD}(?:[ \t]*{_ENC_WORD})*")
 _ENC_WORD_ONE = re.compile(_ENC_WORD)
 # Base64 の語（ログのトークン・業務システムの引数）。12文字以上、URL向けの -_ の形も見る
-_B64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/]{12,}={0,2}|[A-Za-z0-9_\-]{12,}={0,2})(?![A-Za-z0-9+/=_\-])")
+_B64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z0-9_\-]{8,}={0,2})(?![A-Za-z0-9+/=_\-])")
 
 
 def _decode_enc_word_run(run: str) -> tuple[str, str] | None:
@@ -2913,14 +2913,44 @@ def _decode_b64_token(tok: str) -> tuple[str, str, bool] | None:
                                validate=True)
     except Exception:
         return None
-    for enc in ("utf-8", "cp932"):
+    wrap = ""
+    if raw[:2] == b"\x1f\x8b" or (len(raw) > 2 and raw[0] == 0x78 and (raw[0] * 256 + raw[1]) % 31 == 0):
+        # 圧縮してから Base64 にしたもの（ログ・設定の H4sI…・eJ…。118周目）
+        import gzip
+        import zlib
+        try:
+            raw, wrap = (gzip.decompress(raw), "gzip+") if raw[:2] == b"\x1f\x8b" else (zlib.decompress(raw), "zlib+")
+        except Exception:  # noqa: BLE001
+            return None
+    for enc in ("utf-8", "cp932", "utf-16"):
+        if enc == "utf-16":  # UTF-16 で書いてから Base64 にしたもの（Windows の設定・PowerShell 等。118周目）
+            if len(raw) % 2 or len(raw) < 4:
+                continue
+            enc = ("utf-16-le" if raw[:2] != b"\xfe\xff" else "utf-16-be") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") \
+                else "utf-16-le"
         try:
             plain = raw.decode(enc)
         except UnicodeDecodeError:
             continue
         if plain.isprintable() or all(c.isprintable() or c in "\r\n\t" for c in plain):
-            return plain, enc, url
+            return plain, wrap + enc, url
     return None
+
+
+def _encode_b64_payload(new: str, enc: str) -> bytes:
+    """_decode_b64_token の文字コード（圧縮の印つき）で書き直したバイト列"""
+    wrap, _, cs = enc.rpartition("+")
+    try:
+        raw = new.encode(cs)
+    except (UnicodeEncodeError, LookupError):
+        raw = new.encode("utf-8")
+    if wrap == "gzip":
+        import gzip
+        raw = gzip.compress(raw, mtime=0)
+    elif wrap == "zlib":
+        import zlib
+        raw = zlib.compress(raw)
+    return raw
 
 
 # バイトや文字の番号を並べて書いた値（81周目まで残っていた）:
@@ -3154,10 +3184,7 @@ def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
         if not n:
             return tok
         total += n
-        try:
-            raw = new.encode(dec[1])
-        except UnicodeEncodeError:
-            raw = new.encode("utf-8")
+        raw = _encode_b64_payload(new, dec[1])
         enc = base64.urlsafe_b64encode(raw) if dec[2] else base64.b64encode(raw)
         enc = enc.decode("ascii")
         return enc if tok.endswith("=") else enc.rstrip("=")
