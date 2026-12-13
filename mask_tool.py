@@ -738,6 +738,19 @@ def _strip_local_paths(path: Path) -> int:
                 # HYPERLINK "file:///…"）。フォルダー部分を取り除き、ファイル名は残す
                 new, n = _strip_field_code_paths(new)
                 count += n
+            if (name.endswith(".xml") and (name.startswith("xl/") or "/charts/" in name)
+                    and ("\\" in new or "file:" in new)):
+                # 数式の中のパス（=HYPERLINK("C:\\Users\\…\\a.pdf","資料") 等。セルには出ない）
+                def fix_formula(m):
+                    nonlocal count
+                    import html as _h
+                    text = _h.unescape(m.group(2))
+                    fixed, k = _WIN_DIRS.subn("", text)
+                    if not k:
+                        return m.group(0)
+                    count += k
+                    return m.group(1) + fixed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + m.group(3)
+                new = _XLSX_FORMULA_ELEM.sub(fix_formula, new)
             if name == "docProps/app.xml" and "HyperlinkBase" in new:
                 # 「ハイパーリンクの基点」（プロパティの詳細）。手元・共有フォルダーの場所なら取り除く
                 def drop_base(m):

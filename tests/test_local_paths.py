@@ -243,3 +243,25 @@ def test_field_code_paths_removed(tmp_path, rules, secret_map, instr):
         assert s not in xml, s
     assert xml.count("mitsumori.") == 2, "ファイル名は残す"
     assert any("フォルダー" in w for w in warnings), warnings
+
+
+# ---------- 39周目: Excel の数式の中のパス ----------
+# =HYPERLINK("C:\Users\<ユーザー名>\…\a.pdf","資料") のように、セルには「資料」とだけ出て、数式の中に
+# フォルダーの場所が残っていた。画面に見えている文字（セルの値そのもの）は変えない
+
+def test_xlsx_formula_paths_removed(tmp_path, rules):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = '=HYPERLINK("C:\\Users\\suzuki.ichiro\\Desktop\\Yamada_case\\a.pdf","資料")'
+    ws["A2"] = '=HYPERLINK("\\\\fileserver\\share\\Yamada_case\\c.pdf")'
+    ws["A3"] = "見えている文字 C:\\Temp\\memo.txt"
+    src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
+    wb.save(src)
+    warnings = process_file(src, out, rules)
+    assert ooxml_leaks(out, ["suzuki.ichiro", "fileserver", "Yamada_case"]) == {}
+    ws2 = openpyxl.load_workbook(out).active
+    assert ws2["A1"].value == '=HYPERLINK("a.pdf","資料")', ws2["A1"].value
+    assert ws2["A2"].value == '=HYPERLINK("c.pdf")', ws2["A2"].value
+    assert ws2["A3"].value == "見えている文字 C:\\Temp\\memo.txt", "画面に見えている文字は変えない"
+    assert any("フォルダー" in w for w in warnings), warnings
