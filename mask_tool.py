@@ -1708,15 +1708,16 @@ def _mask_xml_b64(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     return xml, total
 
 
-def _mask_xml_byte_forms(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
-    """XMLの文字・属性値の中の、バイト・文字の番号を並べて書いた値（セルに貼ったログ等）"""
+def _mask_xml_encoded_words(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """XMLの文字・属性値の中の、メールの件名の形・Base64 の語・バイトや文字の番号を並べて書いた値
+    （セルに貼ったログ等）。戻して照合し、同じ形で書き直す"""
     import html
     from xml.sax.saxutils import escape
     total = 0
 
     def text_repl(m):
         nonlocal total
-        new, n = _mask_byte_forms(html.unescape(m.group(1)), rules)
+        new, n = _mask_encoded_words(html.unescape(m.group(1)), rules)
         if not n:
             return m.group(0)
         total += n
@@ -1725,7 +1726,7 @@ def _mask_xml_byte_forms(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     def attr_repl(m):
         nonlocal total
         raw = m.group(3) if m.group(3) is not None else m.group(4)
-        new, n = _mask_byte_forms(html.unescape(raw), rules)
+        new, n = _mask_encoded_words(html.unescape(raw), rules)
         if not n:
             return m.group(0)
         total += n
@@ -1783,7 +1784,7 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             n += n2
             new_xml, n3 = _mask_xml_b64(new_xml, literal_rules)
             n += n3
-            new_xml, n4 = _mask_xml_byte_forms(new_xml, literal_rules)
+            new_xml, n4 = _mask_xml_encoded_words(new_xml, literal_rules)
             n += n4
             if n:
                 data = new_xml.encode("utf-8")
@@ -2272,8 +2273,16 @@ def _byte_form_texts(text: str) -> list[str]:
 
 
 def _byte_form_tokens_matching(text: str, rules: list[MaskRule]) -> list[str]:
-    """戻すと値に一致する、バイト・文字の番号の並び（PDFで並びごと黒塗りする用）"""
+    """戻すと値に一致する、メールの件名の形・Base64 の語・バイトや文字の番号の並び（PDFで並びごと黒塗りする用）"""
     out = []
+    for m in _ENC_WORD_RUN.finditer(text) if "=?" in text else ():
+        dec = _decode_enc_word_run(m.group(0))
+        if dec and any(r.pattern.search(dec[0]) for r in rules):
+            out.append(m.group(0))
+    for m in _B64_TOKEN.finditer(text):
+        dec = _decode_b64_token(m.group(0))
+        if dec and any(r.pattern.search(dec[0]) for r in rules):
+            out.append(m.group(0))
     for kind, (tok, _) in _BYTE_FORMS.items():
         for m in tok.finditer(text):
             if any(r.pattern.search(p) for p, _ in _byte_form_plains(kind, m.group(0)) for r in rules):
@@ -2953,8 +2962,8 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
         plain = unquote(raw_val)
         if plain != raw_val:
             stream += "\n" + _norm_str(plain)
-    # バイト・文字の番号を並べて書いた値（\xe9\x88…・16進ダンプ・=E9=88…・%u9234・U+9234）
-    for plain in _byte_form_texts(raw_val):
+    # メールの件名の形（=?…?=）・Base64 の語・バイトや文字の番号を並べて書いた値（\xe9\x88…・16進ダンプ等）
+    for plain in _encoded_plains(raw_val):
         stream += "\n" + _norm_str(plain)
     hits = []
     for lit in literals:

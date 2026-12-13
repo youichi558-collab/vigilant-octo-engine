@@ -41,6 +41,24 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
     if "&#" in text or "\\u" in text:  # 文字参照・\uXXXX で書かれた値（Markdown は文字参照を文字で表示する）
         dec = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), html.unescape(text))
         stream += "\n" + _norm(dec)
+    # Base64 の語・メールの件名の形（=?UTF-8?B?…?=）で書いた値
+    import base64
+    import quopri
+    for m in re.finditer(r"=\?([\w-]+)\?([BbQq])\?([^?\s]*)\?=", text):
+        try:
+            raw = (base64.b64decode(m.group(3) + "===") if m.group(2) in "Bb"
+                   else quopri.decodestring(m.group(3).replace("_", " ").encode(), header=False))
+            stream += "\n" + _norm(raw.decode(m.group(1), "ignore"))
+        except Exception:
+            pass
+    for m in re.finditer(r"[A-Za-z0-9+/_-]{12,}", text):
+        t = m.group(0)
+        for alt in (t, t.replace("-", "+").replace("_", "/")):
+            try:
+                raw = base64.b64decode(alt + "=" * (-len(alt) % 4))
+            except Exception:
+                continue
+            stream += "\n" + _norm(raw.decode("utf-8", "ignore")) + "\n" + _norm(raw.decode("cp932", "ignore"))
     found = [s for s in secrets if _norm(s) in stream]
     # バイト・文字の番号を並べて書いた形（\xe9\x88、16進ダンプ、=E9=88 、8進数、%u9234、U+9234）
     flat = re.sub(r"=\r?\n", "", text)
