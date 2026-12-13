@@ -41,7 +41,27 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
     if "&#" in text or "\\u" in text:  # 文字参照・\uXXXX で書かれた値（Markdown は文字参照を文字で表示する）
         dec = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), html.unescape(text))
         stream += "\n" + _norm(dec)
-    return [s for s in secrets if _norm(s) in stream]
+    found = [s for s in secrets if _norm(s) in stream]
+    # バイト・文字の番号を並べて書いた形（\xe9\x88、16進ダンプ、=E9=88 、8進数、%u9234、U+9234）
+    flat = re.sub(r"=\r?\n", "", text)
+    low = flat.lower()
+    for s in secrets:
+        if s in found or s.isascii():  # 英数字だけの値は、16進の並びが偶然一致しやすいので見ない
+            continue
+        forms = ["".join(f"%u{ord(c):04x}" for c in s), " ".join(f"u+{ord(c):04x}" for c in s),
+                 "".join(f"u+{ord(c):04x}" for c in s)]
+        for enc in ("utf-8", "cp932", "euc_jp"):
+            try:
+                b = s.encode(enc)
+            except UnicodeEncodeError:
+                continue
+            forms += [b.hex(), "".join(f"={x:02x}" for x in b), "".join(f"\\{x:03o}" for x in b),
+                      "".join(f"\\x{x:02x}" for x in b),
+                      # Python の表示は、英数字にあたるバイトをそのまま文字で出す
+                      "".join(chr(x).lower() if 0x20 < x < 0x7f and chr(x) not in "\\'\"" else f"\\x{x:02x}" for x in b)]
+        if any(f in low for f in forms):
+            found.append(s)
+    return found
 
 
 def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[str]]:

@@ -2150,6 +2150,137 @@ def _decode_b64_token(tok: str) -> tuple[str, str, bool] | None:
     return None
 
 
+# バイトや文字の番号を並べて書いた値（81周目まで残っていた）:
+#   \xe9\x88\xb4（Python のバイト列の表示・ログ）、\351\210\264（8進数）、=E9=88=B4（メールの quoted-printable）、
+#   E988B4E69CA8（16進数のダンプ）、%u9234（古い JavaScript の escape()）、U+9234（文字の番号）
+# 戻して照合し、一致したら置き換えた結果を同じ形で書き直す
+_BYTE_FORMS = {
+    "pyx": (re.compile(r"(?:\\x[0-9a-fA-F]{2}|[\w\-.~])*(?:\\x[0-9a-fA-F]{2}){2}(?:\\x[0-9a-fA-F]{2}|[\w\-.~])*"),
+            re.compile(r"\\x([0-9a-fA-F]{2})")),
+    "oct": (re.compile(r"(?:\\[0-3][0-7]{2}|[\w\-.~])*(?:\\[0-3][0-7]{2}){2}(?:\\[0-3][0-7]{2}|[\w\-.~])*"),
+            re.compile(r"\\([0-3][0-7]{2})")),
+    "qp": (re.compile(r"(?:=[0-9A-F]{2}|=\r?\n|[\w\-.~])*(?:=[0-9A-F]{2}){2}(?:=[0-9A-F]{2}|=\r?\n|[\w\-.~])*"),
+           re.compile(r"=([0-9A-F]{2})")),
+    "hex": (re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{2}){4,}(?![0-9A-Za-z])"), None),
+}
+_CODEPOINT_FORMS = {
+    "pctu": re.compile(r"(?:%u[0-9A-Fa-f]{4})+"),
+    "uplus": re.compile(r"U\+[0-9A-Fa-f]{4,5}(?:[ ,]?U\+[0-9A-Fa-f]{4,5})*"),
+}
+
+
+def _byte_form_bytes(kind: str, token: str) -> bytes | None:
+    if kind == "hex":
+        return bytes.fromhex(token)
+    esc = _BYTE_FORMS[kind][1]
+    out, last = bytearray(), 0
+    if kind == "qp":
+        token = re.sub(r"=\r?\n", "", token)
+    for m in esc.finditer(token):
+        out += token[last:m.start()].encode("ascii", "ignore")
+        out.append(int(m.group(1), 8 if kind == "oct" else 16))
+        last = m.end()
+    out += token[last:].encode("ascii", "ignore")
+    return bytes(out)
+
+
+def _byte_form_encode(kind: str, raw: bytes, upper: bool) -> str:
+    if kind == "hex":
+        h = raw.hex()
+        return h.upper() if upper else h
+    out = []
+    for b in raw:
+        if kind != "hex" and (chr(b).isalnum() or chr(b) in "_-.~") and b < 0x80:
+            out.append(chr(b))
+        elif kind == "pyx":
+            out.append(f"\\x{b:02X}" if upper else f"\\x{b:02x}")
+        elif kind == "oct":
+            out.append(f"\\{b:03o}")
+        else:
+            out.append(f"={b:02X}")
+    return "".join(out)
+
+
+def _byte_form_plains(kind: str, token: str) -> list[tuple[str, str]]:
+    raw = _byte_form_bytes(kind, token)
+    if not raw or raw.isascii():
+        return []
+    out = []
+    for enc in _PCT_ENCODINGS:
+        try:
+            plain = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if all(c.isprintable() or c in "\r\n\t" for c in plain):
+            out.append((plain, enc))
+        if enc == "utf-8":
+            break
+    return out
+
+
+def _codepoint_plain(token: str) -> str | None:
+    try:
+        return "".join(chr(int(h, 16)) for h in re.findall(r"(?:%u|U\+)([0-9A-Fa-f]{4,5})", token))
+    except ValueError:
+        return None
+
+
+def _byte_form_texts(text: str) -> list[str]:
+    """検査用: バイト・文字の番号で書かれた値を戻した文字"""
+    out = []
+    for kind, (tok, _) in _BYTE_FORMS.items():
+        if kind == "pyx" and "\\x" not in text or kind == "oct" and "\\" not in text or kind == "qp" and "=" not in text:
+            continue
+        for m in tok.finditer(text):
+            out += [p for p, _ in _byte_form_plains(kind, m.group(0))]
+    for tok in _CODEPOINT_FORMS.values():
+        for m in tok.finditer(text):
+            p = _codepoint_plain(m.group(0))
+            if p:
+                out.append(p)
+    return out
+
+
+def _mask_byte_forms(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    total = 0
+    for kind, (tok, _) in _BYTE_FORMS.items():
+        if kind == "pyx" and "\\x" not in text or kind == "oct" and "\\" not in text or kind == "qp" and "=" not in text:
+            continue
+
+        def fix(m, kind=kind):
+            nonlocal total
+            token = m.group(0)
+            for plain, enc in _byte_form_plains(kind, token):
+                new, n = apply_rules(plain, rules)
+                if not n:
+                    continue
+                total += n
+                try:
+                    raw = new.encode(enc)
+                except UnicodeEncodeError:
+                    raw = new.encode("utf-8")
+                return _byte_form_encode(kind, raw, not re.search(r"[a-f]", token.replace("\\x", "")))
+            return token
+
+        text = tok.sub(fix, text)
+    for kind, tok in _CODEPOINT_FORMS.items():
+
+        def fix_cp(m, kind=kind):
+            nonlocal total
+            plain = _codepoint_plain(m.group(0))
+            if not plain:
+                return m.group(0)
+            new, n = apply_rules(plain, rules)
+            if not n:
+                return m.group(0)
+            total += n
+            sep = " " if kind == "uplus" and " " in m.group(0) else ""
+            return sep.join((f"%u{ord(c):04X}" if kind == "pctu" else f"U+{ord(c):04X}") for c in new)
+
+        text = tok.sub(fix_cp, text)
+    return text, total
+
+
 def _encoded_plains(text: str) -> list[str]:
     """テキストの中のメールの形・Base64 の語を戻した文字（検査用）"""
     out = []
@@ -2162,6 +2293,7 @@ def _encoded_plains(text: str) -> list[str]:
         dec = _decode_b64_token(m.group(0))
         if dec:
             out.append(dec[0])
+    out += _byte_form_texts(text)
     return out
 
 
@@ -2206,7 +2338,8 @@ def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     if "=?" in text:
         text = _ENC_WORD_RUN.sub(fix_mime, text)
     text = _B64_TOKEN.sub(fix_b64, text)
-    return text, total
+    text, n = _mask_byte_forms(text, rules)
+    return text, total + n
 
 
 # CSV の列の区切り（, と、前後の空白・囲みの "）。値が列をまたぐ（姓,名）ときに、文字の間に入る
@@ -2926,14 +3059,19 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
                     flagged.append(f)
     # メールの件名・差出人の形（=?…?=）や Base64 で書かれた値（ログ等）
     seen = {h for f in flagged for h in f["hits"]}
-    for i, line in enumerate(text.splitlines()):
+    # quoted-printable は「=」で終わる行が次の行に続く（長い行の折り返し）ので、つないでから行に分ける
+    lines = [(f"行{i + 1}", line) for i, line in enumerate(text.splitlines())]
+    if "=\n" in text or "=\r\n" in text:  # 元の行も、折り返しをつないだ行も見る
+        lines += [("折り返しをつないだ行", line) for line in re.sub(r"=\r?\n", "", text).splitlines()]
+    for where, line in lines:
         plains = _encoded_plains(line)
         if plains:
-            for f in audit_text_blob("\n".join(plains), literal_texts, regex_rules, generalize,
-                                     unit=f"行{i + 1}（メールの件名の形・Base64 を戻した文字）"):
+            loc = f"{where}（メールの件名の形・Base64・バイトの並びを戻した文字）"
+            for f in audit_text_blob("\n".join(plains), literal_texts, regex_rules, generalize, unit=loc):
                 f["hits"] = [h for h in f["hits"] if h not in seen]
                 if f["hits"]:
-                    f["location"] = f"行{i + 1}（メールの件名の形・Base64 を戻した文字）"
+                    f["location"] = loc
+                    seen.update(f["hits"])
                     flagged.append(f)
     if suffix == ".md":  # 強調・タグの記号を除いた（表示される）文字でも調べる
         seen = {h for f in flagged for h in f["hits"]}
