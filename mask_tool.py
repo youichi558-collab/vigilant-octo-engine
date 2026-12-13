@@ -100,7 +100,12 @@ def tolerant_pattern(value: str) -> str:
     文字と文字の間へ空白を挿入することがある(均等割り付けの手打ち版)。
     見た目も検索結果も同じ値なのに、素の「遠藤」だけがマスクされて
     空白入りが残るため、文字の間に空白があっても一致するようにする。
+
+    英字・記号・カナの全角/半角（ＭＺ⇔MZ、（株）⇔(株)、ガ⇔ｶﾞ）も同じ値として扱う。
     """
+    # 半角カナの濁点・半濁点は別の文字なので、先に1文字にまとめる（ｶﾞ→ガ）
+    value = re.sub(r"[\uff66-\uff9d][\uff9e\uff9f]",
+                   lambda m: unicodedata.normalize("NFKC", m.group(0)), value)
     parts = []
     for c in value:
         nc = unicodedata.normalize("NFKC", c)
@@ -110,10 +115,36 @@ def tolerant_pattern(value: str) -> str:
             parts.append(f"(?:{_HYPHEN_ALT})")
         elif c in SPACE_CHARS:
             parts.append(f"{_SPACE_CLASS}+")
-        else:
+        elif len(nc) == 1:
+            alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ())}
+            if len(alts) == 1:
+                parts.append(re.escape(c))
+            else:  # 長いもの（半角カナ＋濁点）から試す
+                parts.append("(?:" + "|".join(re.escape(x) for x in sorted(alts, key=len, reverse=True)) + ")")
+        else:  # ㈱ のように複数文字に展開される文字は、そのままの形だけ
             parts.append(re.escape(c))
     # 文字の間に挿入されうる空白を許容する(値自体が空白を含む位置は上で処理済み)
     return f"{_SPACE_CLASS}*".join(parts)
+
+
+def _build_width_variants() -> dict[str, list[str]]:
+    """全角/半角の文字 → 同じ文字になる別の書き方（全角英数記号・半角カナ・半角カナ＋濁点）"""
+    variants: dict[str, list[str]] = {}
+    for cp in list(range(0xFF01, 0xFF5F)) + list(range(0xFF61, 0xFFA0)):
+        ch = chr(cp)
+        n = unicodedata.normalize("NFKC", ch)
+        if len(n) == 1 and n != ch:
+            variants.setdefault(n, []).append(ch)
+    for base in range(0xFF66, 0xFF9E):
+        for mark in "\uff9e\uff9f":
+            pair = chr(base) + mark
+            n = unicodedata.normalize("NFKC", pair)
+            if len(n) == 1:
+                variants.setdefault(n, []).append(pair)
+    return variants
+
+
+_WIDTH_VARIANTS = _build_width_variants()
 
 
 def load_rules(config_path: str) -> list[MaskRule]:

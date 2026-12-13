@@ -388,6 +388,7 @@
     pointer-events: none;
   }
   .page-img-wrap canvas {
+    touch-action: none;  /* 指でなぞったときに画面がスクロールせず、範囲を描けるように */
     position: absolute;
     top: 0; left: 0;
     width: 100%; height: 100%;
@@ -431,7 +432,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v22 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v23 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -1078,7 +1079,11 @@ function setupPageCanvas(canvas, pageNum, pdfW, pdfH) {
     };
   }
 
-  canvas.addEventListener('mousedown', e => {
+  // マウス・タッチ・ペンのどれでも囲めるよう pointer イベントで受ける
+  // （mouse イベントだけだと、タブレットや画面タッチのPCで指でなぞっても範囲にならなかった）
+  canvas.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
     drawing = true;
     const p = getPos(e);
     sx = p.x; sy = p.y;
@@ -1086,14 +1091,21 @@ function setupPageCanvas(canvas, pageNum, pdfW, pdfH) {
 
   // 移動・離すのは画像の外でも受け取る。画像の上だけで受けると、外で離したときに
   // 囲んだ範囲が黙って捨てられ、押したままの状態も残っていた
-  window.addEventListener('mousemove', e => {
+  window.addEventListener('pointermove', e => {
     if (!drawing) return;
     const p = getPos(e);
     const temp = { x: Math.min(sx, p.x), y: Math.min(sy, p.y), w: Math.abs(p.x - sx), h: Math.abs(p.y - sy) };
     drawRegionsOnCanvas(canvas, pageNum, temp);
   });
 
-  window.addEventListener('mouseup', e => {
+  // 途中で取り消された操作（指が画面外に出た等）は範囲にしない
+  window.addEventListener('pointercancel', () => {
+    if (!drawing) return;
+    drawing = false;
+    drawRegionsOnCanvas(canvas, pageNum);
+  });
+
+  window.addEventListener('pointerup', e => {
     if (!drawing) return;
     drawing = false;
     const p = getPos(e);

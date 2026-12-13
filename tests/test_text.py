@@ -1,4 +1,5 @@
 """テキストファイル: ラベル置換と表記ゆれ"""
+import pytest
 from mask_tool import mask_text_file
 
 from leak_check import find_in_text
@@ -66,3 +67,20 @@ def test_number_candidates_not_cut_from_longer_codes():
     # 本物は拾う
     assert any("999-0123" in v for v in values)
     assert "0299-12-3456" in values
+
+
+@pytest.mark.parametrize("entered,written", [
+    ("ＭＺ－Ｌ３－０４２５", "MZ-L3-0425"),     # 全角で入力、本文は半角
+    ("MZ-L3-0425", "ＭＺ－Ｌ３－０４２５"),     # 半角で入力、本文は全角
+    ("（株）瑞穂野", "(株)瑞穂野"),             # 括弧の全角・半角
+    ("ミズホノケミカル", "ﾐｽﾞﾎﾉｹﾐｶﾙ"),          # 本文が半角カナ（濁点は別の文字）
+    ("ﾐｽﾞﾎﾉｹﾐｶﾙ", "ミズホノケミカル"),          # 半角カナで入力
+    ("MIZUHONO", "ＭＩＺＵＨＯＮＯ"),
+])
+def test_full_and_half_width_variants(entered, written):
+    """入力した値と本文で、全角・半角（英字・記号・カナ）が違っても消える"""
+    from app import build_literal_rules
+    from mask_tool import apply_rules
+    rules = build_literal_rules([(entered, "《マスク》")])
+    out, n = apply_rules(f"宛先 {written} 御中", rules)
+    assert out == "宛先 《マスク》 御中", out
