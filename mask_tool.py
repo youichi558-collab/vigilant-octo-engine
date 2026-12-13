@@ -58,9 +58,12 @@ _HYPHEN_ALT = "|".join(re.escape(ch) for ch in dict.fromkeys(HYPHEN_CHARS))
 SPACE_CHARS = " 　"
 # 文字の間に入りうる空白。見えない幅ゼロの文字（ゼロ幅スペース・ソフトハイフン・結合子）も
 # Webやシステムから写した名前に混ざるので、空白と同じく間に入っていてよいものとして扱う
-_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\u00ad"
+_ZERO_WIDTH = "\u200b\u200c\u200d\u2060\u00ad\ufeff"
+# 改行しない空白（Word の Ctrl+Shift+Space・Webから写した文字の &nbsp;）・幅の決まった空白（U+2000〜200A）も
+# 姓と名の間に入る（124周目: 「鈴木&nbsp;一郎」が残っていた）
+_OTHER_SPACES = "\u00a0" + "".join(chr(c) for c in range(0x2000, 0x200b)) + "\u202f\u205f"
 # セル内の改行（Alt+Enter）・タブも、値の途中に入っていてよい（「瑞穂野⏎ケミカル」が残っていた）
-_SPACE_CLASS = f"[ 　\\t\\r\\n{_ZERO_WIDTH}]"
+_SPACE_CLASS = f"[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]"
 
 
 # ---- 警告の収集 ----
@@ -2866,13 +2869,13 @@ def _mask_escaped_values(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 
 
 _TOLERANT_JOIN = f"{_SPACE_CLASS}*"
-_MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|<[^<>]*>)*"
+_MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|<[^<>]*>)*"
 
 
 # Markdown: 値の途中の強調（**・_・~~）・コード（`）・エスケープ（\\）・HTML のタグと注釈は、表示では消えて
 # 文字がつながる（鈴木**一郎** → 鈴木一郎）
 _MD_MARK = r"<!--.*?-->|<[^<>]*>|\*+|_+|~~|`+|\\"
-_MD_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|{_MD_MARK})*"
+_MD_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|{_MD_MARK})*"
 
 
 def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False) -> tuple[str, int]:
