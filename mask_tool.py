@@ -2010,6 +2010,16 @@ def apply_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     return text, count
 
 
+def apply_rules_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """apply_rules に加えて、エンコードして書いた値（URL の %XX・\\u9234・&#37428;・Base64・
+    メールの件名の形・16進ダンプ等）も戻して照合し、同じ形で書き直す（PDF の文書情報・注釈等の文字列用）"""
+    text, n = apply_rules(text, rules)
+    text, n2 = _mask_pct_encoded(text, rules)
+    text, n3 = _mask_escaped_values(text, rules)
+    text, n4 = _mask_encoded_words(text, rules)
+    return text, n + n2 + n3 + n4
+
+
 # ---------- テキストファイル ----------
 
 # HTML・XML・JSON は同じ文字を別の書き方にできる（&#23665; &#x5c71; \u5c71）。
@@ -3814,8 +3824,8 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
     total = 0
     for xref, key, kind, val, spans in list(_iter_pdf_object_strings(doc)):
         if kind == "string":
-            new, n = apply_rules(spans[0][2], rules)
-            new, n2 = _mask_pct_encoded(new, rules)  # リンク先URLの中のエンコードされた値
+            new, n = apply_rules_encoded(spans[0][2], rules)  # エンコードして書いた値（リンク先の %XX 等）も
+            n2 = 0
             new, n3 = _strip_pdf_string_dirs(new)
             _PDF_PATHS_STRIPPED[0] += n3
             n += n2
@@ -3825,8 +3835,8 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
             continue
         out, last, count = [], 0, 0
         for a, b, text in spans:
-            new, n = apply_rules(text, rules)
-            new, n2 = _mask_pct_encoded(new, rules)
+            new, n = apply_rules_encoded(text, rules)
+            n2 = 0
             new, n3 = _strip_pdf_string_dirs(new)
             _PDF_PATHS_STRIPPED[0] += n3
             n += n2 + n3
@@ -4272,7 +4282,7 @@ def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
         for field in _PDF_ANNOT_FIELDS:
             val = info.get(field)
             if isinstance(val, str) and val:
-                new_val, n = apply_rules(val, rules)
+                new_val, n = apply_rules_encoded(val, rules)
                 if n:
                     updates[field] = new_val
                     total += n
@@ -4327,7 +4337,7 @@ def _mask_pdf_widgets_and_links(page, rules: list[MaskRule]) -> int:
         for attr in ("field_value", "field_label", "field_name"):
             val = getattr(widget, attr, None)
             if isinstance(val, str) and val:
-                new_val, n = apply_rules(val, rules)
+                new_val, n = apply_rules_encoded(val, rules)
                 if n:
                     setattr(widget, attr, new_val)
                     total += n
@@ -4397,7 +4407,7 @@ def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
     except Exception:
         xmp = ""
     if xmp:
-        new_xmp, n = apply_rules(xmp, rules)
+        new_xmp, n = apply_rules_encoded(xmp, rules)
         stripped = _WIN_DIRS.sub("", new_xmp)  # 文書の場所（C:\\Users\\<ユーザー名>\\…）を入れるソフトがある
         if stripped != new_xmp:
             _PDF_PATHS_STRIPPED[0] += 1
@@ -4408,7 +4418,7 @@ def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
 
     # しおり（目次）。項目のタイトルだけを書き換え、飛び先・階層はそのまま保つ
     for entry in doc.get_toc(simple=False):
-        new_title, n = apply_rules(entry[1], rules)
+        new_title, n = apply_rules_encoded(entry[1], rules)
         xref = entry[3].get("xref") if len(entry) > 3 and isinstance(entry[3], dict) else None
         if n and xref:
             doc.xref_set_key(xref, "Title", fitz.get_pdf_str(new_title))
