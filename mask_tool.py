@@ -26,6 +26,7 @@
 """
 
 import argparse
+import base64
 import re
 import shutil
 import sys
@@ -1672,6 +1673,109 @@ def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False
     return text, count
 
 
+# メールの件名・差出人の形（=?UTF-8?B?…?= / =?ISO-2022-JP?Q?…?=）。長いものは複数の語に分かれ、
+# 値が語の境目をまたぐことがあるので、空白だけで続く語はまとめて戻す
+_ENC_WORD = r"=\?([\w\-]+)(?:\*[\w\-]+)?\?([BbQq])\?([^?\s]*)\?="
+_ENC_WORD_RUN = re.compile(rf"{_ENC_WORD}(?:[ \t]*{_ENC_WORD})*")
+_ENC_WORD_ONE = re.compile(_ENC_WORD)
+# Base64 の語（ログのトークン・業務システムの引数）。12文字以上、URL向けの -_ の形も見る
+_B64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/]{12,}={0,2}|[A-Za-z0-9_\-]{12,}={0,2})(?![A-Za-z0-9+/=_\-])")
+
+
+def _decode_enc_word_run(run: str) -> tuple[str, str] | None:
+    """=?…?= の並びを戻して (元の文字, 文字コード) を返す。戻せなければ None"""
+    import quopri
+    out, charset = [], None
+    for m in _ENC_WORD_ONE.finditer(run):
+        cs, kind, data = m.group(1).lower(), m.group(2).upper(), m.group(3)
+        try:
+            raw = (base64.b64decode(data + "=" * (-len(data) % 4)) if kind == "B"
+                   else quopri.decodestring(data.replace("_", " ").encode("ascii"), header=False))
+            out.append(raw.decode(cs))
+        except Exception:
+            return None
+        charset = charset or cs
+    return "".join(out), charset or "utf-8"
+
+
+def _decode_b64_token(tok: str) -> tuple[str, str, bool] | None:
+    """Base64 の語を戻して (元の文字, 文字コード, URL向けの形か) を返す。文字として読めなければ None"""
+    url = "-" in tok or "_" in tok
+    t = tok.rstrip("=")
+    try:
+        raw = base64.b64decode((t.replace("-", "+").replace("_", "/") if url else t) + "=" * (-len(t) % 4),
+                               validate=True)
+    except Exception:
+        return None
+    for enc in ("utf-8", "cp932"):
+        try:
+            plain = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if plain.isprintable() or all(c.isprintable() or c in "\r\n\t" for c in plain):
+            return plain, enc, url
+    return None
+
+
+def _encoded_plains(text: str) -> list[str]:
+    """テキストの中のメールの形・Base64 の語を戻した文字（検査用）"""
+    out = []
+    if "=?" in text:
+        for m in _ENC_WORD_RUN.finditer(text):
+            dec = _decode_enc_word_run(m.group(0))
+            if dec:
+                out.append(dec[0])
+    for m in _B64_TOKEN.finditer(text):
+        dec = _decode_b64_token(m.group(0))
+        if dec:
+            out.append(dec[0])
+    return out
+
+
+def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """メールの形（=?…?=）・Base64 の語を戻して照合し、一致したら置き換えて同じ形に書き直す"""
+    total = 0
+
+    def fix_mime(m):
+        nonlocal total
+        dec = _decode_enc_word_run(m.group(0))
+        if not dec:
+            return m.group(0)
+        new, n = apply_rules(dec[0], rules)
+        if not n:
+            return m.group(0)
+        total += n
+        cs = dec[1]
+        try:
+            raw = new.encode(cs)
+        except (UnicodeEncodeError, LookupError):
+            cs, raw = "utf-8", new.encode("utf-8")
+        return f"=?{cs.upper()}?B?{base64.b64encode(raw).decode('ascii')}?="
+
+    def fix_b64(m):
+        nonlocal total
+        tok = m.group(0)
+        dec = _decode_b64_token(tok)
+        if not dec:
+            return tok
+        new, n = apply_rules(dec[0], rules)
+        if not n:
+            return tok
+        total += n
+        try:
+            raw = new.encode(dec[1])
+        except UnicodeEncodeError:
+            raw = new.encode("utf-8")
+        enc = base64.urlsafe_b64encode(raw) if dec[2] else base64.b64encode(raw)
+        enc = enc.decode("ascii")
+        return enc if tok.endswith("=") else enc.rstrip("=")
+
+    if "=?" in text:
+        text = _ENC_WORD_RUN.sub(fix_mime, text)
+    text = _B64_TOKEN.sub(fix_b64, text)
+    return text, total
+
+
 def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int:
     suffix = input_path.suffix.lower()
     text, enc, bom = _read_text_bytes(input_path.read_bytes())
@@ -1682,6 +1786,8 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
         new_text, n = _mask_escaped_values(new_text, rules)
         count += n
+    new_text, n = _mask_encoded_words(new_text, rules)  # メールの件名の形・Base64 の語
+    count += n
     if suffix == ".md":
         new_text, n = _apply_markup_rules(new_text, rules, markdown=True)
         count += n
@@ -2322,6 +2428,17 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
         import html as _html
         text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
     flagged = audit_text_blob(text, literal_texts, regex_rules, generalize, unit="行")
+    # メールの件名・差出人の形（=?…?=）や Base64 で書かれた値（ログ等）
+    seen = {h for f in flagged for h in f["hits"]}
+    for i, line in enumerate(text.splitlines()):
+        plains = _encoded_plains(line)
+        if plains:
+            for f in audit_text_blob("\n".join(plains), literal_texts, regex_rules, generalize,
+                                     unit=f"行{i + 1}（メールの件名の形・Base64 を戻した文字）"):
+                f["hits"] = [h for h in f["hits"] if h not in seen]
+                if f["hits"]:
+                    f["location"] = f"行{i + 1}（メールの件名の形・Base64 を戻した文字）"
+                    flagged.append(f)
     if suffix == ".md":  # 強調・タグの記号を除いた（表示される）文字でも調べる
         seen = {h for f in flagged for h in f["hits"]}
         shown = re.sub(r"<!--.*?-->|<[^<>\n]*>|[*_~`\\]", "", text)
