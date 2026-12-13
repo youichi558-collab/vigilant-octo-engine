@@ -1788,8 +1788,8 @@ def _strip_field_code_paths(xml: str) -> tuple[str, int]:
         return xml, 0
     w = _OOXML_W_NS
     count = 0
-    for para in root.iter(f"{{{w}}}p"):
-        nodes = list(para.iter(f"{{{w}}}instrText"))
+    for para, nodes in ((p_, list(p_.iter(f"{{{w}}}{tag}"))) for p_ in root.iter(f"{{{w}}}p")
+                        for tag in ("instrText", "delInstrText")):  # 削除したフィールドコードは別につなぐ
         if nodes:
             joined = "".join(n.text or "" for n in nodes)
             fixed, k = _WIN_DIRS.subn("", joined)
@@ -1831,7 +1831,7 @@ def _strip_local_paths(path: Path) -> int:
                     if n:
                         new = new[:block.start()] + fixed + new[block.end():]
                         count += n
-            if name.startswith("word/") and ("instrText" in new or "fldSimple" in new):
+            if name.startswith("word/") and ("instrText" in new or "InstrText" in new or "fldSimple" in new):
                 # フィールドコードの中のパス（Excel の表のリンク貼り付け LINK・INCLUDEPICTURE・INCLUDETEXT・
                 # HYPERLINK "file:///…"）。フォルダー部分を取り除き、ファイル名は残す
                 new, n = _strip_field_code_paths(new)
@@ -2633,9 +2633,10 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
         if is_word:
             # フィールドコードは複数のrunに分かれていることが多いので、段落ごとにまとめて扱う
             for para in root.iter(f"{{{w}}}p"):
-                nodes = list(para.iter(f"{{{w}}}instrText"))
-                if nodes:
-                    n += _replace_in_text_nodes(nodes, rules)
+                for tag in ("instrText", "delInstrText"):  # 変更履歴で削除したフィールドコードも（112周目）
+                    nodes = list(para.iter(f"{{{w}}}{tag}"))
+                    if nodes:
+                        n += _replace_in_text_nodes(nodes, rules)
             for el in root.iter(f"{{{w}}}fldSimple"):
                 instr = el.get(f"{{{w}}}instr")
                 if instr:
@@ -2712,9 +2713,10 @@ def _iter_ooxml_link_texts(source):
                     continue
                 part = name.rsplit("/", 1)[-1]
                 for para in root.iter(f"{{{w}}}p"):
-                    text = "".join(t.text or "" for t in para.iter(f"{{{w}}}instrText"))
-                    if text.strip():
-                        yield f"フィールドコード({part})", text
+                    for tag in ("instrText", "delInstrText"):
+                        text = "".join(t.text or "" for t in para.iter(f"{{{w}}}{tag}"))
+                        if text.strip():
+                            yield f"フィールドコード({part})", text
                 for el in root.iter(f"{{{w}}}fldSimple"):
                     instr = el.get(f"{{{w}}}instr")
                     if instr and instr.strip():
