@@ -21,7 +21,7 @@ _READING = re.compile(r"<(w:rt|rPh)\b[^>]*>.*?</\1>", re.S)
 def _norm(s: str) -> str:
     """全角/半角・英字の大文字/小文字・空白・ハイフン字種の違いを吸収する（表記ゆれでの見逃しを防ぐ）"""
     s = unicodedata.normalize("NFKC", s).casefold()
-    s = re.sub("[\u200b\u200c\u200d\u2060\u00ad\ufeff]", "", s)  # 見えない幅ゼロの文字
+    s = re.sub("[\u200b\u200c\u200d\u2060\u00ad\ufeff\ufe00-\ufe0f\U000e0100-\U000e01ef]", "", s)  # 幅ゼロの文字・異体字の選択子
     s = re.sub(r"[‐‑‒–—―−ー－]", "-", s)
     return re.sub(r"\s+", "", s)
 

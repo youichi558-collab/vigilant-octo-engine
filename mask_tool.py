@@ -250,6 +250,15 @@ def _build_width_variants() -> dict[str, list[str]]:
             n = unicodedata.normalize("NFKC", pair)
             if len(n) == 1:
                 variants.setdefault(n, []).append(pair)
+    # 康熙部首（⼀ U+2F00 等）・CJK互換漢字（U+F900 台・U+2F800 台）。Word から作った PDF の文字の対応表や、
+    # その文字をコピーした文書で「一」が「⼀」になる。見た目は同じで、検査では同じ文字として見つかるのに、
+    # マスクでは別の文字として素通りしていた（119周目）
+    for cp in list(range(0x2F00, 0x2FD6)) + list(range(0xF900, 0xFB00)) + list(range(0x2F800, 0x2FA20)):
+        ch = chr(cp)
+        n = unicodedata.normalize("NFKC", ch)
+        if len(n) == 1 and n != ch and ("\u4e00" <= n <= "\u9fff" or "\u3400" <= n <= "\u4dbf"
+                                         or "\U00020000" <= n <= "\U0003134f"):
+            variants.setdefault(n, []).append(ch)
     return variants
 
 
