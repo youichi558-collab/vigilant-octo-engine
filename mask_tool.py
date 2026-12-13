@@ -4157,6 +4157,118 @@ def _blank_hidden_pdf_image_parts(doc) -> int:
     return changed
 
 
+_PDF_DO_NAME = re.compile(rb"/([^\s/\[\]()<>{}%]+)\s*Do\b")
+_PDF_REF_ENTRY = re.compile(r"/([^\s/\[\]()<>{}%]+)\s+(\d+)\s+0\s+R")
+
+
+def _pdf_xobject_holder(doc, owner: int):
+    """owner（ページ・図形のまとまり・模様）の部品一覧（/Resources/XObject）を
+    (書き換え先の xref, キーの前置き, {名前: xref}) で返す。無ければ None"""
+    kind, val = doc.xref_get_key(owner, "Resources")
+    if kind == "null":
+        return None
+    if kind == "xref":
+        res, prefix = int(val.split()[0]), ""
+    else:
+        res, prefix = owner, "Resources/"
+    k2, v2 = doc.xref_get_key(res, f"{prefix}XObject")
+    if k2 == "xref":
+        res, prefix = int(v2.split()[0]), ""
+        k2, v2 = "dict", doc.xref_object(res, compressed=True)
+    elif k2 == "dict":
+        prefix = f"{prefix}XObject/"
+    else:
+        return None
+    names = {m.group(1): int(m.group(2)) for m in _PDF_REF_ENTRY.finditer(v2)}
+    return res, prefix, names
+
+
+def _drop_unused_pdf_xobjects(doc) -> int:
+    """ページの部品の一覧にあるが、どこからも描かれていない図形のまとまり・画像を一覧から外す
+    （保存のときに中身ごと捨てられる）。消した図形・前の版の表題欄、黒塗りで MuPDF が描き直した
+    図形の元の版が残るため。描かれないので見た目は変わらない"""
+    holders: dict[tuple, dict] = {}
+    used: dict[tuple, set] = {}
+    seen: set[tuple] = set()
+
+    def walk(stream_xref, owner, inherited):
+        key = (stream_xref, inherited[0] if inherited else None)
+        if key in seen:
+            return
+        seen.add(key)
+        h = _pdf_xobject_holder(doc, owner) if owner else None
+        holder = h if h is not None else inherited
+        if holder is not None:
+            hid = (holder[0], holder[1])
+            holders.setdefault(hid, holder)
+        try:
+            data = doc.xref_stream(stream_xref) if stream_xref else b""
+        except Exception:  # noqa: BLE001
+            data = b""
+        for m in _PDF_DO_NAME.finditer(data or b""):
+            if holder is None:
+                continue
+            name = m.group(1).decode("latin-1")
+            used.setdefault((holder[0], holder[1]), set()).add(name)
+            x = holder[2].get(name)
+            if x and doc.xref_get_key(x, "Subtype")[1] == "/Form":
+                walk(x, x, holder)
+        # 模様（パターン）の中身も描かれる
+        if owner:
+            pk, pv = doc.xref_get_key(owner, "Resources/Pattern")
+            if pk == "dict":
+                for m in _PDF_REF_ENTRY.finditer(pv):
+                    px = int(m.group(2))
+                    if doc.xref_is_stream(px):
+                        walk(px, px, holder)
+
+    import fitz  # noqa: F401
+    for page in doc:
+        if doc.xref_get_key(page.xref, "Resources")[0] == "null":
+            continue  # 親から受け継ぐ一覧は、どのページが使うか分からないので触らない
+        h = _pdf_xobject_holder(doc, page.xref)
+        for c in page.get_contents():
+            walk(c, None, h)
+        if h is not None:
+            holders.setdefault((h[0], h[1]), h)
+        # 注釈の見た目（独自の一覧を持つ図形のまとまり）
+        for annot in page.annots() or []:
+            k, v = doc.xref_get_key(annot.xref, "AP/N")
+            if k == "xref":
+                ax = int(v.split()[0])
+                walk(ax, ax, None)
+    removed = 0
+    for hid, (res, prefix, names) in holders.items():
+        keep = used.get(hid, set())
+        for name in names:
+            if name in keep or not name.isascii():
+                continue
+            doc.xref_set_key(res, f"{prefix}{name}", "null")
+            removed += 1
+    return removed
+
+
+def _blank_pdf_pattern_text(doc, rules: list[MaskRule]) -> int:
+    """模様（タイリングパターン）の中身に値の文字があれば、その模様を空にする。
+    模様の中の文字は描かれるが、文字として取り出されないので黒塗りにかからない"""
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    count = 0
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref) or doc.xref_get_key(xref, "PatternType")[1] != "1":
+                continue
+            data = doc.xref_stream(xref) or b""
+        except Exception:  # noqa: BLE001
+            continue
+        texts = [data.decode(enc, "ignore") for enc in ("latin-1", "utf-16-be", "cp932")]
+        if any(r.pattern.search(t) for r in literal_rules for t in texts):
+            doc.update_stream(xref, b"")
+            count += 1
+    return count
+
+
 def mask_pdf(
     input_path: Path,
     output_path: Path,
@@ -4365,6 +4477,11 @@ def mask_pdf(
         _warn("スキャンしたページは、文字の層（OCR）で見つけた行を画像ごと黒塗りしました。"
               "OCRが読み違えた・読めなかった画像に写った文字は残るので、目視で確認してください"
               f"（ページ {_page_list(scan_ocr)}）")
+
+    if _blank_pdf_pattern_text(doc, rules):
+        _warn("模様（パターン）の中に値の文字があったので、その模様を消しました（模様の中の文字は"
+              "文字として取り出せず黒塗りにかからないため。見た目を確認してください）")
+    _drop_unused_pdf_xobjects(doc)
 
     _restore_pdf_layers(doc, hidden_layers)
     doc.save(str(output_path), garbage=4, deflate=True)
