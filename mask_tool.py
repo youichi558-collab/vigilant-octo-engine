@@ -7473,7 +7473,7 @@ def _iter_xlsx_all_texts(source):
     try:
         for ws in wb.worksheets:
             ws_cached = wb_cached[ws.title] if ws.title in wb_cached.sheetnames else None
-            for row in ws.iter_rows():
+            for row in _xlsx_rows(ws):
                 for cell in row:
                     if _is_formula_cell(cell):
                         cached_val = ws_cached[cell.coordinate].value if ws_cached is not None else None
@@ -7942,6 +7942,25 @@ def _xlsx_text_invisible(cell) -> bool:
     return False
 
 
+def _xlsx_rows(ws):
+    """シートの、中身のあるセルだけを行ごとに返す（120周目）。iter_rows は使われている範囲の全部の升目を作るので、
+    遠くのセル（XFD1048576 等。書式だけを列全体に付けたシートにもある）が1つあると、何十億もの升目を作って
+    処理が終わらなかった"""
+    cells = getattr(ws, "_cells", None)
+    if cells is None:
+        yield from ws.iter_rows()
+        return
+    row, current = [], None
+    for (r, _c), cell in sorted(cells.items()):
+        if r != current and row:
+            yield row
+            row = []
+        current = r
+        row.append(cell)
+    if row:
+        yield row
+
+
 def _xlsx_hidden_places(wb) -> list[str]:
     """画面に見えない所にある値の場所（非表示のシート・値のある非表示の行と列・;;; で隠したセル）"""
     from openpyxl.utils import get_column_letter
@@ -7949,18 +7968,19 @@ def _xlsx_hidden_places(wb) -> list[str]:
     for ws in wb.worksheets:
         if ws.sheet_state != "visible":
             pics = len(getattr(ws, "_images", []) or []) + len(getattr(ws, "_charts", []) or [])
-            if pics or any(c.value not in (None, "") for row in ws.iter_rows() for c in row):
+            if pics or any(c.value not in (None, "") for row in _xlsx_rows(ws) for c in row):
                 out.append(f"シート「{ws.title}」（{'再表示できない' if ws.sheet_state == 'veryHidden' else ''}非表示"
                            + (f"。画像・グラフ {pics}個。画像の中の文字は自動ではマスクされません" if pics else "") + "）")
             continue
-        rows = {r for r, d in ws.row_dimensions.items() if d.hidden}
+        # 高さ 0 の行・幅 0 の列も、非表示にしたのと同じく見えない（120周目）
+        rows = {r for r, d in ws.row_dimensions.items() if d.hidden or (d.customHeight and d.ht is not None and d.ht < 0.5)}
         cols = set()
         for key, d in ws.column_dimensions.items():
-            if d.hidden:
+            if d.hidden or (d.width is not None and d.width < 0.1):
                 lo, hi = (d.min or 0), (d.max or 0)
                 cols.update(range(lo, hi + 1) if lo and hi else [])
         hr, hc, fmt, same = set(), set(), [], []
-        for row in ws.iter_rows():
+        for row in _xlsx_rows(ws):
             for c in row:
                 if c.value in (None, ""):
                     continue
@@ -7995,7 +8015,7 @@ def _mask_split_over_cells(ws, rules: list[MaskRule]) -> int:
     if not literal_rules:
         return 0
     texts = {}
-    for row in ws.iter_rows():
+    for row in _xlsx_rows(ws):
         for cell in row:
             if isinstance(cell.value, str) and cell.value and not _is_formula_cell(cell):
                 texts[(cell.row, cell.column)] = cell
@@ -8064,7 +8084,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     for ws in wb.worksheets:
         ws_cached = wb_cached[ws.title] if ws.title in wb_cached.sheetnames else None
-        for row in ws.iter_rows():
+        for row in _xlsx_rows(ws):
             for cell in row:
                 if ref_pats and _is_formula_cell(cell) and isinstance(cell.value, str):
                     for pat, repl in ref_pats:
