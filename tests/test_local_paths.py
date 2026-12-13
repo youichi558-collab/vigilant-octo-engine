@@ -285,3 +285,45 @@ def test_xlsx_formula_paths_removed(tmp_path, rules):
     assert ws2["A2"].value == '=HYPERLINK("c.pdf")', ws2["A2"].value
     assert ws2["A3"].value == "見えている文字 C:\\Temp\\memo.txt", "画面に見えている文字は変えない"
     assert any("フォルダー" in w for w in warnings), warnings
+
+
+# ---------- 96周目: アドイン・マクロ用のデータの中のパス ----------
+# ユーザー定義の XML（customXml）・PowerPoint のタグ・Word の文書変数は画面に出ないが、アドイン等が
+# 手元のフォルダーの場所を入れることがある
+
+PATH = r"C:\Users\suzuki.ichiro\Documents\Yamada_case\list.xlsx"
+
+
+def test_docvar_path_removed(tmp_path, rules, secret_map):
+    import re
+    import zipfile
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, {"word/settings.xml": lambda x: re.sub(
+        r"(<w:settings[^>]*>)", lambda m: m.group(1) + f'<w:docVars><w:docVar w:name="src" w:val="{PATH}"/></w:docVars>',
+        x, count=1)})
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    xml = zipfile.ZipFile(out).read("word/settings.xml").decode()
+    assert "suzuki.ichiro" not in xml and 'w:val="list.xlsx"' in xml, xml
+
+
+def test_custom_xml_path_removed(tmp_path, rules, secret_map):
+    import zipfile
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, {}, add={"customXml/item9.xml": f'<root src="{PATH}"><p>{PATH}</p></root>'})
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, ["suzuki.ichiro", "Yamada_case"]) == {}
+
+
+def test_pptx_tag_path_removed(tmp_path, rules, secret_map):
+    src = tmp_path / "in.pptx"
+    make_pptx(src, secret_map)
+    ct = ('<Override PartName="/ppt/tags/tag1.xml" '
+          'ContentType="application/vnd.openxmlformats-officedocument.presentationml.tags+xml"/>')
+    rewrite_zip(src, {"[Content_Types].xml": lambda x: x.replace("</Types>", ct + "</Types>")},
+                add={"ppt/tags/tag1.xml": '<p:tagLst xmlns:p="http://schemas.openxmlformats.org/presentationml/'
+                                         f'2006/main"><p:tag name="SRC" val="{PATH}"/></p:tagLst>'})
+    out = tmp_path / "out.pptx"
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, ["suzuki.ichiro", "Yamada_case"]) == {}

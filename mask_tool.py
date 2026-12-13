@@ -1687,6 +1687,20 @@ def _strip_local_paths(path: Path) -> int:
                         return ""
                     return m.group(0)
                 new = re.sub(r"<HyperlinkBase>([^<]*)</HyperlinkBase>", drop_base, new)
+            if ((name.startswith("customXml/") or name.startswith("ppt/tags/") or name == "word/settings.xml")
+                    and ("\\" in new or "file:" in new)):
+                # 画面に出ない、アドイン・マクロ用のデータ（ユーザー定義の XML・PowerPoint のタグ・Word の文書変数）。
+                # 手元のフォルダーの場所（C:\\Users\\<ユーザー名>\\…）を入れるものがある（96周目まで残っていた）
+                def fix_hidden(m):
+                    nonlocal count
+                    fixed, k = _WIN_DIRS.subn("", m.group(2))
+                    count += k
+                    return m.group(1) + fixed + m.group(3) if k else m.group(0)
+                if name == "word/settings.xml":
+                    new = re.sub(r'(<w:docVar\b[^>]*?w:val=")([^"]*)(")', fix_hidden, new)
+                else:
+                    new = re.sub(r'(=")([^"]*)(")', fix_hidden, new)
+                    new = re.sub(r"(>)([^<]+)(<)", fix_hidden, new)
             if name == "docProps/app.xml" and "<Template>" in new:
                 # 使ったテンプレート。フルパス（C:\\Users\\<ユーザー名>\\AppData\\…\\Normal.dotm）で入ることがある
                 def fix_template(m):
