@@ -590,6 +590,20 @@ def _blacken_stale_renderings(path: Path) -> int:
     return blacked
 
 
+def _warn_ooxml_ink(path: Path) -> int:
+    """手書きの書き込み（ペン・インク）は中身が線の座標で、文字として読めない。残ることを知らせる"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if re.search(r"(?:^|/)ink/ink\d*\.xml$", n, re.I)]
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    if names:
+        _warn(f"手書きの書き込み（ペン・インク。{len(names)}件）が残っています。サイン・書き込んだ名前などの中身は"
+              "文字として読めないので、検出もマスク後検査もできません。目視で確認し、必要なら元のファイルで消してください")
+    return len(names)
+
+
 # ---- 中身を調べられない部品（ActiveX コントロール・マクロ・種類の分からないバイナリ） ----
 # XML でも画像でもない部品は、文字がどの形で入っているか分からず（マクロのソースは圧縮されている等）
 # 掃除も検査もかからない。中身を空にして知らせる（埋め込みオブジェクトと同じ扱い）。
@@ -3117,6 +3131,48 @@ def _bbox_center(bbox):
     return fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
 
 
+def _remove_annots_over_redactions(page) -> int:
+    """黒塗り（redact 注釈）の範囲に重なる注釈・入力欄を取り除く。取り除いた数を返す"""
+    import fitz
+    try:
+        rects = [a.rect for a in page.annots(types=[fitz.PDF_ANNOT_REDACT])]
+    except Exception:  # noqa: BLE001
+        return 0
+    if not rects:
+        return 0
+    removed = 0
+    for annot in list(page.annots() or []):
+        if annot.type[0] in (fitz.PDF_ANNOT_REDACT, fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_POPUP):
+            continue
+        if any(annot.rect.intersects(r) for r in rects):
+            try:
+                page.delete_annot(annot)
+                removed += 1
+            except Exception:  # noqa: BLE001
+                pass
+    for widget in list(page.widgets() or []):
+        if any(widget.rect.intersects(r) for r in rects):
+            try:
+                page.delete_widget(widget)
+                removed += 1
+            except Exception:  # noqa: BLE001
+                pass
+    return removed
+
+
+def _pdf_picture_annot_pages(doc) -> list[int]:
+    """中身が文字ではない注釈（手書き・スタンプ）が残っているページ（1始まり）"""
+    import fitz
+    pages = []
+    for page in doc:
+        try:
+            if any(a.type[0] in (fitz.PDF_ANNOT_INK, fitz.PDF_ANNOT_STAMP) for a in page.annots() or []):
+                pages.append(page.number + 1)
+        except Exception:  # noqa: BLE001
+            continue
+    return pages
+
+
 def _remove_pdf_text_outside_view(doc, page) -> int:
     """表示範囲の外にある文字を、値かどうかに関係なく取り除く（画面に出ないので見た目は変わらない）。
     取り除いた文字のかたまり（span）の数を返す"""
@@ -3462,6 +3518,7 @@ def mask_pdf(
         sys.exit("エラー: pip install pymupdf が必要です")
 
     _PDF_PATHS_STRIPPED[0] = 0
+    covered_annots = 0
     # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
     doc, hidden_layers = _open_pdf_all_layers(input_path)
     total_pages = len(doc)
@@ -3548,6 +3605,10 @@ def mask_pdf(
         # スキャンPDFの文字の層は、画像に写った字と位置がずれる。行全体に広げる
         total += _widen_redactions_over_images(page)
 
+        # 黒塗りの範囲に重なる注釈（スタンプ＝電子印鑑・手書き・入力欄等）は、ページの上に重ねて
+        # 表示されるので、黒塗りの上に残って見える。取り除く
+        covered_annots += _remove_annots_over_redactions(page)
+
         # 画像・ベクターグラフィックにも黒塗りを適用
         try:
             page.apply_redactions(
@@ -3578,6 +3639,13 @@ def mask_pdf(
     # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
     _remove_pdf_private_data(doc)
 
+    if covered_annots:
+        _warn(f"黒塗りした範囲に重なっていた注釈（スタンプ・手書き・入力欄等。{covered_annots}件）を取り除きました"
+              "（注釈はページの上に重ねて表示されるので、黒塗りの上に残って見えるため）")
+    picture_pages = _pdf_picture_annot_pages(doc)
+    if picture_pages:
+        _warn(f"手書き（インク）・スタンプの注釈が残っています（ページ {_page_list(picture_pages)}）。印影・サインなどの"
+              "中身は文字として読めないので、検出もマスク後検査もできません。目視で確認し、必要なら範囲を指定して黒塗りしてください")
     if _PDF_PATHS_STRIPPED[0]:
         _warn(f"文書情報・XMP・その他の文字列に入っていた手元・共有フォルダーの場所（{_PDF_PATHS_STRIPPED[0]}件）を"
               "取り除きました（Windowsのユーザー名やフォルダー名が入るため。ファイル名だけ残します）")
@@ -3977,6 +4045,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
     _blacken_stale_renderings(output_path)
+    _warn_ooxml_ink(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
@@ -5157,6 +5226,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
     _blacken_stale_renderings(output_path)
+    _warn_ooxml_ink(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
@@ -5451,6 +5521,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
     _blacken_stale_renderings(output_path)
+    _warn_ooxml_ink(output_path)
     _empty_opaque_ooxml_parts(output_path)
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
