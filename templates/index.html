@@ -432,7 +432,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v25 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v26 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -1521,7 +1521,10 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
 async function readJson(res) {
   const text = await res.text();
   try { return JSON.parse(text); }
-  catch (e) { throw new Error('サーバーエラー（HTTP ' + res.status + '）。サーバーを起動し直して、もう一度試してください'); }
+  catch (e) {
+    if (res.status === 413) throw new Error('ファイルが大きすぎます。ページやシートを分けてから試してください');
+    throw new Error('サーバーエラー（HTTP ' + res.status + '）。サーバーを起動し直して、もう一度試してください');
+  }
 }
 
 function escapeHtml(s) {

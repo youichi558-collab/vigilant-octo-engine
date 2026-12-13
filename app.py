@@ -28,6 +28,13 @@ app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB
 CONFIG_PATH = Path(__file__).parent / "mask_config.yaml"
 
 
+@app.errorhandler(413)
+def too_large(_e):
+    """上限を超えたファイル。既定のHTMLの413だと画面に理由が出ない"""
+    limit = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+    return jsonify({"error": f"ファイルが大きすぎます（上限 {limit}MB）。ページやシートを分けてから試してください"}), 413
+
+
 @app.after_request
 def no_cache(response):
     """ブラウザが古いUIをキャッシュして修正が反映されない事故を防ぐ"""

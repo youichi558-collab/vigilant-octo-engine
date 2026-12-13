@@ -152,3 +152,14 @@ def test_audit_error_is_reported(tmp_path, monkeypatch):
     assert resp.status_code == 200
     assert "X-Mask-Audit" not in resp.headers
     assert "boom" in base64.b64decode(resp.headers["X-Mask-Audit-Error"]).decode()
+
+
+def test_too_large_file_says_so(client, monkeypatch):
+    """上限を超えるファイルは「大きすぎる」と分かる文で返す（HTMLの413だと理由が分からない）"""
+    from app import app
+    monkeypatch.setitem(app.config, "MAX_CONTENT_LENGTH", 1000)
+    for path in ("/process", "/scan_candidates", "/extract_images", "/render_pages"):
+        resp = client.post(path, data={"file": (io.BytesIO(b"x" * 5000), "a.txt")},
+                           content_type="multipart/form-data")
+        assert resp.status_code == 413
+        assert "大きすぎ" in resp.get_json()["error"], path

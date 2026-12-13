@@ -122,7 +122,7 @@ def _settings(page, obj_or_text):
     body = obj_or_text if isinstance(obj_or_text, str) else json.dumps(obj_or_text, ensure_ascii=False)
     page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
                                            "buffer": body.encode("utf-8")})
-    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')")
+    page.wait_for_function("() => /読み込みました|読み込めません/.test(document.getElementById('configMsg').textContent)")
     return page.text_content("#configMsg")
 
 
@@ -191,7 +191,7 @@ def test_odd_settings_file_gives_message(page, text):
     """壊れた・別物の設定ファイルを読んでも、画面が固まらず理由が出る"""
     page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
                                            "buffer": text.encode("utf-8")})
-    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')",
+    page.wait_for_function("() => /読み込みました|読み込めません/.test(document.getElementById('configMsg').textContent)",
                            timeout=5_000)
     assert not page.errors, page.errors
 
@@ -208,7 +208,7 @@ def test_settings_shift_jis(page):
     """Shift_JISで保存した設定ファイルは、文字化けした値を黙って入れない"""
     body = json.dumps({"version": 2, "values": {"customer_full": CUSTOMER}}, ensure_ascii=False).encode("cp932")
     page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json", "buffer": body})
-    page.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み')")
+    page.wait_for_function("() => /読み込みました|読み込めません/.test(document.getElementById('configMsg').textContent)")
     val = _value_field(page, "customer_full").input_value()
     assert val in ("", CUSTOMER), f"文字化けした値が入った: {val!r} / {page.text_content('#configMsg')}"
 
@@ -368,3 +368,58 @@ def test_several_names_in_one_field_via_screen(page, tmp_path):
     page.locator("input[name^='val_']").first.fill("霧島 遥人、綾瀬 真琴")
     text = _run(page, tmp_path).read_text(encoding="utf-8")
     assert "霧島" not in text and "綾瀬" not in text
+
+
+# ---------- 9周目: 操作の重なり ----------
+
+def test_double_click_runs_once(page):
+    """実行ボタンをダブルクリックしても、処理は1回だけ"""
+    sent = []
+    page.on("request", lambda r: r.url.endswith("/process") and sent.append(1))
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.dblclick("#btnProcess")
+    page.wait_for_function("() => document.getElementById('resultBox').classList.contains('visible')")
+    assert len(sent) == 1, f"{len(sent)}回送られた"
+
+
+def test_settings_import_after_file_keeps_unchecked(page, tmp_path):
+    """ファイルを選んで誤検出のチェックを外した後に設定を読み込んでも、
+    読み込んだ値は対象になり、外したチェックが勝手に戻って画面と結果が食い違わない"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    boxes = page.locator("#autoScanList .candidate-item input[type=checkbox]")
+    n = boxes.count()
+    assert n >= 2
+    first_val = page.locator("#autoScanList .candidate-val-input").first.input_value()
+    boxes.first.uncheck()
+    msg = _settings(page, {"version": 2, "values": {"customer_full": CUSTOMER}})
+    assert "読み込みました" in msg
+    # 外した候補は外れたまま
+    item = page.locator("#autoScanList .candidate-item", has=page.locator(f"input[value='{first_val}']"))
+    if item.count():
+        assert not item.first.locator("input[type=checkbox]").is_checked(), "外したチェックが戻った"
+    text = _run(page, tmp_path).read_text(encoding="utf-8")
+    assert CUSTOMER not in text
+
+
+def test_change_value_after_run_and_rerun(page, tmp_path):
+    """実行後に値を足してもう一度実行すると、足した値も消える（古い結果を使い回さない）"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    first = _run(page, tmp_path).read_text(encoding="utf-8")
+    assert "DWG-MZ25-0117" in first
+    _value_field(page, "drawing_no").fill("DWG-MZ25-0117")
+    second = _run(page, tmp_path).read_text(encoding="utf-8")
+    assert "DWG-MZ25-0117" not in second
+
+
+def test_too_large_file_message(page):
+    """上限を超えたファイルで実行すると、「大きすぎる」と出る（起動し直せとは言わない）"""
+    _fail(page, "process", status=413, body=b"<html>Request Entity Too Large</html>")
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#btnProcess")
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')")
+    assert "大きすぎ" in page.text_content("#errorBox")
