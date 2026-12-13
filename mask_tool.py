@@ -2424,7 +2424,12 @@ _OOXML_P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 # メールアドレス等の書式パターンが残っていた（PowerPoint の代替テキスト）
 _HUMAN_TEXT_ATTRS = {"descr", "tooltip", "prompt", "error", "promptTitle", "errorTitle"}
 _HUMAN_TITLE_OWNERS = {"cNvPr", "docPr"}  # title・name はこの要素のものだけ（他では ID・書式名）
-_HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="')
+# 要素ごとに人が書く文字を持つ属性（108周目。Word のコンテンツコントロールの名前・タグ・選択肢、文書変数、
+# 旧式フォームの既定値・ヘルプ。val は他の要素では書式の値なので、この要素のものだけ）
+_HUMAN_OWNER_ATTRS = {"alias": {"val"}, "tag": {"val"}, "docVar": {"val"}, "listItem": {"displayText", "value"},
+                      "default": {"val"}, "helpText": {"val"}, "statusText": {"val"}}
+_HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="'
+                              rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText)\b')
 
 
 def _iter_human_text_attrs(root):
@@ -2436,7 +2441,8 @@ def _iter_human_text_attrs(root):
             local = _local_name(key)
             if not val or key.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"):
                 continue
-            if local in _HUMAN_TEXT_ATTRS or (local in ("title", "name") and owner in _HUMAN_TITLE_OWNERS):
+            if local in _HUMAN_TEXT_ATTRS or (local in ("title", "name") and owner in _HUMAN_TITLE_OWNERS) \
+                    or local in _HUMAN_OWNER_ATTRS.get(owner, ()):
                 yield el, key, val
 
 
@@ -2459,7 +2465,7 @@ def _iter_ooxml_human_attr_texts(source):
                 except etree.XMLSyntaxError:
                     continue
                 for el, key, val in _iter_human_text_attrs(root):
-                    yield f"代替テキスト・ヒント等({name.split('/')[-1]} の {_local_name(key)})", val
+                    yield f"代替テキスト・ヒント等({name.split('/')[-1]} の {_local_name(el.tag)}/{_local_name(key)})", val
     except (zipfile.BadZipFile, OSError):
         return
 
