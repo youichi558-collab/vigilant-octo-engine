@@ -285,3 +285,89 @@ def make_pptx(path: Path, secrets: dict, with_comment: bool = True) -> Path:
             },
         )
     return path
+
+
+# ---------- EMF / WMF（Word・PowerPoint に貼った図面・Visio・Excel の図の形式） ----------
+
+def _emf_header(size_total: int, n_records: int) -> bytes:
+    import struct
+    return struct.pack("<II4i4iIIIIHHIIIii ii", 1, 88, 0, 0, 400, 200, 0, 0, 10000, 5000,
+                       0x464D4520, 0x10000, size_total, n_records, 1, 0, 0, 0, 0, 1024, 768, 320, 240)
+
+
+def _emr_exttextout(text: str, wide: bool = True, x: int = 10) -> bytes:
+    import struct
+    s = text.encode("utf-16-le") if wide else text.encode("cp932")
+    n = len(text) if wide else len(s)
+    head = struct.pack("<4iIff", 0, 0, 400, 200, 1, 1.0, 1.0)
+    off_str = 8 + len(head) + 40
+    emrtext = struct.pack("<2iIII4iI", x, 10, n, off_str, 0, 0, 0, 0, 0, 0)
+    body = head + emrtext + s
+    body += b"\0" * (-len(body) % 4)
+    return struct.pack("<II", 84 if wide else 83, 8 + len(body)) + body
+
+
+def _emr_emfplus_drawstring(text: str) -> bytes:
+    import struct
+    s = text.encode("utf-16-le")
+    data = struct.pack("<III4f", 0, 0, len(text), 0, 0, 100, 20) + s
+    data += b"\0" * (-len(data) % 4)
+    plus = struct.pack("<HHII", 0x401C, 0, 12 + len(data), len(data)) + data
+    body = struct.pack("<I", 4 + len(plus)) + b"EMF+" + plus
+    return struct.pack("<II", 70, 8 + len(body)) + body
+
+
+def make_emf(texts: list[tuple[str, str]]) -> bytes:
+    """texts: [(種類, 文字)]。種類は w（EXTTEXTOUTW）/ a（EXTTEXTOUTA, Shift_JIS）/ g（1文字ずつの W）/ p（EMF+ DrawString）"""
+    import struct
+    recs = []
+    for kind, t in texts:
+        if kind == "w":
+            recs.append(_emr_exttextout(t))
+        elif kind == "a":
+            recs.append(_emr_exttextout(t, wide=False))
+        elif kind == "g":  # CAD の書き出しは1文字ずつ別の記録にすることがある
+            recs += [_emr_exttextout(c, x=10 + 12 * i) for i, c in enumerate(t)]
+        elif kind == "p":
+            recs.append(_emr_emfplus_drawstring(t))
+    eof = struct.pack("<IIIII", 14, 20, 0, 16, 20)
+    body = b"".join(recs) + eof
+    return _emf_header(88 + len(body), len(recs) + 2) + body
+
+
+def make_wmf(text: str) -> bytes:
+    """Shift_JIS の文字を TEXTOUT・EXTTEXTOUT で描く WMF（見出し付き）"""
+    import struct
+    s = text.encode("cp932")
+    pad = s + (b"\0" if len(s) % 2 else b"")
+    textout = struct.pack("<IHH", (8 + len(pad) + 4) // 2, 0x0521, len(s)) + pad + struct.pack("<hh", 10, 10)
+    ext = struct.pack("<IHhhHH", (14 + len(pad)) // 2, 0x0A32, 30, 10, len(s), 0) + pad
+    eof = struct.pack("<IH", 3, 0)
+    body = textout + ext + eof
+    apm = struct.pack("<IHhhhhHI", 0x9AC6CDD7, 0, 0, 0, 1000, 500, 1440, 0)
+    chk = 0
+    for (w,) in struct.iter_unpack("<H", apm):
+        chk ^= w
+    apm += struct.pack("<H", chk)
+    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, 9 + len(body) // 2, 0, 16, 0)
+    return apm + header + body
+
+
+def put_media(path: Path, name: str, data: bytes, content_type: str):
+    """文書の最初の画像を、別の形式の図（name の拡張子）に差し替える"""
+    with zipfile.ZipFile(path) as z:
+        items = [(i.filename, z.read(i.filename)) for i in z.infolist()]
+    img = next(n for n, _ in items if "/media/" in n)
+    new = img.rsplit("/", 1)[0] + "/" + name
+    ext = name.rsplit(".", 1)[1]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in items:
+            if n == img:
+                z.writestr(new, data)
+                continue
+            if n.endswith(".rels"):
+                d = d.replace(img.rsplit("/", 1)[1].encode(), name.encode())
+            if n == "[Content_Types].xml" and f'Extension="{ext}"'.encode() not in d:
+                d = d.replace(b"</Types>", f'<Default Extension="{ext}" ContentType="{content_type}"/></Types>'.encode())
+            z.writestr(n, d)
+    return new

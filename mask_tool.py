@@ -1026,6 +1026,219 @@ def _strip_webp_metadata(data: bytes) -> bytes | None:
     return b"RIFF" + len(body).to_bytes(4, "little") + body
 
 
+# ---- 図（EMF・WMF・SVG）の中の文字 ----
+# 図面（CAD）・Visio・Excel の表を「図として貼り付け」ると EMF/WMF になり、表題欄の客先名等が
+# 文字の記録として入る（EMF は UTF-16 と Shift_JIS、WMF は Shift_JIS）。埋め込んだ Excel 等の
+# 表示用の図も EMF。文字は (位置, バイト数, 文字コード, 文字) の並びにして照合し、一致した文字を
+# 同じバイト数の ■ / * で塗る（図の大きさ・記録の長さは変えない）。
+
+def _sjis_chars(data: bytes, start: int, length: int) -> list[tuple[int, int, str, str]]:
+    out, i, end = [], start, min(start + length, len(data))
+    while i < end:
+        b = data[i]
+        if (0x81 <= b <= 0x9F or 0xE0 <= b <= 0xFC) and i + 1 < end:
+            ch = data[i:i + 2].decode("cp932", "replace")
+            out.append((i, 2, "cp932", ch))
+            i += 2
+        else:
+            out.append((i, 1, "cp932", chr(b) if b < 0x80 else data[i:i + 1].decode("cp932", "replace")))
+            i += 1
+    return out
+
+
+def _utf16_chars(data: bytes, start: int, nchars: int) -> list[tuple[int, int, str, str]]:
+    out = []
+    for k in range(nchars):
+        a = start + 2 * k
+        if a + 2 > len(data):
+            break
+        out.append((a, 2, "utf-16-le", data[a:a + 2].decode("utf-16-le", "replace")))
+    return out
+
+
+def _emf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
+    """EMF の文字の記録（EXTTEXTOUT W/A・POLYTEXTOUT・SMALLTEXTOUT・EMF+ の DrawString 等）の文字"""
+    import struct
+    runs, pos, n = [], 0, len(data)
+    while pos + 8 <= n:
+        typ, size = struct.unpack_from("<II", data, pos)
+        if size < 8 or pos + size > n:
+            break
+        try:
+            if typ in (83, 84):  # EMR_EXTTEXTOUTA / W
+                cnt, off = struct.unpack_from("<II", data, pos + 44)
+                runs.append(_utf16_chars(data, pos + off, cnt) if typ == 84 else _sjis_chars(data, pos + off, cnt))
+            elif typ in (96, 97):  # EMR_POLYTEXTOUTA / W
+                k = struct.unpack_from("<I", data, pos + 36)[0]
+                for j in range(min(k, 4096)):
+                    cnt, off = struct.unpack_from("<II", data, pos + 40 + 40 * j + 8)
+                    runs.append(_utf16_chars(data, pos + off, cnt) if typ == 97 else _sjis_chars(data, pos + off, cnt))
+            elif typ == 108:  # EMR_SMALLTEXTOUT
+                cnt, opts = struct.unpack_from("<II", data, pos + 16)
+                at = pos + 36 + (0 if opts & 0x100 else 16)
+                runs.append(_sjis_chars(data, at, cnt) if opts & 0x200 else _utf16_chars(data, at, cnt))
+            elif typ == 70 and data[pos + 12:pos + 16] == b"EMF+":  # EMF+ の記録が入ったコメント
+                q, qend = pos + 16, pos + size
+                while q + 12 <= qend:
+                    ptype, _flags, psize, dsize = struct.unpack_from("<HHII", data, q)
+                    if psize < 12 or q + psize > qend:
+                        break
+                    d = q + 12
+                    if ptype == 0x401C:  # DrawString
+                        cnt = struct.unpack_from("<I", data, d + 8)[0]
+                        runs.append(_utf16_chars(data, d + 28, cnt))
+                    elif ptype == 0x4036:  # DrawDriverString（文字の番号でなく文字のとき）
+                        opts, _m, cnt = struct.unpack_from("<III", data, d + 4)
+                        if opts & 0x1:
+                            runs.append(_utf16_chars(data, d + 16, cnt))
+                    q += psize
+        except struct.error:
+            pass
+        if typ == 14:  # EMR_EOF
+            break
+        pos += size
+    return [r for r in runs if r]
+
+
+def _wmf_text_runs(data: bytes) -> list[list[tuple[int, int, str, str]]]:
+    """WMF の文字の記録（TEXTOUT・EXTTEXTOUT。Shift_JIS）の文字"""
+    import struct
+    pos = 22 if data[:4] == b"\xd7\xcd\xc6\x9a" else 0
+    try:
+        pos += 2 * struct.unpack_from("<H", data, pos + 2)[0]  # 見出し（ふつう 9 語）
+    except struct.error:
+        return []
+    runs, n = [], len(data)
+    while pos + 6 <= n:
+        size, fn = struct.unpack_from("<IH", data, pos)
+        if size < 3 or pos + 2 * size > n:
+            break
+        try:
+            if fn == 0x0521:  # META_TEXTOUT
+                cnt = struct.unpack_from("<H", data, pos + 6)[0]
+                runs.append(_sjis_chars(data, pos + 8, cnt))
+            elif fn == 0x0A32:  # META_EXTTEXTOUT
+                cnt, opts = struct.unpack_from("<HH", data, pos + 10)
+                runs.append(_sjis_chars(data, pos + 14 + (8 if opts & 0x0006 else 0), cnt))
+        except struct.error:
+            pass
+        if fn == 0:
+            break
+        pos += 2 * size
+    return [r for r in runs if r]
+
+
+def _vector_text_runs(data: bytes):
+    kind = _vector_kind(data)
+    if kind == "EMF":
+        return _emf_text_runs(data)
+    if kind == "WMF":
+        return _wmf_text_runs(data)
+    return None
+
+
+def _vector_text(data: bytes) -> str | None:
+    """図の文字（検査用）。記録ごとの文字と、記録をつないだ文字（1文字ずつの書き出し）"""
+    runs = _vector_text_runs(data)
+    if runs is None:
+        return None
+    texts = ["".join(c[3] for c in r) for r in runs]
+    return "\n".join(texts) + "\n" + "".join(texts) + "\n" + _vector_raw_text(data)
+
+
+def _vector_raw_text(data: bytes) -> str:
+    """図の全体を文字として読んだもの（文字の記録以外＝知らない記録・コメントに入った文字も見る）"""
+    return "\n".join([data.decode("utf-16-le", "ignore"), data[1:].decode("utf-16-le", "ignore"),
+                      data.decode("cp932", "ignore")])
+
+
+def _mask_vector_text(data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
+    """図（EMF・WMF）の文字のうち値に一致したものを、同じバイト数の ■ / * で塗る"""
+    runs = _vector_text_runs(data)
+    if not runs:
+        return data, 0
+    targets, total = set(), 0
+
+    def mark(chars, rule_list):
+        nonlocal total
+        text = "".join(c[3] for c in chars)
+        for rule in rule_list:
+            for m in rule.pattern.finditer(text):
+                if m.end() > m.start():
+                    targets.update(chars[k][:3] for k in range(m.start(), m.end()))
+                    total += 1
+
+    for r in runs:  # 記録ごとに全ルール
+        mark(r, rules)
+    joined = [c for r in runs for c in r]  # 記録をまたぐもの（1文字ずつの書き出し）は値そのもののルールだけ
+    mark(joined, [r for r in rules if r.literal])
+    if not targets:
+        return data, 0
+    out = bytearray(data)
+    for off, nb, enc in targets:
+        if enc == "utf-16-le":
+            out[off:off + 2] = "■".encode("utf-16-le")
+        elif nb == 2:
+            out[off:off + 2] = "■".encode("cp932")
+        else:
+            out[off] = ord("*")
+    return bytes(out), total
+
+
+def _mask_svg_text(data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
+    """SVG（XML）の文字・属性（title・aria-label 等）と、タグで分かれた文字を置き換える"""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data, 0
+    new, n = apply_rules(text, rules)
+    new, n2 = _apply_markup_rules(new, rules)
+    return (new.encode("utf-8"), n + n2) if n + n2 else (data, 0)
+
+
+def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
+    """文書に貼った図（EMF・WMF・SVG）の中の文字をマスクする"""
+    import zipfile
+    if not rules:
+        return 0
+    changed, total, vec_parts, blacked = {}, 0, 0, 0
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            low = name.lower()
+            if name.endswith("/") or low.endswith((".xml", ".rels")):
+                continue
+            data = z.read(name)
+            if low.endswith(".svg") or _looks_like_svg(data):
+                new, n = _mask_svg_text(data, rules)
+            elif _vector_kind(data):
+                new, n = _mask_vector_text(data, rules)
+                vec_parts += 1 if n else 0
+                raw = _vector_raw_text(new)
+                if any(r.pattern.search(raw) for r in rules if r.literal):
+                    # 文字の記録以外のところに値がある（知らない形の記録）。図ごと黒塗りにする
+                    black = _black_emf(new) if _vector_kind(new) == "EMF" else _black_wmf(new)
+                    if black:
+                        new, n = black, n + 1
+                        blacked += 1
+            else:
+                continue
+            if n:
+                changed[name] = new
+                total += n
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+    if vec_parts:
+        _warn(f"貼り付けた図（EMF・WMF。図面・Visio・図として貼った表 等。{vec_parts}件）の中の文字を、"
+              "一致した文字だけ ■ で塗りつぶしました（図の中の文字は長さを変えられないため。図の見た目を確認してください）")
+    if blacked:
+        _warn(f"貼り付けた図（EMF・WMF。{blacked}件）の、文字として読めない所に値があったため、図全体を黒塗りにしました")
+    return total
+
+
 def _strip_ooxml_image_metadata(path: Path) -> int:
     import zipfile
     changed = {}
@@ -1386,6 +1599,15 @@ def _iter_ooxml_all_part_texts(source):
                     yield name, _ooxml_import_text_for_audit(name, z.read(name))
                     continue
                 if not _is_ooxml_text_part(name):
+                    if not name.lower().endswith((".xml", ".rels")):
+                        data = z.read(name)
+                        if name.lower().endswith(".svg") or _looks_like_svg(data):
+                            svg = data.decode("utf-8", "replace")
+                            yield name, html.unescape(svg + "\n" + re.sub(r"<[^>]*>", "", svg))
+                        else:
+                            vt = _vector_text(data)
+                            if vt:
+                                yield name, vt
                     continue
                 xml = z.read(name).decode("utf-8", "replace")
                 texts = [html.unescape(t) for t in _OOXML_TEXT_SEGMENT.findall(xml)]
@@ -4575,6 +4797,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_drawingml_paragraphs(output_path, "word/", rules)
 
     _strip_local_paths(output_path)
+    total += _mask_ooxml_vector_images(output_path, rules)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
@@ -5796,6 +6019,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     _strip_local_paths(output_path)
+    total += _mask_ooxml_vector_images(output_path, rules)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
@@ -6092,6 +6316,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _warn_ooxml_ink(output_path)
     _empty_opaque_ooxml_parts(output_path)
     _strip_local_paths(output_path)
+    total += _mask_ooxml_vector_images(output_path, rules)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
