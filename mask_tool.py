@@ -4568,12 +4568,39 @@ def _pdf_string_spans(src: str):
         i += 1
 
 
+_JA_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
+
+
 def _pdf_bytes_text(b: bytes) -> str:
     if b[:2] == b"\xfe\xff":
         return b[2:].decode("utf-16-be", "replace")
     if b[:3] == b"\xef\xbb\xbf":
         return b[3:].decode("utf-8", "replace")
+    if any(c >= 0x80 for c in b):
+        # 規格外だが、古い日本のソフトはしおり・入力欄の値等を Shift_JIS（や UTF-8）のまま書く。
+        # 規格どおり（PDFDocEncoding）に読むと化けてマスクの値と一致しないので、日本語として読めればそれで読む
+        for enc in ("utf-8", "cp932", "euc_jp"):
+            try:
+                t = b.decode(enc)
+            except UnicodeDecodeError:
+                continue
+            if _JA_CHARS.search(t):
+                return t
     return b.decode("latin-1")
+
+
+def _pdf_raw_key_string(doc, xref: int, key: str) -> str | None:
+    """辞書のキーの文字列の値を、元のバイト列から読み直す（PyMuPDF は規格どおりに読んだ文字しか返さない）"""
+    try:
+        src = doc.xref_object(xref, compressed=False)
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(r"/" + re.escape(key) + r"(?![\w#.])\s*(?=[(<](?!<))", src)
+    if not m:
+        return None
+    for _, _, text in _pdf_string_spans(src[m.end():]):
+        return text
+    return None
 
 
 def _iter_pdf_object_strings(doc):
@@ -4599,6 +4626,10 @@ def _iter_pdf_object_strings(doc):
             if kind != "string" and "(" not in val and "<" not in val:
                 continue
             # 文字列そのものの値は読み解いた文字で返ってくる。辞書・配列は記述のまま
+            if kind == "string" and not val.isascii():
+                raw = _pdf_raw_key_string(doc, xref, key)
+                if raw and raw != val and _JA_CHARS.search(raw):
+                    val = raw  # Shift_JIS 等のまま書かれた文字列
             spans = [(0, len(val), val)] if kind == "string" else list(_pdf_string_spans(val))
             if spans:
                 yield xref, key, kind, val, spans
