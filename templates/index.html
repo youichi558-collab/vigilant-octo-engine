@@ -431,7 +431,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v21 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v22 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -865,6 +865,11 @@ function updateProcessButton() {
     (hasFile && pendingLoads > 0) ? '読み込み中…' : 'マスク実行';
 }
 
+// テキスト一覧でチェックした行（全ページ分）。一覧は表示中のページの行しか出さないので、
+// 画面のチェックだけで持つと、ページを移ったときに前のページのチェックが消え、塗られなかった
+let checkedLines = new Map();
+function lineKey(page, text, bbox) { return page + '|' + text + '|' + JSON.stringify(bbox); }
+
 let previewSeq = 0;     // ページ切り替えを続けて押したとき、最後の応答だけ使う
 async function loadPreviewPage() {
   const file = currentPdfFile;
@@ -923,10 +928,15 @@ async function loadPreviewPageInner(file, gen, seq) {
         item.className = 'candidate-item';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.checked = false;
+        const key = lineKey(entry.page, entry.text, entry.bbox);
+        cb.checked = checkedLines.has(key);
         cb.dataset.bbox = JSON.stringify(entry.bbox);
         cb.dataset.page = entry.page;
         cb.dataset.text = entry.text;
+        cb.addEventListener('change', () => {
+          if (cb.checked) checkedLines.set(key, { page: entry.page, text: entry.text, bbox: entry.bbox });
+          else checkedLines.delete(key);
+        });
         const val = document.createElement('span');
         val.className = 'candidate-val';
         val.textContent = entry.text;
@@ -1109,6 +1119,7 @@ function onFileSelect(input) {
 
   fileGen++;
   pendingLoads = 0;
+  checkedLines = new Map();
   const gen = fileGen;
   if (file) {
     sfn.textContent = file.name + '  (' + formatSize(file.size) + ')';
@@ -1321,6 +1332,13 @@ function resetResult() {
   document.getElementById('errorBox').textContent = '';
 }
 
+// 入力欄でEnterを押してもマスクを実行しない（フォームの既定の動き）。値を入れてEnterを
+// 押す人は多く、画像・範囲を選ぶ前に処理が始まって「完了」になってしまう。
+// ページ番号欄のEnter（そのページを開く）は欄自身の処理で行う。
+document.getElementById('mainForm').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'submit') e.preventDefault();
+});
+
 document.getElementById('mainForm').addEventListener('submit', async function(e) {
   e.preventDefault();
   resetResult();
@@ -1344,14 +1362,14 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
     // bboxはチェックした箇所そのものの保険として併送する
     const candidateRegions = [];
     const candidateTexts = [];
-    document.querySelectorAll('#candidateList input[type=checkbox]:checked').forEach(cb => {
-      const bbox = JSON.parse(cb.dataset.bbox);
+    // 表示中のページだけでなく、ほかのページでチェックした行も送る
+    checkedLines.forEach(({ page, text, bbox }) => {
       candidateRegions.push({
-        page: parseInt(cb.dataset.page),
+        page: parseInt(page),
         x0: bbox[0], y0: bbox[1], x1: bbox[2], y1: bbox[3],
         allPages: false,
       });
-      candidateTexts.push(cb.dataset.text);
+      candidateTexts.push(text);
     });
     formData.append('candidate_regions', JSON.stringify(candidateRegions));
     formData.append('candidate_texts', JSON.stringify(candidateTexts));

@@ -266,3 +266,97 @@ def test_image_without_regions_says_text_not_checked(page, tmp_path):
     _wait_loaded(page)
     _run(page, tmp_path)
     assert "検査していない" in page.inner_text("#resultBox")
+
+
+def _requests_to(page, path):
+    sent = []
+    page.on("request", lambda r: r.url.endswith(path) and sent.append(r))
+    return sent
+
+
+def test_enter_in_page_number_does_not_run_mask(page):
+    """ページ番号を入れてEnterを押すと、そのページを開くだけ（マスクは実行しない）"""
+    page.set_input_files("#fileInput", _payload(FILES / "05_スキャン_注文書.pdf"))
+    _wait_loaded(page)
+    sent = _requests_to(page, "/process")
+    page.fill("#pageNumInput", "2")
+    page.press("#pageNumInput", "Enter")
+    _wait_preview(page)
+    page.wait_for_timeout(800)
+    assert not sent, "Enterでマスクが実行された"
+    assert "ページ 2" in page.inner_text("#pagePreviewList")
+
+
+def test_enter_in_value_field_does_not_run_mask(page):
+    """値を入力してEnterを押しても、マスクは実行されない（画像・範囲を選ぶ前に始まってしまう）"""
+    page.set_input_files("#fileInput", _payload(FILES / "01_納入仕様書.docx"))
+    _wait_loaded(page)
+    sent = _requests_to(page, "/process")
+    field = page.locator("input[name^='val_']").first
+    field.fill("瑞穂野ケミカル株式会社")
+    field.press("Enter")
+    cand = page.locator("#autoScanList .candidate-val-input").first
+    cand.press("Enter")
+    page.wait_for_timeout(800)
+    assert not sent, "Enterでマスクが実行された"
+
+
+def test_text_line_checks_survive_page_change(page, tmp_path):
+    """テキスト一覧で1ページ目の行にチェック → 2ページ目を見て → 戻っても、チェックは残り、塗られる"""
+    page.set_input_files("#fileInput", _payload(FILES / "04_図面_レイヤー入り.pdf"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    page.locator("#candidateList .candidate-item", has_text="充填ノズルユニット").first \
+        .locator("input[type=checkbox]").check()
+    page.fill("#pageNumInput", "2")
+    page.click("#loadPageBtn")
+    _wait_preview(page)
+    page.locator("#candidateList .candidate-item", has_text="部品表").first \
+        .locator("input[type=checkbox]").check()
+    page.fill("#pageNumInput", "1")
+    page.click("#loadPageBtn")
+    _wait_preview(page)
+    item = page.locator("#candidateList .candidate-item", has_text="充填ノズルユニット").first
+    assert item.locator("input[type=checkbox]").is_checked(), "ページを移ったらチェックが消えた"
+    out = _run(page, tmp_path)
+    import fitz
+    doc = fitz.open(str(out))
+    assert "充填ノズルユニット" not in doc[0].get_text()
+    assert "部品表" not in doc[1].get_text()
+
+
+def test_edited_candidate_is_used(page, tmp_path):
+    """検出候補の文字を直して実行すると、直した文字でマスクされる"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    cand = page.locator("#autoScanList .candidate-val-input").first
+    cand.fill("第3工場 会議室")
+    assert cand.locator("xpath=..").locator("input[type=checkbox]").is_checked()
+    out = _run(page, tmp_path)
+    assert "第3工場 会議室" not in out.read_text(encoding="utf-8")
+
+
+def test_run_twice_gives_fresh_result(page, tmp_path):
+    """1回目の後に条件を変えて2回目を実行すると、2回目の結果がダウンロードされる"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    first = _run(page, tmp_path / "1")  if (tmp_path / "1").mkdir() is None else None
+    assert CUSTOMER not in first.read_text(encoding="utf-8")
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    (tmp_path / "2").mkdir()
+    second = _run(page, tmp_path / "2")
+    assert CUSTOMER in second.read_text(encoding="utf-8"), "2回目なのに1回目の結果が出た"
+
+
+def test_resize_after_preview_keeps_region_position(page, tmp_path):
+    """プレビューを出した後にウィンドウ幅を変えて囲んでも、出力の同じ場所が塗られる"""
+    from test_ui_browser import _dark_ratio
+    page.set_input_files("#fileInput", _payload(FILES / "06_監視画面.png"))
+    _wait_loaded(page)
+    page.set_viewport_size({"width": 900, "height": 1000})
+    page.wait_for_timeout(300)
+    region = {"page": 0, "x0": 40, "y0": 80, "x1": 380, "y1": 150}
+    _drag_region(page, region)
+    out = _run(page, tmp_path)
+    assert _dark_ratio(out, region) > 0.9
