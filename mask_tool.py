@@ -6086,6 +6086,18 @@ def _docx_run_white_on_white(r, rpr, w: str) -> bool:
     return True
 
 
+def _docx_run_tiny(rpr, w: str) -> bool:
+    """文字の大きさが 1pt 以下（w:sz は半ポイント単位。Word・PowerPoint で選べる最小が 1pt）"""
+    for tag in ("sz", "szCs"):
+        el = rpr.find(f"{w}{tag}")
+        if el is not None:
+            try:
+                return int(el.get(f"{w}val") or "99") <= 2
+            except ValueError:
+                return False
+    return False
+
+
 def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
     """Word の隠し文字（書式・スタイルの「隠し文字」）・黒い蛍光ペン・黒い網掛けに黒い文字（黒塗りのつもりで
     塗っただけの文字）・白い紙の上の白い文字を数えて知らせる。どれも画面では読めないので見て確認する人が
@@ -6107,7 +6119,7 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
                     hidden_styles.add(style.get(f"{w}styleId"))
         except etree.XMLSyntaxError:
             pass
-    hidden, black, n_white, n_pic = 0, 0, 0, 0
+    hidden, black, n_white, n_pic, n_tiny = 0, 0, 0, 0, 0
     doc_xml = dict((i.filename, d) for i, d in items).get("word/document.xml", b"")
     has_background = b"<w:background" in doc_xml
     for info, data in items:
@@ -6142,6 +6154,8 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
             if not (is_hidden or is_black):
                 if rpr is not None and _docx_run_white_on_white(r, rpr, w) and not has_background:
                     n_white += sum(len((t.text or "").strip()) for t in r.iter(f"{w}t"))
+                elif rpr is not None and _docx_run_tiny(rpr, w):  # 1pt 以下の文字（105周目）
+                    n_tiny += sum(len("".join((t.text or "").split())) for t in r.iter(f"{w}t"))
                 continue
             # 取り除かずに数えて知らせる（利用者の決定 2026-12-13: 見えない文字は知らせるだけ）
             if is_hidden:  # 隠し文字にした画像（画像の中の文字は自動ではマスクされない）
@@ -6164,6 +6178,9 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
     if n_white:
         _warn(f"白い文字（白い紙の上で見えない文字。{n_white}文字）があります。中の文字もマスクの対象ですが、"
               "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
+    if n_tiny:
+        _warn(f"極めて小さい文字（1pt 以下。画面では点や線にしか見えない文字。{n_tiny}文字）があります。中の文字も"
+              "マスクの対象ですが、見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
     if black:
         _warn(f"黒い蛍光ペン・黒い網掛けで塗っただけの文字（{black}文字）があります。見た目は黒い帯でも文字は残り、"
               "コピーで読めます。マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
@@ -7895,7 +7912,7 @@ def _pptx_hidden_places(parts: dict, pictures: bool = False) -> list[str]:
     r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     targets = {r.get("Id"): r.get("Target") for r in rels}
     order = [targets.get(e.get(f"{{{r_ns}}}id")) for e in pres.iter(f"{{{p_ns}}}sldId")]
-    hidden_slides, hidden_shapes, off_slide = [], set(), set()
+    hidden_slides, hidden_shapes, off_slide, tiny = [], set(), set(), set()
     for no, target in enumerate(order, 1):
         name = "ppt/" + (target or "").lstrip("/").replace("../", "")
         data = parts.get(name) or parts.get((target or "").lstrip("/"))
@@ -7930,6 +7947,16 @@ def _pptx_hidden_places(parts: dict, pictures: bool = False) -> list[str]:
                 continue
             if x >= cx or y >= cy or x + w <= 0 or y + h <= 0:
                 off_slide.add(no)
+        if not pictures:  # 1pt 以下の文字（a:rPr の sz は 1/100 pt 単位。105周目）
+            for run in root.iter(f"{{{a_ns}}}r"):
+                rpr = run.find(f"{{{a_ns}}}rPr")
+                t = run.find(f"{{{a_ns}}}t")
+                try:
+                    small = rpr is not None and int(rpr.get("sz") or "1000") <= 100
+                except ValueError:
+                    small = False
+                if small and t is not None and (t.text or "").strip():
+                    tiny.add(no)
     out = []
     if hidden_slides:
         out.append("非表示のスライド（スライド " + _page_list(hidden_slides) + "）")
@@ -7937,6 +7964,8 @@ def _pptx_hidden_places(parts: dict, pictures: bool = False) -> list[str]:
         out.append("隠した図形（オブジェクトの選択と表示で非表示。スライド " + _page_list(sorted(hidden_shapes)) + "）")
     if off_slide:
         out.append("スライドの外に置いた図形（スライド " + _page_list(sorted(off_slide)) + "）")
+    if tiny:
+        out.append("1pt 以下の極めて小さい文字（スライド " + _page_list(sorted(tiny)) + "）")
     return out
 
 
