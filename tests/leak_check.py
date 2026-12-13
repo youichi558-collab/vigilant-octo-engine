@@ -124,7 +124,13 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                                   data.decode("cp932", "ignore")])
                 text += "\n" + _image_profile_text(data)
             else:
-                xml = data.decode("utf-8", "replace")
+                # UTF-16 で保存された部品もある（先頭の BOM・1文字目の後ろの 0 で分かる）
+                if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[1:2] == b"\0" or data[:1] == b"\0":
+                    enc = ("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff")
+                           else "utf-16-le" if data[1:2] == b"\0" else "utf-16-be")
+                    xml = data.decode(enc, "replace")
+                else:
+                    xml = data.decode("utf-8", "replace")
                 text = html.unescape(_TAG.sub("", xml))
                 # ふりがな（Wordのルビ w:rt、Excelの読み rPh）は文字の間に挟まるので、
                 # 除いた形でも見る（「鈴木」+「すずき」+「一郎」でも「鈴木一郎」と分かる）
@@ -136,7 +142,7 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                     hf = re.sub(r'&(?:"[^"]*"|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|\d+|[A-Za-z])', "", hf)
                     text += "\n" + hf.replace("\x00", "&")
                 # 属性値（name="..." descr="..." 等）にも値が入りうる
-                text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', data.decode("utf-8", "replace"))))
+                text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', xml)))
                 # Base64 で書いた値（文書プロパティの vt:blob、図形の o:gfxdata 等）。ZIP なら中も見る
                 text += "\n" + _base64_values_text(xml)
             hits = find_in_text(text, secrets)

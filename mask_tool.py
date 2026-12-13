@@ -1638,10 +1638,10 @@ def _strip_local_paths(path: Path) -> int:
         for name in z.namelist():
             if not (name.endswith(".rels") or name.endswith(".xml")):
                 continue
-            try:
-                xml = z.read(name).decode("utf-8")
-            except UnicodeDecodeError:
+            decoded = _decode_xml_part(z.read(name))  # UTF-16 の部品もある
+            if decoded is None:
                 continue
+            xml, xml_enc, xml_bom = decoded
             new = xml
             if name == "word/settings.xml" and "mailMerge" in new:
                 # 差し込み印刷の宛先一覧の場所（接続文字列・問い合わせ文の中のフルパス）
@@ -1725,7 +1725,7 @@ def _strip_local_paths(path: Path) -> int:
                     return tag[:tm.start(1)] + base + tag[tm.end(1):]
                 new = _EXTERNAL_REL.sub(fix, new)
             if new != xml:
-                changed[name] = new.encode("utf-8")
+                changed[name] = xml_bom + new.encode(xml_enc)
     if changed:
         with zipfile.ZipFile(path) as z:
             items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
@@ -2008,6 +2008,27 @@ def _xml_b64_readings(xml: str) -> list[str]:
     return out
 
 
+def _decode_xml_part(data: bytes) -> tuple[str, str, bytes] | None:
+    """XML の部品を文字にする: (文字, 文字コード, 先頭のBOM)。UTF-16 で保存された部品（Power Query 等が
+    書くユーザー定義の XML）もある。UTF-8 として読んで読めないと、掃除も検査も飛ばしていた（97周目まで残っていた）"""
+    for bom, enc in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xef\xbb\xbf", "utf-8")):
+        if data.startswith(bom):
+            try:
+                return data[len(bom):].decode(enc), enc, bom
+            except UnicodeDecodeError:
+                return None
+    if len(data) > 1 and data[0] == 0 and data[1:2] == b"<":
+        enc = "utf-16-be"
+    elif len(data) > 1 and data[1] == 0 and data[:1] == b"<":
+        enc = "utf-16-le"
+    else:
+        enc = "utf-8"
+    try:
+        return data.decode(enc), enc, b""
+    except UnicodeDecodeError:
+        return None
+
+
 def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
     import zipfile
@@ -2031,11 +2052,11 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             new_items.append((info, data))
             continue
         if _is_ooxml_text_part(info.filename):
-            try:
-                xml = data.decode("utf-8")
-            except UnicodeDecodeError:
+            decoded = _decode_xml_part(data)
+            if decoded is None:
                 new_items.append((info, data))
                 continue
+            xml, xml_enc, xml_bom = decoded
             new_xml, n = _sweep_xml_text(xml, literal_rules)
             new_xml, n2 = _mask_pct_encoded(new_xml, literal_rules)
             n += n2
@@ -2044,7 +2065,7 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             new_xml, n4 = _mask_xml_encoded_words(new_xml, literal_rules)
             n += n4
             if n:
-                data = new_xml.encode("utf-8")
+                data = xml_bom + new_xml.encode(xml_enc)
                 total += n
         new_items.append((info, data))
     if _XML_B64_DROPPED[0]:
@@ -2082,7 +2103,9 @@ def _iter_ooxml_all_part_texts(source):
                             if vt:
                                 yield name, vt
                     continue
-                xml = z.read(name).decode("utf-8", "replace")
+                raw = z.read(name)
+                decoded = _decode_xml_part(raw)
+                xml = decoded[0] if decoded else raw.decode("utf-8", "replace")
                 texts = [html.unescape(t) for t in _OOXML_TEXT_SEGMENT.findall(xml)]
                 for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
                     for m in _OOXML_ATTR_VALUE.finditer(tag):
