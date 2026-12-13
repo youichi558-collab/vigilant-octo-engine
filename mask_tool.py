@@ -1384,6 +1384,9 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     flagged = []
     for i, page in enumerate(doc):
         hits = _collect_hits(page.get_text(), literals, gen_pats, regex_rules)
+        outside = _pdf_text_outside_view(doc, page)
+        if outside:
+            hits += [f"表示範囲の外/{h}" for h in _collect_hits(outside, literals, gen_pats, regex_rules)]
         if hits:
             flagged.append({"page": i + 1, "hits": sorted(set(hits))})
 
@@ -1936,6 +1939,87 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
     return total
 
 
+_PDF_WIDE = (-14400, -14400, 14400, 14400)  # PDFで扱える最大の用紙
+
+
+def _pdf_outside_view(doc, page):
+    """ページの表示範囲（切り抜き範囲 CropBox と用紙 MediaBox の重なり）の外にある文字を
+    探すため、用紙を最大に広げる。戻り値: (元に戻す関数, 広げた座標での表示範囲)。
+    広げられなければ (None, None)"""
+    import fitz
+    keys = {k: doc.xref_get_key(page.xref, k) for k in ("MediaBox", "CropBox", "Rotate")}
+    try:
+        rot = page.rotation
+        if rot:
+            page.set_rotation(0)
+        to_pdf = ~page.transformation_matrix
+        view_pdf = (page.cropbox & page.rect) * to_pdf  # 表示範囲をPDFの座標で
+        page.set_mediabox(fitz.Rect(*_PDF_WIDE))
+        view = (view_pdf * page.transformation_matrix).normalize()
+    except Exception:  # noqa: BLE001
+        _restore_pdf_page_keys(doc, page, keys)
+        return None, None
+    return (lambda: _restore_pdf_page_keys(doc, page, keys)), view
+
+
+def _restore_pdf_page_keys(doc, page, keys):
+    for k, (kind, val) in keys.items():
+        doc.xref_set_key(page.xref, k, val if kind != "null" else "null")
+
+
+def _pdf_text_outside_view(doc, page) -> str:
+    """表示範囲の外にある文字（ビューアには出ないがファイルに残り、取り出せる）"""
+    restore, view = _pdf_outside_view(doc, page)
+    if restore is None:
+        return ""
+    import fitz  # noqa: F401
+    try:
+        out = []
+        for b in page.get_text("dict")["blocks"]:
+            for line in b.get("lines", []):
+                for span in line["spans"]:
+                    if span["text"].strip() and not view.contains(_bbox_center(span["bbox"])):
+                        out.append(span["text"])
+        return "\n".join(out)
+    finally:
+        restore()
+
+
+def _bbox_center(bbox):
+    import fitz
+    x0, y0, x1, y1 = bbox
+    return fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
+
+
+def _remove_pdf_text_outside_view(doc, page) -> int:
+    """表示範囲の外にある文字を、値かどうかに関係なく取り除く（画面に出ないので見た目は変わらない）。
+    取り除いた文字のかたまり（span）の数を返す"""
+    import fitz
+    restore, view = _pdf_outside_view(doc, page)
+    if restore is None:
+        return 0
+    try:
+        count = 0
+        for b in page.get_text("dict")["blocks"]:
+            for line in b.get("lines", []):
+                for span in line["spans"]:
+                    if span["text"].strip() and not view.contains(_bbox_center(span["bbox"])):
+                        count += 1
+        if count:
+            wide = fitz.Rect(page.rect)
+            for band in (fitz.Rect(wide.x0, wide.y0, wide.x1, view.y0),
+                         fitz.Rect(wide.x0, view.y1, wide.x1, wide.y1),
+                         fitz.Rect(wide.x0, view.y0, view.x0, view.y1),
+                         fitz.Rect(view.x1, view.y0, wide.x1, view.y1)):
+                if not band.is_empty:
+                    page.add_redact_annot(band)
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                  graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+        return count
+    finally:
+        restore()
+
+
 def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
     """注釈（付箋・テキストボックス等の本文・作成者名・件名）にルールを適用する。
 
@@ -2107,7 +2191,12 @@ def mask_pdf(
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
     scan_no_text, scan_ocr = [], []
+    outside_pages = []
     for i, page in enumerate(doc):
+        # 表示範囲の外（切り抜き範囲の外・用紙の外）の文字は画面に出ず、検索・黒塗りにも
+        # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
+        if _remove_pdf_text_outside_view(doc, page):
+            outside_pages.append(i + 1)
         kind = _pdf_scan_kind(page)
         if kind == "no_text":
             scan_no_text.append(i + 1)
@@ -2178,6 +2267,10 @@ def mask_pdf(
     # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
     _remove_pdf_javascript(doc)
     total += _sweep_pdf_strings(doc, hidden_rules)
+
+    if outside_pages:
+        _warn("ページの表示範囲の外（切り抜いた範囲の外・用紙の外）に置かれていた文字を取り除きました"
+              f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(outside_pages)}）")
 
     # スキャンしたページは画像に写った字を読めない。黙って「残存なし」にしない
     if scan_no_text:

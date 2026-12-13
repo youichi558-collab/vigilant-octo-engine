@@ -134,6 +134,17 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 for s in ascii_secrets:
                     if s in raw:
                         found.setdefault(f"xref{xref}", []).append(s)
+        # ページの表示範囲の外（切り抜き範囲 CropBox の外・用紙 MediaBox の外）に置かれた文字。
+        # ビューアには出ず、ページの文字の取り出しにもかからないが、ファイルには残っていて取り出せる。
+        # 用紙を最大の大きさに広げてから読む
+        wide = fitz.open("pdf", doc.tobytes())
+        for i, page in enumerate(wide, 1):
+            try:
+                page.set_mediabox(fitz.Rect(-14400, -14400, 14400, 14400))
+            except Exception:
+                continue
+            check(f"page{i}/outside", page.get_text())
+        wide.close()
     finally:
         doc.close()
     return found
