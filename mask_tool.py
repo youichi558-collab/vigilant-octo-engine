@@ -1515,6 +1515,94 @@ def _strip_jp2_metadata(data: bytes) -> bytes | None:
     return bytes(out)
 
 
+# ---- PDF の描画データの中の注釈行（% から行末まで） ----
+# 描画には使われず画面にも出ないが、作ったソフトの情報や元の文字を書くことがあり、そのまま残っていた
+# （100周目まで。マスク後検査も見ていなかった）。文字列・埋め込み画像の中の % は注釈ではないので飛ばす
+_PDF_WS = b" \t\r\n\f\x00"
+_PDF_DELIM = b"()<>[]{}/%"
+
+
+def _pdf_content_comments(data: bytes) -> list[tuple[int, int]]:
+    """描画データの注釈行の範囲 [(開始, 終了)]"""
+    out, i, n = [], 0, len(data)
+    while i < n:
+        c = data[i]
+        if c == 0x28:  # ( 文字列 )
+            depth, i = 1, i + 1
+            while i < n and depth:
+                if data[i] == 0x5C:
+                    i += 2
+                    continue
+                depth += {0x28: 1, 0x29: -1}.get(data[i], 0)
+                i += 1
+        elif c == 0x3C and data[i + 1:i + 2] != b"<":  # <16進の文字列>
+            j = data.find(b">", i)
+            i = n if j < 0 else j + 1
+        elif c == 0x25:  # % 注釈
+            j = i
+            while j < n and data[j] not in (0x0A, 0x0D):
+                j += 1
+            out.append((i, j))
+            i = j
+        elif data[i:i + 2] == b"ID" and (i == 0 or data[i - 1] in _PDF_WS) and data[i + 2:i + 3] in (b" ", b"\n", b"\r", b"\t"):
+            # 埋め込み画像の中身（BI … ID ＜画素＞ EI）。中身に % が入りうる
+            j = i + 3
+            while j < n:
+                k = data.find(b"EI", j)
+                if k < 0:
+                    j = n
+                    break
+                if data[k - 1:k] in (b" ", b"\n", b"\r", b"\t") and (k + 2 >= n or data[k + 2] in _PDF_WS):
+                    j = k + 2
+                    break
+                j = k + 2
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _decode_pdf_comment(raw: bytes) -> str:
+    for enc in ("utf-8", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def _strip_pdf_content_comments(doc) -> int:
+    """ページ・フォーム（共通の部品）の描画データから注釈行を取り除く"""
+    count = 0
+    xrefs = set()
+    for page in doc:
+        xrefs.update(page.get_contents())
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Subtype")[1] == "/Form":
+                xrefs.add(xref)
+        except Exception:  # noqa: BLE001
+            continue
+    for xref in xrefs:
+        try:
+            data = doc.xref_stream(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if not data or b"%" not in data:
+            continue
+        spans = _pdf_content_comments(data)
+        if not spans:
+            continue
+        out, last = bytearray(), 0
+        for a, b in spans:
+            out += data[last:a]
+            last = b
+        out += data[last:]
+        doc.update_stream(xref, bytes(out))
+        count += len(spans)
+    return count
+
+
 def _strip_pdf_image_metadata(path: Path) -> int:
     """PDFに貼った JPEG（DCTDecode のまま入る）の埋め込み情報を取り除く"""
     import fitz
@@ -3373,6 +3461,24 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     # 入力した値・選んだ候補（リテラル）だけで調べる
     for xref, text in _iter_pdf_data_stream_texts(doc):
         meta_hits += [f"PDF内部のデータ(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
+    # 描画データの注釈行（% から行末まで。画面に出ない）
+    comment_xrefs = set()
+    for page in doc:
+        comment_xrefs.update(page.get_contents())
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Subtype")[1] == "/Form":
+                comment_xrefs.add(xref)
+        except Exception:  # noqa: BLE001
+            continue
+    for xref in sorted(comment_xrefs):
+        try:
+            data = doc.xref_stream(xref) or b""
+        except Exception:  # noqa: BLE001
+            continue
+        if b"%" in data:
+            text = "\n".join(_decode_pdf_comment(data[a:b]) for a, b in _pdf_content_comments(data))
+            meta_hits += [f"描画データの注釈行(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
     # 画像（JPEG・JPEG 2000）の埋め込み情報が残っていないか（値の有無に関係なく。マスクが取り除くはずのもの）
     for xref in range(1, doc.xref_length()):
         try:
@@ -5288,6 +5394,7 @@ def mask_pdf(
         _warn("模様（パターン）の中に値の文字があったので、その模様を消しました（模様の中の文字は"
               "文字として取り出せず黒塗りにかからないため。見た目を確認してください）")
     _drop_unused_pdf_xobjects(doc)
+    _strip_pdf_content_comments(doc)  # 描画データの注釈行（画面に出ない。値に関係なく取り除く）
 
     _restore_pdf_layers(doc, hidden_layers)
     doc.save(str(output_path), garbage=4, deflate=True)
