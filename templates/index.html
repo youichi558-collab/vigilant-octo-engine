@@ -114,7 +114,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;">v30 (2026-12-13)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;">v31 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -610,7 +610,10 @@ async function loadPreviewPageInner(file, gen, seq) {
     if (gen !== fileGen || seq !== previewSeq) return;  // 選び直し・ページ切り替え後の古い応答
     loading.style.display = 'none';
 
-    if (data.error) {  // 画像を読めない（アニメーション・壊れている等）
+    if (data.error) {  // 画像を読めない（アニメーション・壊れている等）・パスワード付きのPDF
+      document.getElementById('candidateLoading').style.display = 'none';
+      document.getElementById('candidateList').innerHTML =
+        '<span style="font-size:12px;color:#5b6570;">読めないため表示できません</span>';
       const msg = document.createElement('span');
       msg.style.cssText = 'font-size:12px;color:#a52a23;';
       msg.textContent = data.error;

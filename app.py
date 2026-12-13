@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, scan_text_candidates, scan_file_candidates, tolerant_pattern
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -145,6 +145,10 @@ def render_pages():
         except ImageNotSupported as e:
             return jsonify({"pages": [], "total": 0, "text_lines": [], "error": str(e)})
 
+    try:
+        reject_locked(file.filename or "", pdf_bytes)
+    except UnsupportedFormatError as e:
+        return jsonify({"pages": [], "total": 0, "text_lines": [], "error": str(e)})
     try:
         import fitz
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")

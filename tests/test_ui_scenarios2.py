@@ -545,3 +545,40 @@ def test_download_name_hides_customer(page, tmp_path):
     out = _run(page, tmp_path)
     assert CUSTOMER not in out.name and out.name.endswith("_masked.txt"), out.name
     assert CUSTOMER not in page.text_content("#resultBox")
+
+
+# ---------- 24周目: パスワードで保護されたファイル ----------
+
+def _locked_pdf(path):
+    import fitz
+    d = fitz.open()
+    d.new_page().insert_text((72, 72), f"{CUSTOMER} 御中", fontname="japan")
+    d.save(path, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="own", user_pw="usr")
+    return path
+
+
+def test_password_pdf_shows_reason(page, tmp_path):
+    """開くパスワードが要るPDFは、理由とやり方を出し、ダウンロードを出さない
+    （以前は「処理エラー: document closed or encrypted」とだけ出ていた）"""
+    src = _locked_pdf(tmp_path / "locked.pdf")
+    page.set_input_files("#fileInput", _payload(src))
+    page.wait_for_function("() => document.getElementById('candidateList').textContent.includes('読めない')")
+    assert not page.locator("#candidateLoading").is_visible(), "「候補を検出中…」のまま止まっている"
+    page.click("#btnProcess")
+    page.wait_for_function("() => getComputedStyle(document.getElementById('errorBox')).display !== 'none'")
+    msg = page.text_content("#errorBox")
+    assert "パスワード" in msg and "encrypted" not in msg, msg
+    assert not page.locator("#downloadLink").is_visible()
+
+
+def test_encrypted_office_shows_reason(page, tmp_path):
+    """パスワードで暗号化したOfficeファイル（中身はZIPではなく複合ファイル）も同じ"""
+    src = tmp_path / "locked.xlsx"
+    src.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 4096)
+    page.set_input_files("#fileInput", _payload(src))
+    page.wait_for_timeout(1500)
+    page.click("#btnProcess")
+    page.wait_for_function("() => getComputedStyle(document.getElementById('errorBox')).display !== 'none'")
+    msg = page.text_content("#errorBox")
+    assert "パスワード" in msg, msg
+    assert not page.locator("#downloadLink").is_visible()

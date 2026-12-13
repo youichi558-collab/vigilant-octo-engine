@@ -4156,9 +4156,37 @@ def output_suffix(filename: str) -> str:
     return LEGACY_TO_MODERN.get(suffix, suffix)
 
 
+_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def reject_locked(filename: str, raw: bytes) -> None:
+    """パスワードで保護されたファイルは中身を読めない。分かる言葉で止める
+    （以前はPDFが「document closed or encrypted」というエラーになっていた）"""
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        try:
+            import fitz
+            doc = fitz.open(stream=raw, filetype="pdf")
+            locked = doc.needs_pass
+            doc.close()
+        except Exception:  # noqa: BLE001 壊れたPDF等は別の所で扱う
+            return
+        if locked:
+            raise UnsupportedFormatError(
+                "このPDFは開くときにパスワードが必要なため、処理できません。"
+                "パスワードを入れて開き、パスワードを外して保存し直したPDFを選んでください")
+    elif suffix in (".docx", ".xlsx", ".pptx") and raw[:8] == _CFB_MAGIC:
+        raise UnsupportedFormatError(
+            "このOfficeファイルはパスワードで保護（暗号化）されているため、処理できません。"
+            "Officeで開いて［ファイル］→［情報］→［文書の保護］からパスワードを外し、"
+            "保存し直したものを選んでください")
+
+
 def as_modern(filename: str, raw: bytes) -> tuple[str, bytes]:
     """旧形式なら新形式に変換した (ファイル名, 内容) を、そうでなければそのまま返す。
-    変換できなければ LegacyConversionError（UnsupportedFormatError の一種として扱う）"""
+    変換できなければ LegacyConversionError（UnsupportedFormatError の一種として扱う）。
+    パスワードで保護されたファイルも UnsupportedFormatError"""
+    reject_locked(filename, raw)
     suffix = Path(filename).suffix.lower()
     if suffix not in LEGACY_TO_MODERN:
         return filename, raw
@@ -4255,6 +4283,8 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
             f"対応形式: {SUPPORTED_LABEL}")
     if suffix in LEGACY_TO_MODERN:
         return _process_legacy(input_path, output_path, rules, image_parts)
+    if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
+        reject_locked(input_path.name, input_path.read_bytes())
     _reset_warnings()
     if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
         authors = _collect_author_names(input_path)
