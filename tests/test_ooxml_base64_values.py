@@ -42,9 +42,9 @@ def _doc_with_custom(path, inner):
                 add={"docProps/custom.xml": _custom(inner)})
 
 
-def _zip_with(text):
+def _zip_with(text, compress=zipfile.ZIP_STORED):
     b = io.BytesIO()
-    with zipfile.ZipFile(b, "w") as z:
+    with zipfile.ZipFile(b, "w", compress) as z:
         z.writestr("drs/shapexml.xml", f"<a:t xmlns:a='x'>{text}</a:t>")
     return b.getvalue()
 
@@ -106,3 +106,16 @@ def test_leak_check_sees_base64_values(tmp_path, case):
     src = tmp_path / "in.docx"
     _doc_with_custom(src, CASES[case]())
     assert ooxml_leaks(src, [VALUE])
+
+
+def test_base64_zip_after_header(tmp_path):
+    """前に見出しの付いた ZIP（Power Query の DataMashup と同じ作り: 版4バイト＋長さ4バイト＋ZIP＋後ろの情報）"""
+    import struct
+    pkg = _zip_with(VALUE * 20, zipfile.ZIP_DEFLATED)  # 圧縮されていて、そのままでは読めない
+    blob = struct.pack("<II", 0, len(pkg)) + pkg + bytes(12)
+    src, out = tmp_path / "in.docx", tmp_path / "out.docx"
+    _doc_with_custom(src, f"<vt:blob>{_b64(blob)}</vt:blob>")
+    assert ooxml_leaks(src, [VALUE]) and audit_file(src.name, src.read_bytes(), [VALUE])
+    process_file(src, out, RULES)
+    assert not ooxml_leaks(out, [VALUE])
+    assert not audit_file(out.name, out.read_bytes(), [VALUE])

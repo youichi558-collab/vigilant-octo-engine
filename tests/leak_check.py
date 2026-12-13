@@ -281,7 +281,7 @@ def _base64_values_text(xml: str) -> str:
         except Exception:
             continue
         datas = [raw]
-        if raw[:2] == b"PK":
+        if b"PK\x03\x04" in raw:
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as z:
                     datas += [z.read(n) for n in z.namelist()]

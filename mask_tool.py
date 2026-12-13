@@ -1619,7 +1619,7 @@ def _blob_readings(raw: bytes) -> list[str]:
     import zipfile
     out = [raw.decode("utf-8", "ignore"), raw.decode("utf-16-le", "ignore"),
            raw[1:].decode("utf-16-le", "ignore"), raw.decode("cp932", "ignore")]
-    if raw[:2] == b"PK":
+    if b"PK\x05\x06" in raw:  # ZIP（前に見出しが付いたもの＝Power Query の DataMashup 等も。zipfile は前置きを読み飛ばす）
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 for n in z.namelist():
