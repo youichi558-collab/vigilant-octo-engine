@@ -3,6 +3,7 @@
 \\xe9\\x88\\xb4（Python のバイト列の表示）、\\351\\210（8進数）、=E9=88=B4（quoted-printable）、
 E988B4…（16進数のダンプ）、%u9234（古い JavaScript）、U+9234（文字の番号）"""
 import base64
+from urllib.parse import quote
 
 import pytest
 
@@ -32,6 +33,10 @@ CASES = {
     # Base64 の語・メールの件名の形（テキストでは60周目から。Office・PDF の中は83周目）
     "base64_token": "token=" + base64.b64encode(VALUE.encode()).decode() + " end",
     "mime_subject": "Subject: =?UTF-8?B?" + base64.b64encode(VALUE.encode()).decode() + "?=",
+    # URL の %XX・\uXXXX・文字参照を文字のまま書いたもの（テキストでは59・69周目から。Office・PDF の中は84周目）
+    "pct_url": "https://x.example/?q=" + quote(VALUE),
+    "json_u": '{"n": "' + "".join("\\u%04x" % ord(c) for c in VALUE) + '"}',
+    "char_ref": "n=" + "".join("&#%d;" % ord(c) for c in VALUE),
 }
 
 
@@ -90,7 +95,8 @@ def _make(kind, path, text):
 
 
 @pytest.mark.parametrize("kind", ["xlsx", "docx", "pptx", "pdf"])
-@pytest.mark.parametrize("case", ["hex_upper", "python_utf8", "js_escape", "base64_token", "mime_subject"])
+@pytest.mark.parametrize("case", ["hex_upper", "python_utf8", "js_escape", "base64_token", "mime_subject",
+                                  "pct_url", "json_u", "char_ref"])
 def test_byte_forms_in_documents(tmp_path, kind, case):
     from leak_check import ooxml_leaks, pdf_leaks
     from mask_tool import audit_pdf

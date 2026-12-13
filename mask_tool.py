@@ -1718,6 +1718,8 @@ def _mask_xml_encoded_words(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     def text_repl(m):
         nonlocal total
         new, n = _mask_encoded_words(html.unescape(m.group(1)), rules)
+        new, n2 = _mask_escaped_values(new, rules)  # 文字として書いた \u9234・&#37428;
+        n += n2
         if not n:
             return m.group(0)
         total += n
@@ -1727,6 +1729,8 @@ def _mask_xml_encoded_words(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
         nonlocal total
         raw = m.group(3) if m.group(3) is not None else m.group(4)
         new, n = _mask_encoded_words(html.unescape(raw), rules)
+        new, n2 = _mask_escaped_values(new, rules)  # 文字として書いた \u9234・&#37428;
+        n += n2
         if not n:
             return m.group(0)
         total += n
@@ -2272,9 +2276,19 @@ def _byte_form_texts(text: str) -> list[str]:
     return out
 
 
-def _byte_form_tokens_matching(text: str, rules: list[MaskRule]) -> list[str]:
+def _encoded_tokens_matching(text: str, rules: list[MaskRule]) -> list[str]:
     """戻すと値に一致する、メールの件名の形・Base64 の語・バイトや文字の番号の並び（PDFで並びごと黒塗りする用）"""
     out = []
+    if "%" in text:  # URLの %E9%88%B4…（Shift_JIS 等も）
+        for m in _PCT_TOKEN.finditer(text):
+            if any(r.pattern.search(p) for p, _ in _pct_decodings(m.group(0)) for r in rules):
+                out.append(m.group(0))
+    if _ANY_ESCAPE.search(text):  # 文字として書いた \u9234・&#37428;
+        dec, spans = _escaped_char_map(text)
+        for r in rules:
+            for m in r.pattern.finditer(dec):
+                if m.end() > m.start() and any(spans[i][1] - spans[i][0] > 1 for i in range(m.start(), m.end())):
+                    out.append(text[spans[m.start()][0]:spans[m.end() - 1][1]])
     for m in _ENC_WORD_RUN.finditer(text) if "=?" in text else ():
         dec = _decode_enc_word_run(m.group(0))
         if dec and any(r.pattern.search(dec[0]) for r in rules):
@@ -2965,6 +2979,10 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
     # メールの件名の形（=?…?=）・Base64 の語・バイトや文字の番号を並べて書いた値（\xe9\x88…・16進ダンプ等）
     for plain in _encoded_plains(raw_val):
         stream += "\n" + _norm_str(plain)
+    if "\\" in raw_val or "&#" in raw_val:  # 文字として書いた \u9234・&#37428;・\9234（CSS）
+        dec = _decode_text_escapes(raw_val)
+        if dec != raw_val:
+            stream += "\n" + _norm_str(dec)
     hits = []
     for lit in literals:
         if lit in stream:
@@ -4784,8 +4802,8 @@ def mask_pdf(
         for rule in rules:
             for m in rule.pattern.finditer(page_text):
                 matched_strings.add(m.group())
-        # バイト・文字の番号を並べて書いた値（印刷したログの \xe9\x88…・16進ダンプ等）は、その並びごと塗る
-        matched_strings.update(_byte_form_tokens_matching(page_text, rules))
+        # エンコードして書いた値（印刷したログ・URL の %E9%88…・\u9234・Base64・16進ダンプ等）は、その並びごと塗る
+        matched_strings.update(_encoded_tokens_matching(page_text, rules))
         for s in matched_strings:
             for rect in page.search_for(s):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
