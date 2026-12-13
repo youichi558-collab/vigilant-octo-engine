@@ -1417,9 +1417,92 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
     return total
 
 
+# ---- 動画・音声の埋め込み情報（102周目） ----
+# 曲名・作成者・コメント等のタグ（MP3 の ID3、WAV の LIST/INFO 等、MP4/MOV の udta/meta）は再生画面に
+# 出ないが文字のまま入る。映像・話し声はマスクできない（知らせる）が、タグは取り除ける
+_WAV_DROP_CHUNKS = {b"LIST", b"id3 ", b"ID3 ", b"bext", b"iXML", b"_PMX", b"cart", b"DISP", b"axml"}
+_MP4_CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"moof", b"traf"}
+_MP4_META_ATOMS = {b"udta", b"meta", b"XMP_", b"uuid"}
+
+
+def _is_av_data(data: bytes) -> str | None:
+    if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return "mp3"
+    if data[:4] == b"RIFF" and data[8:12] in (b"WAVE", b"AVI "):
+        return "riff"
+    if data[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"):
+        return "mp4"
+    return None
+
+
+def _strip_av_metadata(data: bytes) -> bytes | None:
+    """動画・音声のタグを取り除いた中身を返す（取り除く物が無い・形式が分からなければ None）"""
+    import struct
+    kind = _is_av_data(data)
+    if kind == "mp3":
+        out = data
+        while out[:3] == b"ID3" and len(out) >= 10:
+            size = ((out[6] & 0x7F) << 21) | ((out[7] & 0x7F) << 14) | ((out[8] & 0x7F) << 7) | (out[9] & 0x7F)
+            out = out[10 + size + (10 if out[5] & 0x10 else 0):]
+        if out[-128:-125] == b"TAG":
+            out = out[:-128]
+        pos = out.rfind(b"APETAGEX")
+        if pos >= 0 and len(out) - pos <= 64 * 1024:
+            start = out.rfind(b"APETAGEX", 0, pos)
+            out = out[:start if start >= 0 and pos - start < 64 * 1024 else pos]
+        return out if out != data else None
+    if kind == "riff":
+        pos, chunks, dropped = 12, [], False
+        while pos + 8 <= len(data):
+            cid, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+            end = min(len(data), pos + 8 + size + (size & 1))
+            if cid in _WAV_DROP_CHUNKS and not (cid == b"LIST" and data[pos + 8:pos + 12] in (b"hdrl", b"movi")):
+                dropped = True
+            else:
+                chunks.append(data[pos:end])
+            pos = end
+        if not dropped:
+            return None
+        body = data[8:12] + b"".join(chunks)
+        return b"RIFF" + struct.pack("<I", len(body)) + body
+    if kind == "mp4":
+        buf = bytearray(data)
+
+        def walk(start: int, end: int) -> bool:
+            changed, pos = False, start
+            while pos + 8 <= end:
+                size = struct.unpack(">I", buf[pos:pos + 4])[0]
+                typ = bytes(buf[pos + 4:pos + 8])
+                head = 8
+                if size == 1 and pos + 16 <= end:
+                    size, head = struct.unpack(">Q", buf[pos + 8:pos + 16])[0], 16
+                elif size == 0:
+                    size = end - pos
+                if size < head or pos + size > end:
+                    break
+                if typ in _MP4_META_ATOMS:
+                    buf[pos + 4:pos + 8] = b"free"  # 大きさを変えない（再生位置の表がずれないように）
+                    buf[pos + head:pos + size] = bytes(size - head)
+                    changed = True
+                elif typ in _MP4_CONTAINERS:
+                    changed |= walk(pos + head, pos + size)
+                pos += size
+            return changed
+        return bytes(buf) if walk(0, len(buf)) else None
+    return None
+
+
+def _av_text_hits(data: bytes, literals: list[str]) -> list[str]:
+    """動画・音声の中身に、文字として値が入っているか（タグを取り除けない形式も含めて調べる）"""
+    texts = [data.decode(enc, "ignore") for enc in ("utf-8", "utf-16-le", "utf-16-be", "cp932")]
+    texts.append(data[1:].decode("utf-16-le", "ignore"))
+    texts.append(data[1:].decode("utf-16-be", "ignore"))
+    return sorted({v for v in literals if v and any(v in t for t in texts)})
+
+
 def _strip_ooxml_image_metadata(path: Path) -> int:
     import zipfile
-    changed = {}
+    changed, av_changed = {}, []
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
             # 拡張子ではなく中身の形で決める（image1.bin・拡張子なし等の名前でも写真として表示され、
@@ -1432,13 +1515,22 @@ def _strip_ooxml_image_metadata(path: Path) -> int:
                 new = _strip_image_metadata(data)
                 if new is not None:
                     changed[name] = new
+            elif _is_av_data(data):
+                new = _strip_av_metadata(data)
+                if new is not None:
+                    changed[name] = new
+                    av_changed.append(name)
+    n_av = len(av_changed)
+    if av_changed:
+        _warn(f"動画・音声の埋め込み情報（曲名・作成者・コメント等のタグ。{n_av}件）を取り除きました")
     if changed:
         with zipfile.ZipFile(path) as z:
             items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for info, data in items:
                 z.writestr(info, data)
-        _warn(f"貼り付けた写真・画像の埋め込み情報（撮影日時・位置情報・撮影者等。{len(changed)}件）を取り除きました")
+    if len(changed) > n_av:
+        _warn(f"貼り付けた写真・画像の埋め込み情報（撮影日時・位置情報・撮影者等。{len(changed) - n_av}件）を取り除きました")
     return len(changed)
 
 
@@ -2230,7 +2322,31 @@ def _audit_ooxml_parts(source, literals: list[str], gen_pats: list[re.Pattern]) 
     left = _ooxml_images_with_metadata(source)
     if left:
         flagged.append({"location": "画像の埋め込み情報", "hits": left})
+    for name, hits in _ooxml_av_hits(source, literals):
+        flagged.append({"location": f"動画・音声の中身({name})", "hits": hits})
     return flagged
+
+
+def _ooxml_av_hits(source, literals: list[str]) -> list[tuple[str, list[str]]]:
+    import zipfile
+    if hasattr(source, "seek"):
+        source.seek(0)
+    found = []
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if "/embeddings/" in name.lower() or _is_ooxml_text_part(name):
+                    continue
+                data = z.read(name)
+                if _is_av_data(data) or name.lower().endswith(_PPTX_AV_SUFFIXES):
+                    hits = _av_text_hits(data, literals)
+                    if _strip_av_metadata(data) is not None:
+                        hits = hits or ["埋め込み情報（タグ）"]
+                    if hits:
+                        found.append((name, hits))
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return found
 
 
 def _ooxml_images_with_metadata(source) -> list[str]:
