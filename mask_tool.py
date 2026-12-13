@@ -2002,7 +2002,7 @@ def _pct_decodings(token: str) -> list[tuple[str, str]]:
     return out
 
 
-def _mask_pct_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+def _mask_pct_encoded(text: str, rules: list[MaskRule], depth: int = 0) -> tuple[str, int]:
     """URLの中で %E7%91%9E… とエンコードされた値を、元の文字に戻して照合し、一致したら
     置き換えた結果をエンコードし直して入れる（SharePoint・Teams のリンクはフォルダー名をこの形で持つ）"""
     if "%" not in text:
@@ -2015,6 +2015,8 @@ def _mask_pct_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
         token = m.group(0)
         for plain, enc in _pct_decodings(token):
             new, n = apply_rules(plain, rules)
+            if not n and depth < 3 and "%" in plain:  # 二重に変換したもの（%25E9%2588…。117周目）
+                new, n = _mask_pct_encoded(plain, rules, depth + 1)
             if not n:
                 continue
             total += n
@@ -2788,7 +2790,8 @@ def _unescape_text_for(text: str, suffix: str) -> str:
 
 
 # \u9234（JSON・JavaScript）、&#37428; / &#x9234;（HTML・XML）、\9234 （CSS の content 等。後ろの空白1つまで）
-_ANY_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|&#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));|\\([0-9a-fA-F]{4,6}) ?")
+# 二重に書いたもの（JSON の中の JSON の \\u9234・&amp;#37428;）も1つとして戻す（117周目）
+_ANY_ESCAPE = re.compile(r"\\+u([0-9a-fA-F]{4})|&(?:amp;)*#(?:([0-9]{1,7})|[xX]([0-9a-fA-F]{1,6}));|\\+([0-9a-fA-F]{4,6}) ?")
 
 
 def _escaped_char_map(text: str):
@@ -3229,9 +3232,9 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     new_text, count = apply_rules(text, rules)
     new_text, n = _mask_pct_encoded(new_text, rules)
     count += n
-    if suffix != ".json":  # HTML の中のスクリプト・スタイルの \u9234 / \9234 も
-        new_text, n = _mask_escaped_values(new_text, rules)
-        count += n
+    # HTML の中のスクリプト・スタイルの \u9234 / \9234、JSON の中に文字列として入れた JSON の \\u9234（117周目）も
+    new_text, n = _mask_escaped_values(new_text, rules)
+    count += n
     new_text, n = _mask_encoded_words(new_text, rules)  # メールの件名の形・Base64 の語
     count += n
     if suffix in _COL_SEPS:  # 列に分けて入れた値（姓,名 / Markdown の表）
@@ -3759,17 +3762,21 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
     """1つの文字列に対する残存検出の内訳を返す（監査の共通処理）"""
     stream = _norm_str(raw_val)
     if "%" in raw_val:  # URLの中でエンコードされた値（%E7%91%9E…・Shift_JIS の %90%A3…）も見る
-        for m in _PCT_TOKEN.finditer(raw_val):
-            for plain, _enc in _pct_decodings(m.group(0)):
-                stream += "\n" + _norm_str(plain)
         from urllib.parse import unquote
-        plain = unquote(raw_val)
-        if plain != raw_val:
+        layer = raw_val
+        for _ in range(3):  # 二重・三重に変換したもの（%25E9…）も戻す
+            for m in _PCT_TOKEN.finditer(layer):
+                for plain, _enc in _pct_decodings(m.group(0)):
+                    stream += "\n" + _norm_str(plain)
+            plain = unquote(layer)
+            if plain == layer:
+                break
             stream += "\n" + _norm_str(plain)
+            layer = plain
     # メールの件名の形（=?…?=）・Base64 の語・バイトや文字の番号を並べて書いた値（\xe9\x88…・16進ダンプ等）
     for plain in _encoded_plains(raw_val):
         stream += "\n" + _norm_str(plain)
-    if "\\" in raw_val or "&#" in raw_val:  # 文字として書いた \u9234・&#37428;・\9234（CSS）
+    if "\\" in raw_val or "&#" in raw_val or ";#" in raw_val:  # 文字として書いた \u9234・&#37428;・\9234（CSS）
         dec = _decode_text_escapes(raw_val)
         if dec != raw_val:
             stream += "\n" + _norm_str(dec)

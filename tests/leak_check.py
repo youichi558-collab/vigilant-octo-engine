@@ -38,9 +38,17 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
             raw = unquote_to_bytes(m.group(0))
             for enc in ("cp932", "euc_jp"):
                 stream += "\n" + _norm(raw.decode(enc, "ignore"))
-    if "&#" in text or "\\u" in text:  # 文字参照・\uXXXX で書かれた値（Markdown は文字参照を文字で表示する）
-        dec = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), html.unescape(text))
-        stream += "\n" + _norm(dec)
+    if "&#" in text or "\\u" in text or ";#" in text:  # 文字参照・\uXXXX（Markdown は文字参照を文字で表示する）
+        dec = text
+        for _ in range(3):  # 二重に書いたもの（&amp;#37428;・JSON の中の JSON の \\u9234）も
+            dec = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), html.unescape(dec))
+            stream += "\n" + _norm(dec)
+    if "%25" in text:  # 二重に %XX にしたもの（%25E9%2588…）
+        from urllib.parse import unquote
+        dec = text
+        for _ in range(3):
+            dec = unquote(dec)
+            stream += "\n" + _norm(dec)
     # Base64 の語・メールの件名の形（=?UTF-8?B?…?=）で書いた値
     import base64
     import quopri
