@@ -2053,6 +2053,31 @@ def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
                 annot.update()
             except Exception as e:
                 _warn(f"注釈の表示を更新できませんでした (p.{page.number + 1}): {e}")
+    # 見た目（外観ストリーム）だけに文字を持つ注釈（スタンプ・作り直せない注釈等）。
+    # 本文欄が空でも絵の中に値が描かれていることがある。作り直しても残るものは注釈ごと取り除く
+    import fitz
+    dropped = 0
+    for annot in list(page.annots() or []):
+        if annot.type[0] in (fitz.PDF_ANNOT_WIDGET, fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_REDACT):
+            continue
+        try:
+            shown = annot.get_text()
+        except Exception:  # noqa: BLE001
+            continue
+        if not shown or not apply_rules(shown, rules)[1]:
+            continue
+        try:
+            annot.update()
+            shown = annot.get_text()
+        except Exception:  # noqa: BLE001
+            pass
+        if shown and apply_rules(shown, rules)[1]:
+            page.delete_annot(annot)
+            dropped += 1
+            total += 1
+    if dropped:
+        _warn(f"見た目にマスク対象の値が描かれた注釈（スタンプ等 {dropped}件、p.{page.number + 1}）を"
+              "取り除きました（見た目だけを書き換えられないため）")
     return total
 
 
