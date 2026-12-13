@@ -4234,6 +4234,41 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule], preserve_space: b
     return total
 
 
+# 段落と段落の間に置かれても、文字の並びを切らない要素（しおり・コメントの範囲・校正の印 等）
+_PARA_GAP_TAGS = {"bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart", "commentRangeEnd",
+                  "permStart", "permEnd", "moveFromRangeStart", "moveFromRangeEnd",
+                  "moveToRangeStart", "moveToRangeEnd"}
+
+
+def _replace_across_paragraphs(root, p_tag: str, nodes_of, rules: list[MaskRule],
+                               preserve_space: bool = True) -> int:
+    """Enter で2つの段落に分けた値（「株式会社瑞穂野」「ケミカル 御中」）を置き換える。
+
+    同じ入れ物（本文・表のセル・図形・ヘッダー）の中で続く2つの段落の文字をつないで、値そのものの
+    ルールだけを照合する（形式のルールは段落をまたぐと別の値どうしがつながって誤検出になる）。
+    段落ごとの置き換えを先に済ませておくので、ここで一致するのは段落の境目をまたぐものだけ"""
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    total = 0
+    for parent in {p.getparent() for p in root.iter(p_tag)}:
+        if parent is None:
+            continue
+        prev = None
+        for child in parent:
+            if not isinstance(child.tag, str):
+                continue
+            if child.tag == p_tag:
+                if prev is not None:
+                    a, b = nodes_of(prev), nodes_of(child)
+                    if a and b:
+                        total += _replace_in_text_nodes(a + b, literal_rules, preserve_space)
+                prev = child
+            elif _local_name(child.tag) not in _PARA_GAP_TAGS:
+                prev = None
+    return total
+
+
 # ---- 校閲コメント・脚注・作成者名（ZIP内のパートを直接扱う） ----
 # コメント・脚注・文末脚注は本文とは別のパートにあり、python-docx の本文・表・ヘッダーの
 # どこにも現れない。python-docx の doc.comments はコメントの無い文書にも空のパートを
@@ -4322,6 +4357,7 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
                 nodes = _paragraph_text_nodes(p)
                 if nodes:
                     n += _replace_in_text_nodes(nodes, rules)
+            n += _replace_across_paragraphs(root, f"{{{_W_NS}}}p", _paragraph_text_nodes, rules)
             for el in root.iter():
                 for key, val in list(el.attrib.items()):
                     if _local_name(key) in _DOCX_PERSON_ATTRS and val:
@@ -5487,6 +5523,43 @@ def _warn_dropped_ooxml_parts(input_path: Path, output_path: Path) -> None:
               "必要なら元のファイルで確認してください）: " + "、".join(dict.fromkeys(lost)))
 
 
+def _mask_split_over_cells(ws, rules: list[MaskRule]) -> int:
+    """隣り合う2つのセル（右・下）に分けて入れた値を置き換える。値そのもののルールだけを、
+    2つのセルの文字をつないで照合する（セルごとの置き換えは済んでいるので、ここで一致するのは
+    境目をまたぐものだけ）。先のセルにラベルを入れ、後のセルからは値の残りを除く"""
+    from types import SimpleNamespace
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    texts = {}
+    for row in ws.iter_rows():
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value and not _is_formula_cell(cell):
+                texts[(cell.row, cell.column)] = cell
+    # 大きな表でも速いように、全部のルールを1つにまとめた式で境目をまたぐ一致があるかを先に見る
+    try:
+        any_pat = re.compile("|".join(f"(?:{r.pattern.pattern})" for r in literal_rules))
+    except re.error:
+        any_pat = None
+    total = 0
+    for (r, c) in sorted(texts):
+        for nr, nc in ((r, c + 1), (r + 1, c)):
+            a, b = texts.get((r, c)), texts.get((nr, nc))
+            if a is None or b is None or not a.value or not b.value:
+                continue
+            if any_pat is not None:
+                joined, cut = a.value + b.value, len(a.value)
+                if not any(m.start() < cut < m.end() for m in any_pat.finditer(joined)):
+                    continue
+            nodes = [SimpleNamespace(text=a.value), SimpleNamespace(text=b.value)]
+            n = _replace_in_text_nodes(nodes, literal_rules, preserve_space=False)
+            if n:
+                a.value = nodes[0].text or None
+                b.value = nodes[1].text or None
+                total += n
+    return total
+
+
 def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     try:
@@ -5527,6 +5600,9 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                     if n:
                         comment.text = new_text
                         total += n
+
+        # 姓と名を別の列に入れた表・長い名前を下のセルに続けた表（「鈴木」「一郎」）
+        total += _mask_split_over_cells(ws, rules)
 
         # 印刷ヘッダー/フッター（画面のセルには出ないが文字列として保存される）
         for group_name in _HF_GROUPS:
@@ -5825,6 +5901,8 @@ def _mask_drawingml_paragraphs(path: Path, prefix: str, rules: list[MaskRule]) -
                     nodes = _drawingml_paragraph_nodes(p)
                     if nodes:
                         n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
+                n += _replace_across_paragraphs(root, marker.decode(), _drawingml_paragraph_nodes, rules,
+                                                preserve_space=False)
                 if n:
                     data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
                     total += n
@@ -5860,6 +5938,8 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
             nodes = _drawingml_paragraph_nodes(p)
             if nodes:
                 n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
+        n += _replace_across_paragraphs(root, f"{{{_A_NS}}}p", _drawingml_paragraph_nodes, rules,
+                                        preserve_space=False)
         if n:
             parts[name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             total += n
