@@ -94,4 +94,4 @@ def test_process_file_returns_warnings(tmp_path, rules, secrets, secret_map):
     assert any("添付ファイル" in w for w in warnings)
     # 次のファイルの処理に前の警告が持ち越されない
     src2 = make_pdf(tmp_path / "in2.pdf", secret_map)
-    assert process_file(src2, tmp_path / "out2.pdf", rules) == []
+    assert not any("添付ファイル" in w for w in process_file(src2, tmp_path / "out2.pdf", rules))

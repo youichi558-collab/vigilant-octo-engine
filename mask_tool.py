@@ -3450,6 +3450,82 @@ def as_modern(filename: str, raw: bytes) -> tuple[str, bytes]:
     return str(Path(filename).with_suffix(LEGACY_TO_MODERN[suffix])), data
 
 
+# ---------- 作成者名 ----------
+# Office の作成者・最終更新者・コメント/変更履歴の作成者、PDF の作成者・注釈の作成者には
+# Windows のユーザー名やローマ字の氏名（suzuki.ichiro / Ichiro Suzuki）が自動で入る。
+# 自動検出の候補に出ないため、値として入力しない限り残っていた。作成者欄から名前を集め、
+# ファイル全体で消す（Excel のメモ本文の先頭「Ichiro Suzuki:」等も消える）。
+_GENERIC_AUTHORS = {"user", "users", "admin", "administrator", "owner", "author", "unknown", "guest",
+                    "windows user", "microsoft office user", "office user", "作成者", "ユーザー", "pc",
+                    "windows ユーザー"}
+_AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|displayName)="([^"]+)"')
+_AUTHOR_NAME_ATTR = re.compile(r'<(?:\w+:)?(?:cmAuthor|author|person)\b[^>]*?\sname="([^"]+)"')
+_AUTHOR_ELEM = re.compile(r"<(?:\w+:)?(?:creator|lastModifiedBy|author)(?:\s[^>]*)?(?<!/)>([^<]+)</")
+_USER_ID_ATTR = re.compile(r'\s(?:\w+:)?userId="([^"]+)"')
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _usable_author(name: str) -> str | None:
+    name = name.strip()
+    if len(name) < 2 or name.isdigit() or name.casefold() in _GENERIC_AUTHORS:
+        return None
+    return name
+
+
+def _collect_author_names(path: Path) -> list[str]:
+    """作成者欄（文書情報・コメント・変更履歴・注釈）に入っている名前を集める"""
+    import html as _html
+    import zipfile
+    names: set[str] = set()
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".pdf":
+            import fitz
+            doc = fitz.open(str(path))
+            names.add(doc.metadata.get("author") or "")
+            xmp = doc.get_xml_metadata() or ""
+            for block in re.findall(r"<dc:creator>(.*?)</dc:creator>", xmp, re.S):
+                names.update(_html.unescape(t) for t in re.findall(r"<rdf:li[^>]*>([^<]*)</rdf:li>", block))
+            for page in doc:
+                for annot in page.annots() or []:
+                    names.add(annot.info.get("title") or "")
+            doc.close()
+        else:
+            with zipfile.ZipFile(path) as z:
+                for name in z.namelist():
+                    if not name.endswith(".xml"):
+                        continue
+                    xml = z.read(name).decode("utf-8", "ignore")
+                    if name == "docProps/core.xml" or "author" in xml or "displayName" in xml:
+                        for pat in (_AUTHOR_ATTR, _AUTHOR_NAME_ATTR, _AUTHOR_ELEM):
+                            names.update(_html.unescape(m) for m in pat.findall(xml))
+                    for uid in _USER_ID_ATTR.findall(xml):
+                        names.update(_EMAIL.findall(_html.unescape(uid)))
+    except Exception:  # noqa: BLE001 読めない場合は各形式の処理側でエラー・警告になる
+        return []
+    return sorted({n for n in (_usable_author(x) for x in names) if n}, key=len, reverse=True)
+
+
+def _clear_pdf_creator_fields(path: Path):
+    """PDFの作成アプリ欄（「Microsoft Word - ○○様_仕様書.docx」と元のファイル名が入る）と
+    XMP（文書情報の写し。作成者・作成アプリを別に持つ）を取り除く"""
+    import fitz
+    doc = fitz.open(str(path))
+    md = dict(doc.metadata or {})
+    if not (md.get("creator") or doc.get_xml_metadata()):
+        doc.close()
+        return
+    md["creator"] = ""
+    doc.set_metadata({k: v for k, v in md.items() if k in (
+        "author", "producer", "creator", "title", "format", "encryption", "creationDate",
+        "modDate", "subject", "keywords", "trapped")} | {"creator": ""})
+    doc.del_xml_metadata()
+    tmp = path.with_suffix(".tmp.pdf")
+    doc.save(str(tmp), garbage=3, deflate=True)
+    doc.close()
+    tmp.replace(path)
+
+
 def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None) -> list[str]:
     """1ファイルをマスクする。戻り値は処理中の警告（マスクできなかった箇所等）。
     非対応形式は UnsupportedFormatError（コピーもしない）。"""
@@ -3461,8 +3537,17 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     if suffix in LEGACY_TO_MODERN:
         return _process_legacy(input_path, output_path, rules, image_parts)
     _reset_warnings()
+    if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
+        authors = _collect_author_names(input_path)
+        if authors:
+            rules = list(rules) + _literal_rules(authors, "《作成者》")
+            if suffix == ".pdf":
+                line_texts = list(line_texts or []) + [a for a in authors if a not in (line_texts or [])]
+            _warn(f"作成者・更新者・コメントの作成者に入っていた名前（{len(authors)}件）を、"
+                  "ファイル全体で《作成者》に置き換えました")
     if suffix == ".pdf":
         count = mask_pdf(input_path, output_path, rules, image_xrefs, regions, line_texts, generalize)
+        _clear_pdf_creator_fields(output_path)
         print(f"  [PDF ]  {count:4d}箇所 黒塗り  → {output_path.name}")
     elif suffix == ".docx":
         count = mask_docx(input_path, output_path, rules, image_parts)

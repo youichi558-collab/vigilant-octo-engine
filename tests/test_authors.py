@@ -1,0 +1,101 @@
+"""作成者名（14周目）。
+
+Office の作成者・最終更新者・コメントや変更履歴の作成者、PDF の作成者には Windows のユーザー名や
+ローマ字の氏名（suzuki.ichiro / Ichiro Suzuki）が自動で入る。自動検出の候補に出ず、値として
+入力しない限り残っていた。作成者欄から名前を集め、ファイル全体で消す。
+"""
+import base64
+import io
+import json
+
+import fitz
+import pytest
+from docx import Document
+from openpyxl import Workbook
+from openpyxl.comments import Comment
+
+from builders import rewrite_zip
+from leak_check import ooxml_leaks, pdf_leaks
+from mask_tool import process_file
+
+NAMES = ["suzuki.ichiro", "Ichiro Suzuki"]
+
+
+def _rules(values=("本文に無い値",)):
+    from app import build_literal_rules
+    return build_literal_rules([(v, "《マスク》") for v in values])
+
+
+def test_docx_authors(tmp_path):
+    doc = Document()
+    doc.add_paragraph("本文です。user 向けの説明。")
+    doc.core_properties.author = NAMES[0]
+    doc.core_properties.last_modified_by = NAMES[1]
+    src = tmp_path / "in.docx"
+    doc.save(src)
+    # 変更履歴の作成者
+    rewrite_zip(src, {"word/document.xml": lambda x: x.replace(
+        "<w:body>", f'<w:body><w:p><w:ins w:id="9" w:author="{NAMES[1]}" w:date="2026-01-01T00:00:00Z">'
+                    '<w:r><w:t>追記</w:t></w:r></w:ins></w:p>', 1)})
+    assert ooxml_leaks(src, NAMES)
+    out = tmp_path / "out.docx"
+    warnings = process_file(src, out, _rules())
+    assert ooxml_leaks(out, NAMES) == {}
+    assert "user 向けの説明" in Document(str(out)).paragraphs[-1].text or any(
+        "user 向けの説明" in p.text for p in Document(str(out)).paragraphs), "関係ない単語まで消した"
+    assert any("作成者" in w for w in warnings), warnings
+
+
+def test_xlsx_comment_author_and_prefix(tmp_path):
+    """Excel のメモは本文の先頭に「作成者名:」が入る"""
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = "台帳"
+    ws["A1"].comment = Comment(f"{NAMES[1]}:\n確認済み", NAMES[1])
+    wb.properties.creator = NAMES[0]
+    src = tmp_path / "in.xlsx"
+    wb.save(src)
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, _rules())
+    assert ooxml_leaks(out, NAMES) == {}
+
+
+def test_generic_author_names_not_spread(tmp_path):
+    """「User」「Administrator」等の既定値は名前ではないので、本文の単語は消さない"""
+    doc = Document()
+    doc.add_paragraph("User manual for Administrator")
+    doc.core_properties.author = "User"
+    doc.core_properties.last_modified_by = "Administrator"
+    src = tmp_path / "in.docx"
+    doc.save(src)
+    out = tmp_path / "out.docx"
+    process_file(src, out, _rules())
+    assert Document(str(out)).paragraphs[0].text == "User manual for Administrator"
+
+
+def test_pdf_author_and_creator(tmp_path):
+    doc = fitz.open()
+    doc.new_page().insert_text((50, 50), "Checked by Ichiro Suzuki")
+    doc.set_metadata({"author": NAMES[0], "creator": "Microsoft Word - 瑞穂野ケミカル様_仕様書.docx",
+                      "title": "仕様書"})
+    src = tmp_path / "in.pdf"
+    doc.save(src)
+    out = tmp_path / "out.pdf"
+    warnings = process_file(src, out, _rules())
+    assert pdf_leaks(out, NAMES[:1] + ["瑞穂野ケミカル様"]) == {}
+    assert any("作成者" in w for w in warnings), warnings
+
+
+def test_screen_flow_removes_authors(tmp_path):
+    from app import app
+    doc = Document()
+    doc.add_paragraph("本文")
+    doc.core_properties.author = NAMES[0]
+    src = tmp_path / "in.docx"
+    doc.save(src)
+    r = app.test_client().post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"),
+                                                 "val_0": "本文"}, content_type="multipart/form-data")
+    assert r.status_code == 200
+    assert ooxml_leaks(r.data, NAMES) == {}
+    audit = json.loads(base64.b64decode(r.headers["X-Mask-Audit"]).decode())
+    assert audit == []
