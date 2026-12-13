@@ -5739,6 +5739,9 @@ def _iter_xlsx_all_texts(source):
                         val = cell.value
                         if isinstance(val, str) and val.strip():
                             yield ws.title, cell.coordinate, val, False
+                        elif _xlsx_number_text(val):  # 数値のセル（表示形式を付けた表示も）
+                            shown = _xlsx_display_number(val, cell.number_format)
+                            yield ws.title, cell.coordinate, _xlsx_number_text(val) + (f"\n{shown}" if shown else ""), False
                     # セルのメモ（コメント）。セル値とは別に保持されるため
                     # セルだけ見ていると氏名が残る。
                     comment = getattr(cell, "comment", None)
@@ -5948,6 +5951,65 @@ def _fix_masked_defined_names(path: Path) -> int:
     return len(rename)
 
 
+def _xlsx_display_number(val, fmt) -> str:
+    """表示形式で区切りや文字を付けた整数の表示（郵便番号 000-0000・電話番号・"No."0 等）。
+    小数・日付・パーセント・桁区切り等の形式は扱わない（空を返す）"""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not isinstance(fmt, str):
+        return ""
+    if isinstance(val, float):
+        if not val.is_integer() or abs(val) >= 1e16:
+            return ""
+        val = int(val)
+    if val < 0 or fmt in ("General", "@", "0") or "0" not in fmt and "#" not in fmt:
+        return ""
+    sec = fmt.split(";")[0]
+    tokens, i = [], 0
+    while i < len(sec):
+        c = sec[i]
+        if c == '"':
+            j = sec.find('"', i + 1)
+            if j < 0:
+                return ""
+            tokens.append(("lit", sec[i + 1:j]))
+            i = j + 1
+        elif c == "\\" and i + 1 < len(sec):
+            tokens.append(("lit", sec[i + 1]))
+            i += 2
+        elif c == "[":
+            j = sec.find("]", i)
+            if j < 0:
+                return ""
+            i = j + 1  # 色・条件（[Red] 等）
+        elif c in "0#":
+            tokens.append(("d", c))
+            i += 1
+        elif c in ".,%Ee?/" or c.lower() in "ymdhsa":
+            return ""  # 小数・桁区切り・日付等は扱わない
+        elif c in "_*":
+            i += 2  # 幅合わせ・繰り返し
+        else:
+            tokens.append(("lit", c))
+            i += 1
+    places = sum(1 for t in tokens if t[0] == "d")
+    digits = str(val)
+    if not places:
+        return ""
+    extra = digits[:-places] if len(digits) > places else ""
+    digits = digits[-places:].rjust(places, " ")
+    out, k, first = [], 0, True
+    for kind, v in tokens:
+        if kind == "lit":
+            out.append(v)
+            continue
+        d = digits[k]
+        k += 1
+        if first:
+            out.append(extra)
+            first = False
+        out.append("0" if d == " " and v == "0" else ("" if d == " " else d))
+    return "".join(out)
+
+
 def _xlsx_number_text(val) -> str:
     """数値のセルを、表示に近い文字（4500012345.0 → 4500012345）にする。数値でなければ空"""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -6094,8 +6156,14 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                         # 発注番号・製造番号を数値として入れたセル。一致したら文字列のセルにする
                         # （数値の欄に《マスク》を書くと Excel が開けなくなる）
                         new_val, n = apply_rules(_xlsx_number_text(val), rules)
+                        # 表示形式で区切りを付けた数値（郵便番号 000-0000・電話番号）は、表示の形でも照合する
+                        shown = _xlsx_display_number(val, cell.number_format)
+                        if not n and shown:
+                            new_val, n = apply_rules(shown, rules)
                         if n:
                             cell.value = new_val
+                            if shown:
+                                cell.number_format = "General"
                             total += n
 
                 # セルのメモ（コメント）はセル値とは別に保存されるため個別に処理する
