@@ -130,7 +130,11 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                            else "utf-16-le" if data[1:2] == b"\0" else "utf-16-be")
                     xml = data.decode(enc, "replace")
                 else:
-                    xml = data.decode("utf-8", "replace")
+                    decl = re.match(rb'<\?xml[^>]*?encoding\s*=\s*["\']([A-Za-z0-9_.\-]+)', data[:200])
+                    try:
+                        xml = data.decode(decl.group(1).decode() if decl else "utf-8")
+                    except (LookupError, UnicodeDecodeError):
+                        xml = data.decode("utf-8", "replace")
                 text = html.unescape(_TAG.sub("", xml))
                 # ふりがな（Wordのルビ w:rt、Excelの読み rPh）は文字の間に挟まるので、
                 # 除いた形でも見る（「鈴木」+「すずき」+「一郎」でも「鈴木一郎」と分かる）

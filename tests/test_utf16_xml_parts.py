@@ -42,3 +42,17 @@ def test_utf16_xml_part_paths_removed(tmp_path):
         z.writestr("customXml/item7.xml", text.encode("utf-16"))
     process_file(src, out, RULES)
     assert not ooxml_leaks(out, ["suzuki.ichiro"])
+
+
+@pytest.mark.parametrize("enc", ["Shift_JIS", "EUC-JP"])
+def test_declared_encoding_xml_part_masked(tmp_path, enc):
+    """宣言で別の文字コードを指定した XML の部品（98周目）"""
+    src, out = tmp_path / "in.pptx", tmp_path / "out.pptx"
+    make_pptx(src, SECRETS)
+    text = f'<?xml version="1.0" encoding="{enc}"?><root a="{VALUE}"><n>{VALUE}</n></root>'
+    with zipfile.ZipFile(src, "a") as z:
+        z.writestr("customXml/item7.xml", text.encode("cp932" if enc == "Shift_JIS" else "euc_jp"))
+    assert ooxml_leaks(src, [VALUE]) and audit_file(src.name, src.read_bytes(), [VALUE])
+    process_file(src, out, RULES)
+    assert not ooxml_leaks(out, [VALUE])
+    assert not audit_file(out.name, out.read_bytes(), [VALUE])

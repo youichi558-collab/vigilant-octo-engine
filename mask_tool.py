@@ -1725,7 +1725,7 @@ def _strip_local_paths(path: Path) -> int:
                     return tag[:tm.start(1)] + base + tag[tm.end(1):]
                 new = _EXTERNAL_REL.sub(fix, new)
             if new != xml:
-                changed[name] = xml_bom + new.encode(xml_enc)
+                changed[name] = xml_bom + new.encode(xml_enc, "xmlcharrefreplace")
     if changed:
         with zipfile.ZipFile(path) as z:
             items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
@@ -2022,7 +2022,17 @@ def _decode_xml_part(data: bytes) -> tuple[str, str, bytes] | None:
     elif len(data) > 1 and data[1] == 0 and data[:1] == b"<":
         enc = "utf-16-le"
     else:
-        enc = "utf-8"
+        # 宣言の文字コード（encoding="Shift_JIS" 等）。無ければ UTF-8
+        m = re.match(rb'<\?xml[^>]*?encoding\s*=\s*["\']([A-Za-z0-9_.\-]+)["\']', data[:200])
+        enc = m.group(1).decode("ascii").lower() if m else "utf-8"
+        try:
+            "".encode(enc)
+        except LookupError:
+            enc = "utf-8"
+        if enc in ("shift_jis", "shift-jis", "sjis", "x-sjis", "windows-31j", "ms932"):
+            enc = "cp932"
+        if enc.startswith("utf-16"):
+            enc = "utf-8"  # BOM も 0 の並びも無いのに UTF-16 と宣言している（実際は UTF-8 で書かれている）
     try:
         return data.decode(enc), enc, b""
     except UnicodeDecodeError:
@@ -2065,7 +2075,7 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             new_xml, n4 = _mask_xml_encoded_words(new_xml, literal_rules)
             n += n4
             if n:
-                data = xml_bom + new_xml.encode(xml_enc)
+                data = xml_bom + new_xml.encode(xml_enc, "xmlcharrefreplace")
                 total += n
         new_items.append((info, data))
     if _XML_B64_DROPPED[0]:
