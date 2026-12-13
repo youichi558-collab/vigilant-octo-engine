@@ -182,3 +182,35 @@ def test_docx_mail_merge_source_path_removed(tmp_path, rules, secret_map):
         assert s not in xml, s
     assert "list.xlsx" in xml and "Sheet1$" in xml, "ファイル名・シート名は残す"
     assert any("フォルダー" in w for w in warnings), warnings
+
+
+# ---------- 37周目: 文書プロパティの「ハイパーリンクの基点」と「管理者」 ----------
+# ファイル→情報→プロパティの詳細で入れる「ハイパーリンクの基点」（docProps/app.xml の HyperlinkBase）は
+# フォルダーのフルパス、「管理者」（Manager）は人の名前で、どちらも残っていた（Excel は保存し直すときに落ちる）
+
+@pytest.mark.parametrize("kind", ["docx", "pptx", "xlsx"])
+def test_hyperlink_base_and_manager_removed(tmp_path, rules, secret_map, kind):
+    import re
+    import zipfile
+    src = tmp_path / f"in.{kind}"
+    {"docx": make_docx, "xlsx": make_xlsx, "pptx": make_pptx}[kind](src, secret_map)
+
+    def ed(x):
+        x = re.sub(r"<(HyperlinkBase|Manager)>.*?</\1>|<(HyperlinkBase|Manager)/>", "", x)
+        return x.replace("</Properties>", r"<HyperlinkBase>\\fileserver\share\Yamada_case\</HyperlinkBase>"
+                                          "<Manager>Hanako Sato</Manager></Properties>")
+    rewrite_zip(src, {"docProps/app.xml": ed})
+    out = tmp_path / f"out.{kind}"
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, ["fileserver", "Yamada_case", "Hanako Sato"]) == {}
+    assert ooxml_leaks(out, list(secret_map.values())) == {}
+
+
+def test_web_hyperlink_base_kept(tmp_path, rules, secret_map):
+    import zipfile
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, {"docProps/app.xml": lambda x: x.replace(
+        "</Properties>", "<HyperlinkBase>https://example.com/docs/</HyperlinkBase></Properties>")})
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    assert "https://example.com/docs/" in zipfile.ZipFile(out).read("docProps/app.xml").decode()

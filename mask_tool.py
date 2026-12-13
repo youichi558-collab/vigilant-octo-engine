@@ -702,6 +702,16 @@ def _strip_local_paths(path: Path) -> int:
                     if n:
                         new = new[:block.start()] + fixed + new[block.end():]
                         count += n
+            if name == "docProps/app.xml" and "HyperlinkBase" in new:
+                # 「ハイパーリンクの基点」（プロパティの詳細）。手元・共有フォルダーの場所なら取り除く
+                def drop_base(m):
+                    nonlocal count
+                    import html as _h
+                    if _LOCAL_ABS.match(_h.unescape(m.group(1)).strip()):
+                        count += 1
+                        return ""
+                    return m.group(0)
+                new = re.sub(r"<HyperlinkBase>([^<]*)</HyperlinkBase>", drop_base, new)
             if name.endswith(".xml") and "absPath" in new:
                 new, n1 = _ABS_PATH_BLOCK.subn("", new)
                 new, n2 = _ABS_PATH_ELEM.subn("", new)
@@ -4694,6 +4704,9 @@ def _collect_author_names(path: Path) -> list[str]:
                             names.update(_html.unescape(m) for m in pat.findall(xml))
                     for uid in _USER_ID_ATTR.findall(xml):
                         names.update(_EMAIL.findall(_html.unescape(uid)))
+                    if name == "docProps/app.xml":
+                        # 「管理者」（プロパティの詳細）は人の名前
+                        names.update(_html.unescape(m) for m in re.findall(r"<Manager>([^<]+)</Manager>", xml))
                     if name == "docProps/custom.xml":
                         # Outlook で添付して送ったときに付く、送った人のメールアドレスと表示名
                         for m in _CUSTOM_PERSON_PROP.finditer(xml):
