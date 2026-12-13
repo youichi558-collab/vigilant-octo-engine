@@ -105,3 +105,41 @@ def test_xlsx_value_split_over_adjacent_cells(tmp_path, cells):
     assert w2[cells[0]].value == "《氏名》" and not w2[cells[1]].value, (w2[cells[0]].value, w2[cells[1]].value)
     assert w2["E2"].value == "一郎" and w2["A5"].value == "鈴木"
     assert w2["B1"].value == "姓"
+
+
+# Word・PowerPoint の表で、姓と名を別の列に入れたもの・下のセルに続けたもの（62周目）
+@pytest.mark.parametrize("pos", [((1, 0), (1, 1)), ((1, 1), (2, 1))])
+def test_docx_table_adjacent_cells(tmp_path, pos):
+    from docx import Document
+    rules = build_literal_rules([("鈴木一郎", "《氏名》")])
+    d = Document()
+    t = d.add_table(rows=3, cols=3)
+    t.cell(0, 0).text, t.cell(0, 1).text = "姓", "名"
+    t.cell(*pos[0]).text, t.cell(*pos[1]).text = "鈴木", "一郎"
+    src, out = tmp_path / "in.docx", tmp_path / "out.docx"
+    d.save(src)
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, ["鈴木一郎"]) == {}
+    assert audit_file(out.name, out.read_bytes(), ["鈴木一郎"]) == []
+    t2 = Document(out).tables[0]
+    assert t2.cell(*pos[0]).text == "《氏名》" and t2.cell(*pos[1]).text == ""
+    assert t2.cell(0, 0).text == "姓" and t2.cell(0, 1).text == "名"
+
+
+@pytest.mark.parametrize("pos", [((1, 0), (1, 1)), ((1, 1), (2, 1))])
+def test_pptx_table_adjacent_cells(tmp_path, pos):
+    from pptx import Presentation
+    from pptx.util import Inches
+    rules = build_literal_rules([("鈴木一郎", "《氏名》")])
+    pr = Presentation()
+    s = pr.slides.add_slide(pr.slide_layouts[6])
+    t = s.shapes.add_table(3, 3, Inches(1), Inches(1), Inches(6), Inches(2)).table
+    t.cell(0, 0).text, t.cell(0, 1).text = "姓", "名"
+    t.cell(*pos[0]).text, t.cell(*pos[1]).text = "鈴木", "一郎"
+    src, out = tmp_path / "in.pptx", tmp_path / "out.pptx"
+    pr.save(src)
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, ["鈴木一郎"]) == {}
+    t2 = Presentation(out).slides[0].shapes[0].table
+    assert t2.cell(*pos[0]).text == "《氏名》" and t2.cell(*pos[1]).text == ""
+    assert t2.cell(0, 0).text == "姓"

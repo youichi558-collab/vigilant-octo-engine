@@ -4269,6 +4269,63 @@ def _replace_across_paragraphs(root, p_tag: str, nodes_of, rules: list[MaskRule]
     return total
 
 
+def _replace_across_table_cells(root, ns: str, p_path: tuple, nodes_of, rules: list[MaskRule],
+                                preserve_space: bool = True) -> int:
+    """表の隣り合うセル（右・下）に分けて入れた値（姓・名の列の「鈴木」「一郎」）を置き換える。
+    ns は Word（w:）か DrawingML（a:）の名前空間、p_path はセルから段落までの要素名"""
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    tbl, tr, tc = (f"{{{ns}}}{t}" for t in ("tbl", "tr", "tc"))
+
+    def cell_nodes(cell):
+        parents = [cell]
+        for tag in p_path[:-1]:
+            parents = [c for p in parents for c in p if c.tag == f"{{{ns}}}{tag}"]
+        out = []
+        for p in parents:
+            for para in p:
+                if para.tag == f"{{{ns}}}{p_path[-1]}":
+                    out += nodes_of(para)
+        return out
+
+    def span(cell):
+        for el in cell.iter(f"{{{ns}}}gridSpan"):  # Word: w:tcPr/w:gridSpan
+            try:
+                return max(1, int(el.get(f"{{{ns}}}val", "1")))
+            except ValueError:
+                return 1
+        try:
+            return max(1, int(cell.get("gridSpan", "1")))  # DrawingML: a:tc の属性
+        except ValueError:
+            return 1
+
+    total = 0
+    for table in root.iter(tbl):
+        grid = []
+        for row in table:
+            if row.tag != tr:
+                continue
+            cols, x = {}, 0
+            for cell in row:
+                if cell.tag != tc:
+                    continue
+                cols[x] = cell
+                x += span(cell)
+            grid.append(cols)
+        pairs = []
+        for r, cols in enumerate(grid):
+            xs = sorted(cols)
+            pairs += [(cols[a], cols[b]) for a, b in zip(xs, xs[1:])]
+            if r + 1 < len(grid):
+                pairs += [(cols[x], grid[r + 1][x]) for x in xs if x in grid[r + 1]]
+        for a, b in pairs:
+            na, nb = cell_nodes(a), cell_nodes(b)
+            if na and nb:
+                total += _replace_in_text_nodes(na + nb, literal_rules, preserve_space)
+    return total
+
+
 # ---- 校閲コメント・脚注・作成者名（ZIP内のパートを直接扱う） ----
 # コメント・脚注・文末脚注は本文とは別のパートにあり、python-docx の本文・表・ヘッダーの
 # どこにも現れない。python-docx の doc.comments はコメントの無い文書にも空のパートを
@@ -4358,6 +4415,7 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
                 if nodes:
                     n += _replace_in_text_nodes(nodes, rules)
             n += _replace_across_paragraphs(root, f"{{{_W_NS}}}p", _paragraph_text_nodes, rules)
+            n += _replace_across_table_cells(root, _W_NS, ("p",), _paragraph_text_nodes, rules)
             for el in root.iter():
                 for key, val in list(el.attrib.items()):
                     if _local_name(key) in _DOCX_PERSON_ATTRS and val:
@@ -5940,6 +5998,8 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
                 n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
         n += _replace_across_paragraphs(root, f"{{{_A_NS}}}p", _drawingml_paragraph_nodes, rules,
                                         preserve_space=False)
+        n += _replace_across_table_cells(root, _A_NS, ("txBody", "p"), _drawingml_paragraph_nodes, rules,
+                                         preserve_space=False)
         if n:
             parts[name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             total += n
