@@ -1290,9 +1290,14 @@ def _strip_ooxml_image_metadata(path: Path) -> int:
     changed = {}
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
-            if "/media/" in name and name.lower().endswith((".jpg", ".jpeg", ".jpe", ".jfif", ".png",
-                                                             ".tif", ".tiff", ".gif", ".webp")):
-                new = _strip_image_metadata(z.read(name))
+            # 拡張子ではなく中身の形で決める（image1.bin・拡張子なし等の名前でも写真として表示され、
+            # 撮影者名等の埋め込み情報が残っていた）。埋め込みオブジェクトは別に扱う
+            if "/embeddings/" in name.lower() or _is_ooxml_text_part(name):
+                continue
+            data = z.read(name)
+            if data[:2] == b"\xff\xd8" or data[:4] in (b"\x89PNG", b"II*\x00", b"MM\x00*", b"GIF8") \
+                    or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+                new = _strip_image_metadata(data)
                 if new is not None:
                     changed[name] = new
     if changed:
@@ -1677,7 +1682,29 @@ def _audit_ooxml_parts(source, literals: list[str], gen_pats: list[re.Pattern]) 
         hits = _collect_hits(text, literals, gen_pats, None)
         if hits:
             flagged.append({"location": f"内部データ({name})", "hits": sorted(set(hits))})
+    left = _ooxml_images_with_metadata(source)
+    if left:
+        flagged.append({"location": "画像の埋め込み情報", "hits": left})
     return flagged
+
+
+def _ooxml_images_with_metadata(source) -> list[str]:
+    """埋め込み情報（撮影者名等）が残っている画像の部品名（名前の拡張子に関係なく中身で見る）"""
+    import zipfile
+    if hasattr(source, "seek"):
+        source.seek(0)
+    names = []
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if "/embeddings/" in name.lower() or _is_ooxml_text_part(name):
+                    continue
+                data = z.read(name)
+                if data[:1] in (b"\xff", b"\x89", b"I", b"M", b"G", b"R") and _strip_image_metadata(data) is not None:
+                    names.append(name)
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return names
 
 
 # ---- リンク先・フィールドコード・PowerPointのコメント本文 ----
