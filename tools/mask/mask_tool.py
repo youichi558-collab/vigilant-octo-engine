@@ -399,6 +399,129 @@ def _audit_ooxml_parts(source, literals: list[str], gen_pats: list[re.Pattern]) 
     return flagged
 
 
+# ---- リンク先・フィールドコード・PowerPointのコメント本文 ----
+# 最後の全パート掃除は「値そのもの」のルールしか使わない（書式パターンは日付・IDに
+# 誤一致して壊すため）。そのため書式パターン（電話番号・メールアドレス等）は、
+# 場所を知っている所で個別に適用しないと残る。次の3か所は画面に出ないか出にくく、
+# メールアドレス・電話番号が入りやすい:
+#   - 外部リンクの飛び先（.rels の TargetMode="External" の Target。mailto: 等）
+#   - Wordのフィールドコード（w:instrText、w:fldSimple の w:instr。HYPERLINK "mailto:…"）
+#   - PowerPoint の旧形式コメントの本文（p:text）
+
+_OOXML_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_OOXML_P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+
+
+def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
+    """保存済みDOCX/XLSX/PPTXの、リンク先・フィールドコード・コメント本文に全ルールを適用する"""
+    import zipfile
+    from lxml import etree
+    if not rules:
+        return 0
+    try:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, z.read(info.filename)) for info in z.infolist()]
+    except (zipfile.BadZipFile, OSError):
+        return 0
+
+    w, p = _OOXML_W_NS, _OOXML_P_NS
+    total = 0
+    changed = False
+    new_items = []
+    for info, data in items:
+        name = info.filename
+        is_rels = name.endswith(".rels")
+        is_word = name.startswith("word/") and name.endswith(".xml")
+        is_ppt = name.startswith("ppt/") and name.endswith(".xml")
+        if not (is_rels or is_word or is_ppt):
+            new_items.append((info, data))
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            new_items.append((info, data))
+            continue
+        n = 0
+        if is_rels:
+            for rel in root:
+                target = rel.get("Target")
+                if rel.get("TargetMode") == "External" and target:
+                    new, k = apply_rules(target, rules)
+                    if k:
+                        rel.set("Target", new)
+                        n += k
+        if is_word:
+            # フィールドコードは複数のrunに分かれていることが多いので、段落ごとにまとめて扱う
+            for para in root.iter(f"{{{w}}}p"):
+                nodes = list(para.iter(f"{{{w}}}instrText"))
+                if nodes:
+                    n += _replace_in_text_nodes(nodes, rules)
+            for el in root.iter(f"{{{w}}}fldSimple"):
+                instr = el.get(f"{{{w}}}instr")
+                if instr:
+                    new, k = apply_rules(instr, rules)
+                    if k:
+                        el.set(f"{{{w}}}instr", new)
+                        n += k
+        if is_ppt:
+            for el in root.iter(f"{{{p}}}text"):
+                if el.text:
+                    new, k = apply_rules(el.text, rules)
+                    if k:
+                        el.text = new
+                        n += k
+        if n:
+            data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            total += n
+            changed = True
+        new_items.append((info, data))
+
+    if changed:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in new_items:
+                z.writestr(info, data)
+    return total
+
+
+def _iter_ooxml_link_texts(source):
+    """外部リンクの飛び先とWordのフィールドコードを (場所の説明, 文字列) で列挙する（検査・候補検出用）。
+    PowerPointのコメント本文は _iter_pptx_texts が列挙する"""
+    import zipfile
+    from lxml import etree
+    if hasattr(source, "seek"):
+        source.seek(0)
+    w = _OOXML_W_NS
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                is_rels = name.endswith(".rels")
+                is_word = name.startswith("word/") and name.endswith(".xml")
+                if not (is_rels or is_word):
+                    continue
+                try:
+                    root = etree.fromstring(z.read(name))
+                except etree.XMLSyntaxError:
+                    continue
+                if is_rels:
+                    owner = name.replace("_rels/", "").removesuffix(".rels") or "(パッケージ)"
+                    for rel in root:
+                        target = rel.get("Target")
+                        if rel.get("TargetMode") == "External" and target:
+                            yield f"リンク先({owner})", target
+                    continue
+                part = name.rsplit("/", 1)[-1]
+                for para in root.iter(f"{{{w}}}p"):
+                    text = "".join(t.text or "" for t in para.iter(f"{{{w}}}instrText"))
+                    if text.strip():
+                        yield f"フィールドコード({part})", text
+                for el in root.iter(f"{{{w}}}fldSimple"):
+                    instr = el.get(f"{{{w}}}instr")
+                    if instr and instr.strip():
+                        yield f"フィールドコード({part})", instr
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return
+
+
 def apply_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     count = 0
     for rule in rules:
@@ -1538,6 +1661,8 @@ def _iter_docx_texts(source):
 
     yield from _iter_docx_part_texts(source)
 
+    yield from _iter_ooxml_link_texts(source)
+
     yield from _iter_ooxml_property_texts(source)
 
 
@@ -1788,6 +1913,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 校閲コメント・脚注・文末脚注と作成者名（コメント・変更履歴・共同編集者一覧）
     total += _mask_docx_parts(output_path, rules)
+
+    # リンク先・フィールドコード（書式パターンも適用する。全パートの掃除では使わないため）
+    total += _mask_ooxml_links_and_fields(output_path, rules)
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
@@ -2426,6 +2554,9 @@ def _iter_xlsx_all_texts(source):
         # 図形・テキストボックス・グラフ（openpyxl では読めないためZIPから直接読む）
         for where, text in _iter_xlsx_drawing_texts(source):
             yield where, "図形テキスト", text, False
+        # 外部リンクの飛び先（セルのハイパーリンク mailto: 等）
+        for where, text in _iter_ooxml_link_texts(source):
+            yield "(ブック)", where, text, False
         # 作成者・会社名等の文書プロパティ
         for where, text in _iter_ooxml_property_texts(source):
             yield "(ブック)", where, text, False
@@ -2579,6 +2710,9 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # 作成者・会社名等の文書プロパティは保存後にZIPを直接書き換える
     total += _mask_ooxml_properties(output_path, rules)
+
+    # リンク先（書式パターンも適用する。全パートの掃除では使わないため）
+    total += _mask_ooxml_links_and_fields(output_path, rules)
 
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
@@ -2812,7 +2946,9 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
             _warn(f"動画・音声はマスクできないためそのまま残っています: {name}。"
                   "内容を確認し、必要なら元ファイルで削除してください")
 
-    # コメント（旧形式 p:text）・コメント作成者・その他は全パートの掃除で消える
+    # コメント（旧形式 p:text）の本文とリンク先は書式パターンも適用する（全パートの掃除では
+    # 値そのものしか消えないため）。コメント作成者・その他は全パートの掃除で消える
+    total += _mask_ooxml_links_and_fields(output_path, rules)
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
@@ -2907,6 +3043,7 @@ def _iter_pptx_texts(source):
             for el in root.iter("{http://schemas.openxmlformats.org/drawingml/2006/chart}v"):
                 if (el.text or "").strip():
                     yield f"{where} データ", el.text
+    yield from _iter_ooxml_link_texts(source)
     yield from _iter_ooxml_property_texts(source)
 
 

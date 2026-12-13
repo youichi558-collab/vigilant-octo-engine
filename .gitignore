@@ -6,3 +6,6 @@ __pycache__/
 # マスクツールの設定（実在の氏名・客先名が入るためコミットしない）
 tools/mask/*マスク設定*.json
 
+
+# サンプルのマスク結果（check_samples.py の出力）
+tools/mask/samples/masked/

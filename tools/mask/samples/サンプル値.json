@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "values": {
+    "customer_full": "瑞穂野ケミカル株式会社",
+    "customer_short": "瑞穂野ケミカル",
+    "customer_abbrev": "MIZUHONO CHEMICAL",
+    "customer_address": "架空県みずほ野市北町3丁目7番地",
+    "project_name": "第3充填ライン更新工事",
+    "equipment_no": "MZ-L3-0425",
+    "drawing_no": "DWG-MZ25-0117",
+    "order_no": "PO-2025-08812",
+    "customer_person1": "霧島 遥人",
+    "customer_person2": "綾瀬 真琴",
+    "own_person1": "伊吹 拓真",
+    "own_company": "サンプル技研株式会社",
+    "vendor1": "北斗制御サービス"
+  },
+  "patterns": {},
+  "candidates": [
+    {
+      "value": "霧島",
+      "label": "検出候補"
+    }
+  ]
+}
