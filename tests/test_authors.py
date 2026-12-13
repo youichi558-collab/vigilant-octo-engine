@@ -142,3 +142,41 @@ def test_pptx_changes_info_editor_name(tmp_path):
     out = tmp_path / "out.pptx"
     process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
     assert ooxml_leaks(out, ["Ichiro Suzuki", "suzuki.ichiro", "Taro Yamada", "yamada@"]) == {}
+
+
+# ---------- 36周目: SharePoint・Outlook 経由で付く担当者情報 ----------
+# Outlook で添付して送ると、送った人のメールアドレスと表示名がユーザー設定のプロパティに付く
+# （_AuthorEmail・_AuthorEmailDisplayName）。SharePoint から落とした文書は、ライブラリの「人」の列の
+# 値（UserInfo の DisplayName）を customXml に持つ。どちらも値として入れない限り残っていた
+
+_CUSTOM = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+           '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+           'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+           '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_AuthorEmail">'
+           '<vt:lpwstr>suzuki.ichiro@contoso.co.jp</vt:lpwstr></property>'
+           '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_AuthorEmailDisplayName">'
+           '<vt:lpwstr>佐藤 花子</vt:lpwstr></property></Properties>')
+_SP_ITEM = ('<?xml version="1.0" encoding="UTF-8"?><p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties">'
+            '<documentManagement><Owner xmlns="abc"><UserInfo><DisplayName>Taro Yamada</DisplayName>'
+            '<AccountId>12</AccountId><AccountType/></UserInfo></Owner></documentManagement></p:properties>')
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
+def test_sharepoint_outlook_person_fields(tmp_path, kind, secrets):
+    from builders import make_docx, make_xlsx, make_pptx
+    secret_map = dict(zip(("company", "person", "phone", "equip"), secrets))
+    from mask_tool import process_file
+    from app import build_literal_rules
+    src = tmp_path / f"in.{kind}"
+    {"docx": make_docx, "xlsx": make_xlsx, "pptx": make_pptx}[kind](src, secret_map)
+    rewrite_zip(src, {
+        "_rels/.rels": lambda x: x.replace("</Relationships>",
+            '<Relationship Id="rIdCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'custom-properties" Target="docProps/custom.xml"/></Relationships>'),
+        "[Content_Types].xml": lambda x: x.replace("</Types>",
+            '<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'custom-properties+xml"/></Types>')},
+        add={"docProps/custom.xml": _CUSTOM, "customXml/item1.xml": _SP_ITEM})
+    out = tmp_path / f"out.{kind}"
+    process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
+    assert ooxml_leaks(out, ["suzuki.ichiro@", "佐藤 花子", "佐藤花子", "Taro Yamada"]) == {}

@@ -4642,6 +4642,8 @@ _AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|displayName|userName)="([^"]+)"
 _AUTHOR_NAME_ATTR = re.compile(r'<(?:\w+:)?(?:cmAuthor|author|person|chgData|userInfo)\b[^>]*?\sname="([^"]+)"')
 _AUTHOR_ELEM = re.compile(r"<(?:\w+:)?(?:creator|lastModifiedBy|author)(?:\s[^>]*)?(?<!/)>([^<]+)</")
 _USER_ID_ATTR = re.compile(r'\s(?:\w+:)?userId="([^"]+)"')
+_CUSTOM_PERSON_PROP = re.compile(
+    r'<property\b[^>]*\sname="_(?:AuthorEmail|AuthorEmailDisplayName)"[^>]*>\s*<vt:\w+>([^<]+)</vt:\w+>')
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
@@ -4687,11 +4689,22 @@ def _collect_author_names(path: Path) -> list[str]:
                         continue
                     xml = z.read(name).decode("utf-8", "ignore")
                     if name == "docProps/core.xml" or any(k in xml for k in (
-                            "author", "displayName", "chgData", "userName", "userInfo")):
+                            "author", "displayName", "chgData", "userName", "userInfo", "Author")):
                         for pat in (_AUTHOR_ATTR, _AUTHOR_NAME_ATTR, _AUTHOR_ELEM):
                             names.update(_html.unescape(m) for m in pat.findall(xml))
                     for uid in _USER_ID_ATTR.findall(xml):
                         names.update(_EMAIL.findall(_html.unescape(uid)))
+                    if name == "docProps/custom.xml":
+                        # Outlook で添付して送ったときに付く、送った人のメールアドレスと表示名
+                        for m in _CUSTOM_PERSON_PROP.finditer(xml):
+                            names.add(_html.unescape(m.group(1)))
+                    if name.startswith("customXml/") and "UserInfo" in xml:
+                        # SharePoint のライブラリの「人」の列（表示名とログイン名）
+                        for block in re.findall(r"<(?:\w+:)?UserInfo\b.*?</(?:\w+:)?UserInfo>", xml, re.S):
+                            names.update(_html.unescape(t) for t in re.findall(
+                                r"<(?:\w+:)?DisplayName>([^<]+)</", block))
+                            for acc in re.findall(r"<(?:\w+:)?AccountName>([^<]+)</", block):
+                                names.update(_EMAIL.findall(_html.unescape(acc)))
     except Exception:  # noqa: BLE001 読めない場合は各形式の処理側でエラー・警告になる
         return []
     return sorted({n for n in (_usable_author(x) for x in names) if n}, key=len, reverse=True)
