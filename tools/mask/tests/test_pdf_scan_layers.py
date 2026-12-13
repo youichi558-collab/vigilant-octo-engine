@@ -10,6 +10,8 @@ from builders import png_bytes
 from mask_tool import audit_pdf, process_file, scan_pdf_candidates
 
 FONT = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"
+# スキャン画像に日本語を描くためのフォント。無い環境（Windows等）ではスキャンPDFのテストを飛ばす
+needs_font = pytest.mark.skipif(not __import__("os").path.exists(FONT), reason="日本語フォント(wqy)が無い")
 LINES = [(72, 100), (72, 160)]  # 各行の左下（PDFの座標、pt）
 SIZE = 16
 
@@ -60,6 +62,7 @@ def _dark_ratio(pdf, rect):
     return sum(hist[:60]) / max(1, sum(hist))
 
 
+@needs_font
 @pytest.mark.parametrize("under", [False, True], ids=["text-over-image", "text-under-image"])
 def test_scanned_pdf_text_layer_and_pixels(tmp_path, secrets, rules, under):
     src, texts = make_scanned_pdf(tmp_path / "scan.pdf", secrets, text_under_image=under)
@@ -75,6 +78,7 @@ def test_scanned_pdf_text_layer_and_pixels(tmp_path, secrets, rules, under):
     assert _dark_ratio(out, fitz.Rect(72, 500, 400, 700)) < 0.05
 
 
+@needs_font
 def test_scanned_pdf_found_by_candidate_scan(tmp_path, secrets):
     src, _ = make_scanned_pdf(tmp_path / "scan.pdf", secrets)
     values = [c["value"] for c in scan_pdf_candidates(src.read_bytes())]
@@ -148,6 +152,7 @@ def test_unusual_hidden_layers(tmp_path, secrets, rules, kind):
     assert pdf_leaks(out, secrets) == {}
 
 
+@needs_font
 def test_scanned_pages_warned(tmp_path, secrets, rules):
     """画像だけのページ（OCR無し）は自動で隠せない。OCRありでも画像の字は検査できない。黙って通さない"""
     src, _ = make_scanned_pdf(tmp_path / "scan.pdf", secrets)
