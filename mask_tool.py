@@ -1329,6 +1329,18 @@ def _mask_svg_text(data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
 _SVG_PATHS_STRIPPED = [0]
 
 
+def _blank_emf_description(data: bytes) -> bytes:
+    """EMF の見出しの説明（作ったソフトの名前と元のファイル名。CAD 等は C:\\Users\\<ユーザー名>\\… の
+    フルパスを書く）を 0 で埋める。表示には使われない。値に関係なく消す（94周目まで残っていた）"""
+    if len(data) < 88 or data[40:44] != b" EMF":
+        return data
+    n = int.from_bytes(data[60:64], "little")
+    off = int.from_bytes(data[64:68], "little")
+    if not n or off < 88 or off + 2 * n > len(data) or not any(data[off:off + 2 * n]):
+        return data
+    return data[:off] + bytes(2 * n) + data[off + 2 * n:]
+
+
 def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
     """文書に貼った図（EMF・WMF・SVG）の中の文字をマスクする"""
     import zipfile
@@ -1352,7 +1364,8 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
                 import gzip
                 plain = _gunzip_vector(data)
                 before = _EMF_GLYPH_TEXT[0]
-                new, n = _mask_vector_text(plain, rules)
+                desc_blank = _blank_emf_description(plain)
+                new, n = _mask_vector_text(desc_blank, rules)
                 glyph_parts += 1 if _EMF_GLYPH_TEXT[0] > before else 0
                 raw = _vector_raw_text(new)
                 if any(r.pattern.search(raw) for r in rules if r.literal):
@@ -1361,12 +1374,17 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
                         new, n = black, n + 1
                         blacked += 1
                 vec_parts += 1 if n else 0
-                new = gzip.compress(new) if n else data
+                new = gzip.compress(new) if n or desc_blank != plain else data
+                if desc_blank != plain and not n:
+                    changed[name] = new  # 見出しの説明だけを消した
             elif _vector_kind(data):
                 before = _EMF_GLYPH_TEXT[0]
-                new, n = _mask_vector_text(data, rules)
+                desc_blank = _blank_emf_description(data)
+                new, n = _mask_vector_text(desc_blank, rules)
                 glyph_parts += 1 if _EMF_GLYPH_TEXT[0] > before else 0
                 vec_parts += 1 if n else 0
+                if desc_blank != data and not n:
+                    changed[name] = new  # 見出しの説明だけを消した
                 raw = _vector_raw_text(new)
                 if any(r.pattern.search(raw) for r in rules if r.literal):
                     # 文字の記録以外のところに値がある（知らない形の記録）。図ごと黒塗りにする

@@ -12,7 +12,7 @@ import pytest
 from app import build_literal_rules
 from builders import make_docx, make_emf, make_wmf, put_media
 from leak_check import ooxml_leaks
-from mask_tool import audit_file, process_file
+from mask_tool import _vector_text, audit_file, process_file
 
 VALUE = "瑞穂野ケミカル"
 RULES = build_literal_rules([(VALUE, "《マスク》")])
@@ -172,3 +172,32 @@ def test_emf_plain_text_no_glyph_warning(tmp_path):
     src, part = _doc_with(tmp_path, ".pptx", "image9.emf", make_emf([("w", "図番 A-100")]), "image/x-emf")
     warnings = process_file(src, tmp_path / "out.pptx", RULES)
     assert not any("字形の番号" in w for w in warnings), warnings
+
+
+def _emf_with_description(desc: str) -> bytes:
+    import struct
+    base = make_emf([("w", "図面")])
+    hdr = bytearray(base[:88])
+    d = (desc + "\0\0").encode("utf-16-le")
+    d += b"\0" * (-len(d) % 4)
+    struct.pack_into("<I", hdr, 4, 88 + len(d))
+    struct.pack_into("<II", hdr, 60, len(d) // 2, 88)
+    struct.pack_into("<I", hdr, 48, len(base) + len(d))
+    return bytes(hdr) + d + base[88:]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_emf_description_path_removed(tmp_path, compressed):
+    """EMF の見出しの説明（作ったソフトと元のファイルのフルパス。ユーザー名が入る）は、値に関係なく消す（94周目）"""
+    import gzip
+    emf = _emf_with_description("AutoCAD\0C:\\Users\\yamada\\Desktop\\図面.dwg")
+    data, name, ctype = ((gzip.compress(emf), "image1.emz", "image/x-emz") if compressed
+                         else (emf, "image1.emf", "image/x-emf"))
+    src, part = _doc_with(tmp_path, ".docx", name, data, ctype)
+    out = tmp_path / "out.docx"
+    warnings = process_file(src, out, build_literal_rules([("無関係", "《マスク》")]))
+    got = zipfile.ZipFile(out).read(part)
+    got = gzip.decompress(got) if compressed else got
+    assert "yamada".encode("utf-16-le") not in got
+    assert _vector_text(got).find("図面") >= 0, "図の文字は残す"
+    assert not any("■ で塗りつぶしました" in w for w in warnings), warnings
