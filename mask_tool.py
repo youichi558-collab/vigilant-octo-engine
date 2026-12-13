@@ -1767,6 +1767,173 @@ def _iter_pdf_hidden_texts(doc):
                 yield i + 1, "リンク先", link["uri"]
     for name in doc.embfile_names():
         yield 0, "添付ファイル", name
+    for key, text in _pdf_object_texts(doc):
+        yield 0, f"PDF内部({key})", text
+
+
+_PDF_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
+                b"(": b"(", b")": b")", b"\\": b"\\"}
+
+
+def _pdf_string_spans(src: str):
+    """PDFオブジェクトの記述から文字列（(…) と <…>）の (開始, 終了, 中身の文字) を列挙する"""
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "%":  # コメント
+            while i < n and src[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "(":
+            start, depth, buf = i, 1, bytearray()
+            i += 1
+            while i < n and depth:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt in "01234567":
+                        j = i + 1
+                        while j < n and j < i + 4 and src[j] in "01234567":
+                            j += 1
+                        buf.append(int(src[i + 1:j], 8) & 0xFF)
+                        i = j
+                        continue
+                    if nxt in "\r\n":  # 行の継続
+                        i += 2
+                        if nxt == "\r" and i < n and src[i] == "\n":
+                            i += 1
+                        continue
+                    buf += _PDF_ESCAPES.get(nxt.encode("latin-1", "replace"), nxt.encode("latin-1", "replace"))
+                    i += 2
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                buf += c.encode("latin-1", "replace") if ord(c) < 256 else c.encode("utf-8")
+                i += 1
+            yield start, i, _pdf_bytes_text(bytes(buf))
+            continue
+        if ch == "<" and i + 1 < n and src[i + 1] == "<":
+            i += 2
+            continue
+        if ch == "<":
+            j = src.find(">", i)
+            if j < 0:
+                return
+            hexs = re.sub(r"\s", "", src[i + 1:j])
+            if len(hexs) % 2:
+                hexs += "0"
+            try:
+                yield i, j + 1, _pdf_bytes_text(bytes.fromhex(hexs))
+            except ValueError:
+                pass
+            i = j + 1
+            continue
+        i += 1
+
+
+def _pdf_bytes_text(b: bytes) -> str:
+    if b[:2] == b"\xfe\xff":
+        return b[2:].decode("utf-16-be", "replace")
+    if b[:3] == b"\xef\xbb\xbf":
+        return b[3:].decode("utf-8", "replace")
+    return b.decode("latin-1")
+
+
+def _iter_pdf_object_strings(doc):
+    """全オブジェクトの辞書に入っている文字列を (xref, キー, 値の記述, [(開始,終了,文字)]) で列挙する。
+
+    レイヤー名・ページ番号の表示名・名前付きの飛び先・フォーム欄の名前と説明・
+    JavaScript・未知の拡張等。個別に扱う場所（しおり・注釈・フォームの値）以外にも
+    文字は入るので、最後にここで全部を洗う（OfficeのXML全パートの掃除と同じ考え方）。
+    ページの中身（描画の命令）はここでは扱わない（黒塗りで消す）。
+    """
+    for xref in range(1, doc.xref_length()):
+        try:
+            keys = doc.xref_get_keys(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        for key in keys:
+            try:
+                kind, val = doc.xref_get_key(xref, key)
+            except Exception:  # noqa: BLE001
+                continue
+            if kind in ("null", "xref", "name", "int", "float", "bool") or not val:
+                continue
+            if kind != "string" and "(" not in val and "<" not in val:
+                continue
+            # 文字列そのものの値は読み解いた文字で返ってくる。辞書・配列は記述のまま
+            spans = [(0, len(val), val)] if kind == "string" else list(_pdf_string_spans(val))
+            if spans:
+                yield xref, key, kind, val, spans
+
+
+def _pdf_object_texts(doc):
+    for _, key, _, _, spans in _iter_pdf_object_strings(doc):
+        for _, _, text in spans:
+            if text.strip():
+                yield key, text
+
+
+def _remove_pdf_javascript(doc) -> int:
+    """JavaScript（開いたとき・欄の計算・ボタン等）を取り除く。中で文字を組み立てられるので
+    検査しきれず、値を隠しても表示のときに作り直されることがあるため"""
+    removed = 0
+    cat = doc.pdf_catalog()
+    kind, names = doc.xref_get_key(cat, "Names")
+    if kind != "null":
+        m = re.match(r"(\d+) 0 R", names or "")
+        nx = int(m.group(1)) if m else None
+        if nx and doc.xref_get_key(nx, "JavaScript")[0] != "null":
+            doc.xref_set_key(nx, "JavaScript", "null")
+            removed += 1
+        elif not nx and "/JavaScript" in (names or ""):
+            doc.xref_set_key(cat, "Names/JavaScript", "null")
+            removed += 1
+    for xref in range(1, doc.xref_length()):
+        try:
+            keys = doc.xref_get_keys(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if "S" in keys and doc.xref_get_key(xref, "S") == ("name", "/JavaScript"):
+            # 動作そのものを「何もしない」にする（参照している側を壊さない）
+            doc.xref_set_key(xref, "JS", "null")
+            doc.xref_set_key(xref, "S", "/Named")
+            doc.xref_set_key(xref, "N", "/NoOp")
+            removed += 1
+    if removed:
+        _warn(f"JavaScript（{removed}件）を取り除きました（中の文字を検査・マスクしきれないため。"
+              "開いたときの動作・入力欄の自動計算などは動かなくなります）")
+    return removed
+
+
+def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
+    """全オブジェクトの文字列にルールを適用する（最後の掃除）"""
+    import fitz
+    total = 0
+    for xref, key, kind, val, spans in list(_iter_pdf_object_strings(doc)):
+        if kind == "string":
+            new, n = apply_rules(spans[0][2], rules)
+            if n:
+                doc.xref_set_key(xref, key, fitz.get_pdf_str(new))
+                total += n
+            continue
+        out, last, count = [], 0, 0
+        for a, b, text in spans:
+            new, n = apply_rules(text, rules)
+            if n:
+                out += [val[last:a], fitz.get_pdf_str(new)]
+                last = b
+                count += n
+        if count:
+            out.append(val[last:])
+            doc.xref_set_key(xref, key, "".join(out))
+            total += count
+    return total
 
 
 def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
@@ -2006,6 +2173,11 @@ def mask_pdf(
 
     # 添付ファイル（マスクできないので取り除く）
     total += _remove_pdf_attachments(doc)
+
+    # JavaScript を取り除き、全オブジェクトの文字列を洗う（レイヤー名・ページ番号の表示名・
+    # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
+    _remove_pdf_javascript(doc)
+    total += _sweep_pdf_strings(doc, hidden_rules)
 
     # スキャンしたページは画像に写った字を読めない。黙って「残存なし」にしない
     if scan_no_text:
