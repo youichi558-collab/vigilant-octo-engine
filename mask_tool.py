@@ -466,6 +466,82 @@ def _drop_ooxml_printer_settings(path: Path) -> int:
     return len(targets)
 
 
+# ---- 画像の編集前の元画像（a14:imgProps / a14:imgLayer。HD Photo *.wdp） ----
+# アート効果・背景の削除・色の変更などをかけた画像は、表示用の画像（効果をかけた結果）とは別に、
+# やり直し用の元画像を持つ。背景の削除で消したつもりの部分や、黒塗りする前の画像がそのまま入っている。
+# 表示は表示用の画像なので、元画像と参照を取り除く（効果の編集はやり直せなくなる）。
+
+_IMG_LAYER_EXT = re.compile(
+    r'<((?:\w+:)?)ext\b[^>]*uri="\{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B\}"[^>]*>.*?</\1ext>', re.S)
+
+
+def _drop_ooxml_image_layers(path: Path) -> int:
+    import posixpath
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    dropped_ids: dict[str, set[str]] = {}
+    count = 0
+    for name in list(parts):
+        if not name.endswith(".xml") or b"BEBA8EAE" not in parts[name]:
+            continue
+        xml = parts[name].decode("utf-8")
+        ids = set()
+
+        def drop(m, ids=ids):
+            ids.update(re.findall(r'\br:(?:embed|link)="([^"]+)"', m.group(0)))
+            return ""
+
+        new, n = _IMG_LAYER_EXT.subn(drop, xml)
+        if n:
+            new = re.sub(r"<((?:\w+:)?)extLst>\s*</\1extLst>|<(?:\w+:)?extLst\s*/>", "", new)
+            parts[name] = new.encode("utf-8")
+            dropped_ids[name] = ids
+            count += n
+    if not count:
+        return 0
+    targets = set()
+    for name, ids in dropped_ids.items():
+        d, base = posixpath.split(name)
+        rels_name = posixpath.join(d, "_rels", base + ".rels")
+        rels = parts.get(rels_name)
+        if not rels:
+            continue
+        text = rels.decode("utf-8")
+
+        def drop_rel(m, d=d):
+            rid = re.search(r'\bId="([^"]+)"', m.group(0))
+            tgt = re.search(r'Target="([^"]+)"', m.group(0))
+            if rid and rid.group(1) in ids and 'TargetMode="External"' not in m.group(0):
+                if tgt:
+                    t = tgt.group(1)
+                    targets.add(t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(d, t)))
+                return ""
+            return m.group(0)
+
+        parts[rels_name] = re.sub(r"<Relationship\b[^>]*/>", drop_rel, text).encode("utf-8")
+    # ほかから参照されていない元画像の部品を消す
+    still = set()
+    for rname, data in parts.items():
+        if rname.endswith(".rels"):
+            owner_dir = posixpath.dirname(posixpath.dirname(rname))
+            for t in re.findall(r'Target="([^"]+)"', data.decode("utf-8", "ignore")):
+                still.add(t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(owner_dir, t)))
+    for t in targets - still:
+        parts.pop(t, None)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info in infos:
+            if info.filename in parts:
+                z.writestr(info, parts[info.filename])
+    _warn(f"画像に付いていた編集前の元画像（アート効果・背景の削除などをやり直すためのもの。{count}件）を取り除きました"
+          "（背景の削除で消した部分や黒塗り前の画像が入っているため。見た目は変わりません）")
+    return count
+
+
 # ---- 中身を調べられない部品（ActiveX コントロール・マクロ・種類の分からないバイナリ） ----
 # XML でも画像でもない部品は、文字がどの形で入っているか分からず（マクロのソースは圧縮されている等）
 # 掃除も検査もかからない。中身を空にして知らせる（埋め込みオブジェクトと同じ扱い）。
@@ -3646,6 +3722,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _drop_ooxml_image_layers(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
@@ -4824,6 +4901,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _drop_ooxml_image_layers(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
@@ -5116,6 +5194,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
+    _drop_ooxml_image_layers(output_path)
     _empty_opaque_ooxml_parts(output_path)
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
