@@ -151,9 +151,11 @@ def _leaks(path: Path) -> dict:
     return {"本文": found} if found else {}
 
 
+# 1400: 普通のPC画面。800: 画面を左右に分けて使うとき（設定とファイルが縦に並ぶ）
+@pytest.mark.parametrize("width", [1400, 800])
 @pytest.mark.parametrize("src", FILES, ids=[f.name for f in FILES])
-def test_mask_through_browser(server, browser, src, tmp_path):
-    ctx = browser.new_context(accept_downloads=True, viewport={"width": 1400, "height": 1000})
+def test_mask_through_browser(server, browser, src, tmp_path, width):
+    ctx = browser.new_context(accept_downloads=True, viewport={"width": width, "height": 1000})
     page = ctx.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))

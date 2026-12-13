@@ -472,3 +472,17 @@ def test_image_select_all_and_clear_all(page, tmp_path):
         for t in maskable:
             part = t.get_attribute("data-part")
             assert base[part] == b.read(part), f"すべて解除したのに塗られた: {part}"
+
+
+@pytest.mark.parametrize("width", [800, 1024])
+def test_candidates_readable_in_narrow_window(page, width):
+    """画面を左右に分けて使う程度の幅でも、検出候補の文字列が途中で切れずに読める
+    （切れていると、何をマスクするのか確かめられない）"""
+    page.set_viewport_size({"width": width, "height": 900})
+    page.set_input_files("#fileInput", _payload(FILES / "05_スキャン_注文書.pdf"))
+    _wait_loaded(page)
+    cut = page.eval_on_selector_all(
+        "#autoScanList .candidate-val-input",
+        "els => els.filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.value)")
+    assert not cut, f"候補の文字列が切れている: {cut}"
+    assert page.evaluate("document.documentElement.scrollWidth") <= width, "横にはみ出している"
