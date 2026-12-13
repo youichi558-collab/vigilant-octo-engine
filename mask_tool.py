@@ -751,6 +751,14 @@ def _strip_local_paths(path: Path) -> int:
                     count += k
                     return m.group(1) + fixed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + m.group(3)
                 new = _XLSX_FORMULA_ELEM.sub(fix_formula, new)
+            if name == "docProps/custom.xml":
+                # ユーザー設定のプロパティに文書管理システム等が入れるフォルダーの場所
+                def fix_val(m):
+                    nonlocal count
+                    fixed, k = _WIN_DIRS.subn("", m.group(2))
+                    count += k
+                    return m.group(1) + fixed + m.group(3) if k else m.group(0)
+                new = re.sub(r"(<vt:\w+>)([^<]*)(</vt:\w+>)", fix_val, new)
             if name == "docProps/app.xml" and "HyperlinkBase" in new:
                 # 「ハイパーリンクの基点」（プロパティの詳細）。手元・共有フォルダーの場所なら取り除く
                 def drop_base(m):
@@ -4776,6 +4784,9 @@ def _collect_author_names(path: Path) -> list[str]:
                         # Outlook で添付して送ったときに付く、送った人のメールアドレスと表示名
                         for m in _CUSTOM_PERSON_PROP.finditer(xml):
                             names.add(_html.unescape(m.group(1)))
+                        # 秘密度ラベルを付けた人（MSIP_Label_…_Owner）等。値に入ったメールアドレスは人を指す
+                        for val in re.findall(r"<vt:\w+>([^<]+)</vt:\w+>", xml):
+                            names.update(_EMAIL.findall(_html.unescape(val)))
                     if name.startswith("customXml/") and "UserInfo" in xml:
                         # SharePoint のライブラリの「人」の列（表示名とログイン名）
                         for block in re.findall(r"<(?:\w+:)?UserInfo\b.*?</(?:\w+:)?UserInfo>", xml, re.S):

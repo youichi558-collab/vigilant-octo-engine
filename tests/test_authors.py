@@ -180,3 +180,37 @@ def test_sharepoint_outlook_person_fields(tmp_path, kind, secrets):
     out = tmp_path / f"out.{kind}"
     process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
     assert ooxml_leaks(out, ["suzuki.ichiro@", "佐藤 花子", "佐藤花子", "Taro Yamada"]) == {}
+
+
+# ---------- 41周目: ユーザー設定のプロパティのメールアドレス・パス ----------
+# 秘密度ラベルを付けた人（MSIP_Label_…_Owner / _SetBy）や文書管理システムが入れる項目に、
+# メールアドレス・フォルダーのパスが入る。値として入れない限り残っていた
+
+def test_custom_props_emails_and_paths(tmp_path, secrets):
+    from builders import make_docx
+    from mask_tool import process_file
+    from app import build_literal_rules
+    secret_map = dict(zip(("company", "person", "phone", "equip"), secrets))
+    custom = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+              'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+              '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" '
+              'name="MSIP_Label_0d3f_Owner"><vt:lpwstr>hanako.sato@contoso.co.jp</vt:lpwstr></property>'
+              '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" '
+              'name="SourcePath"><vt:lpwstr>\\\\fileserver\\share\\Yamada_case\\spec.docx</vt:lpwstr></property>'
+              '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="4" '
+              'name="MSIP_Label_0d3f_Enabled"><vt:lpwstr>true</vt:lpwstr></property></Properties>')
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, {
+        "_rels/.rels": lambda x: x.replace("</Relationships>",
+            '<Relationship Id="rIdCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'custom-properties" Target="docProps/custom.xml"/></Relationships>'),
+        "[Content_Types].xml": lambda x: x.replace("</Types>",
+            '<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'custom-properties+xml"/></Types>')},
+        add={"docProps/custom.xml": custom})
+    out = tmp_path / "out.docx"
+    process_file(src, out, build_literal_rules([("無関係な値", "《マスク》")]))
+    assert ooxml_leaks(out, ["hanako.sato", "fileserver", "Yamada_case"]) == {}
+    import zipfile
+    assert "spec.docx" in zipfile.ZipFile(out).read("docProps/custom.xml").decode()
