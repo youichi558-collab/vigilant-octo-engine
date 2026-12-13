@@ -1830,6 +1830,30 @@ def _page_list(pages: list[int], limit: int = 20) -> str:
     return text + (f" ほか{len(pages) - limit}ページ" if len(pages) > limit else "")
 
 
+def _pdf_has_unreadable_font(doc, page) -> bool:
+    """文字として読み取れない字体（字の番号 → 文字の対応表 ToUnicode が無い CID 字体・Type3 字体）が
+    ページにあるか。画面には字が見えても、取り出した文字は意味の無い字になるので、検索・黒塗り・検査にかからない"""
+    try:
+        fonts = page.get_fonts(full=True)
+    except Exception:  # noqa: BLE001
+        return False
+    for f in fonts:
+        xref, ftype, enc = f[0], f[2], f[5] or ""
+        if not xref:
+            continue
+        try:
+            has_map = doc.xref_get_key(xref, "ToUnicode")[0] != "null"
+        except Exception:  # noqa: BLE001
+            continue
+        if has_map:
+            continue
+        if ftype == "Type3":
+            return True
+        if ftype == "Type0" and (enc.startswith("Identity") or not enc):
+            return True
+    return False
+
+
 def _pdf_scan_kind(page) -> str | None:
     """スキャンしたページか。"no_text"=画像だけ、"ocr"=画像に文字の層が重なる、None=普通のページ"""
     import fitz
@@ -2573,11 +2597,14 @@ def mask_pdf(
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
     scan_no_text, scan_ocr = [], []
     outside_pages = []
+    unreadable_pages = []
     for i, page in enumerate(doc):
         # 表示範囲の外（切り抜き範囲の外・用紙の外）の文字は画面に出ず、検索・黒塗りにも
         # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
         if _remove_pdf_text_outside_view(doc, page):
             outside_pages.append(i + 1)
+        if _pdf_has_unreadable_font(doc, page):
+            unreadable_pages.append(i + 1)
         kind = _pdf_scan_kind(page)
         if kind == "no_text":
             scan_no_text.append(i + 1)
@@ -2657,6 +2684,10 @@ def mask_pdf(
         _warn("ページの表示範囲の外（切り抜いた範囲の外・用紙の外）に置かれていた文字を取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(outside_pages)}）")
 
+    if unreadable_pages:
+        _warn("文字として読み取れない字体で書かれた文字があるページがあります。画面に見えていても、"
+              "検索・自動の黒塗り・マスク後検査のどれにもかからないので、目視で確認し、必要なら範囲指定で"
+              f"黒塗りしてください（ページ {_page_list(unreadable_pages)}）")
     # スキャンしたページは画像に写った字を読めない。黙って「残存なし」にしない
     if scan_no_text:
         _warn("スキャン画像だけで文字の層が無いページは、自動では何も隠せません。"
