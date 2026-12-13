@@ -4943,6 +4943,97 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
     return total
 
 
+def _w_on(el) -> bool:
+    """w:vanish 等の入/切の書式。値が無いか 0/false/off 以外なら入"""
+    if el is None:
+        return False
+    return el.get(f"{{{_W_NS}}}val", "true").lower() not in ("0", "false", "off")
+
+
+def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
+    """Word の隠し文字（書式・スタイルの「隠し文字」）を取り除き、黒い蛍光ペン・黒い網掛けに黒い文字
+    （黒塗りのつもりで塗っただけの文字）を同じ長さの ■ にする。どちらも画面では読めないので、見て
+    確認する人が気づかず、文字は残ってコピーで読めるため。戻り値: (隠し文字の数, 黒い帯の文字の数)"""
+    import zipfile
+    from lxml import etree
+    w = f"{{{_W_NS}}}"
+    with zipfile.ZipFile(path) as z:
+        items = [(info, z.read(info.filename)) for info in z.infolist()]
+    names = {info.filename for info, _ in items}
+    hidden_styles = set()
+    if "word/styles.xml" in names:
+        try:
+            st = etree.fromstring(dict((i.filename, d) for i, d in items)["word/styles.xml"])
+            for style in st.iter(f"{w}style"):
+                rpr = style.find(f"{w}rPr")
+                if rpr is not None and _w_on(rpr.find(f"{w}vanish")):
+                    hidden_styles.add(style.get(f"{w}styleId"))
+        except etree.XMLSyntaxError:
+            pass
+    hidden, black = 0, 0
+    new_items, changed = [], False
+    for info, data in items:
+        name = info.filename
+        if not (name.startswith("word/") and name.endswith(".xml")) or b"<w:r" not in data and b":r>" not in data:
+            new_items.append((info, data))
+            continue
+        try:
+            root = etree.fromstring(data)
+        except etree.XMLSyntaxError:
+            new_items.append((info, data))
+            continue
+        n_h = n_b = 0
+        for r in root.iter(f"{w}r"):
+            rpr = r.find(f"{w}rPr")
+            para = next((a for a in r.iterancestors(f"{w}p")), None)
+            pstyle = None
+            if para is not None:
+                ps = para.find(f"{w}pPr/{w}pStyle")
+                pstyle = ps.get(f"{w}val") if ps is not None else None
+            rstyle = rpr.find(f"{w}rStyle").get(f"{w}val") if rpr is not None and rpr.find(f"{w}rStyle") is not None else None
+            is_hidden = ((rpr is not None and _w_on(rpr.find(f"{w}vanish")))
+                         or rstyle in hidden_styles or pstyle in hidden_styles)
+            if rpr is not None and rpr.find(f"{w}vanish") is not None and not _w_on(rpr.find(f"{w}vanish")):
+                is_hidden = False  # スタイルの隠し文字を、この文字だけ解除している
+            is_black = False
+            if rpr is not None and not is_hidden:
+                color = rpr.find(f"{w}color")
+                hl = rpr.find(f"{w}highlight")
+                shd = rpr.find(f"{w}shd")
+                if color is not None and (color.get(f"{w}val") or "").upper() == "000000":
+                    is_black = ((hl is not None and hl.get(f"{w}val") == "black")
+                                or (shd is not None and (shd.get(f"{w}fill") or "").upper() == "000000"))
+            if not (is_hidden or is_black):
+                continue
+            for t in r.iter(f"{w}t"):
+                if not t.text:
+                    continue
+                if is_hidden:
+                    n_h += len(t.text.strip())
+                    t.text = ""
+                else:
+                    n_b += sum(1 for c in t.text if not c.isspace())
+                    t.text = "".join(c if c.isspace() else "■" for c in t.text)
+                    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        if n_h or n_b:
+            data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            hidden += n_h
+            black += n_b
+            changed = True
+        new_items.append((info, data))
+    if changed:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in new_items:
+                z.writestr(info, data)
+    if hidden:
+        _warn(f"Word の隠し文字（画面・印刷に出ない文字。{hidden}文字）を取り除きました"
+              "（見て確認するときに気づけず、ファイルには残って読めるため）")
+    if black:
+        _warn(f"黒い蛍光ペン・黒い網掛けで塗っただけの文字（{black}文字）を ■ に置き換えました"
+              "（見た目は黒い帯でも文字は残り、コピーで読めるため。帯の長さはそのままです）")
+    return hidden, black
+
+
 def _process_paragraphs(paragraphs, rules: list[MaskRule]) -> int:
     count = 0
     for para in paragraphs:
@@ -5025,6 +5116,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     # グラフ・SmartArt・図形の DrawingML の段落（書式の切れ目で分かれた値）
     total += _mask_drawingml_paragraphs(output_path, "word/", rules)
+    _strip_docx_hidden_text(output_path)
 
     _strip_local_paths(output_path)
     total += _mask_ooxml_vector_images(output_path, rules)
