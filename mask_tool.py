@@ -3596,6 +3596,9 @@ def _quote_masked_sheet_refs(path: Path) -> int:
 
 
 _DEFINED_NAME_ATTR = re.compile(r'(<(?:\w+:)?definedName\b[^>]*?\sname=")([^"]*)(")')
+# テーブル（リスト）の開始タグと、その name / displayName 属性（列の tableColumn は対象外）
+_TABLE_TAG = re.compile(r'<(?:\w+:)?table\b[^>]*>')
+_TABLE_NAME_ATTR = re.compile(r'(\s(?:name|displayName)=")([^"]*)(")')
 
 
 def _valid_name_char(ch: str) -> bool:
@@ -3606,7 +3609,8 @@ def _valid_name_char(ch: str) -> bool:
 def _fix_masked_defined_names(path: Path) -> int:
     """名前の定義（鈴木一郎_単価）の値を《マスク》にすると、《》は名前に使えない文字なので、
     その名前と、名前を使う数式（=《マスク》_単価*2）がエラーになる。使えない文字を除いた
-    名前（マスク_単価）に付け替え、数式の参照も同じ名前に直す"""
+    名前（マスク_単価）に付け替え、数式の参照も同じ名前に直す。
+    テーブル（リスト）の名前も同じ決まりの名前で、数式から =SUM(鈴木一郎_台帳[数量]) と参照されるので同様に直す"""
     import html as _html
     import zipfile
 
@@ -3614,7 +3618,13 @@ def _fix_masked_defined_names(path: Path) -> int:
         if "xl/workbook.xml" not in z.namelist():
             return 0
         wb_xml = z.read("xl/workbook.xml").decode("utf-8")
+        table_parts = {n: z.read(n).decode("utf-8") for n in z.namelist()
+                       if n.startswith("xl/tables/") and n.endswith(".xml")}
     existing = {_html.unescape(m.group(2)) for m in _DEFINED_NAME_ATTR.finditer(wb_xml)}
+    for xml in table_parts.values():
+        tag = _TABLE_TAG.search(xml)
+        if tag:
+            existing |= {_html.unescape(m.group(2)) for m in _TABLE_NAME_ATTR.finditer(tag.group(0))}
     rename = {}
     for old in sorted(existing):
         if all(_valid_name_char(ch) for ch in old) and old and (
@@ -3659,6 +3669,8 @@ def _fix_masked_defined_names(path: Path) -> int:
                 new = _XLSX_FORMULA_ELEM.sub(fix_elem, xml)
                 if name == "xl/workbook.xml":
                     new = _DEFINED_NAME_ATTR.sub(fix_attr, new)
+                elif name in table_parts:
+                    new = _TABLE_TAG.sub(lambda t: _TABLE_NAME_ATTR.sub(fix_attr, t.group(0)), new, count=1)
             elif name == "docProps/app.xml":  # 「名前付き一覧」に名前が並ぶ
                 xml = z.read(name).decode("utf-8")
                 new = re.sub(r"(<vt:lpstr>)([^<]*)(</vt:lpstr>)", lambda m: m.group(1) + _html.escape(

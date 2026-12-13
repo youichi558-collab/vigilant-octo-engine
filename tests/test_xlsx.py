@@ -337,3 +337,52 @@ def test_no_dropped_warning_for_plain_book(tmp_path, secret_map):
     out = tmp_path / "out.xlsx"
     warnings = process_file(src, out, build_literal_rules([(secret_map["company"], "《マスク》")]))
     assert not any("欠落" in w for w in warnings), warnings
+
+
+# ---------- 27周目: テーブル（リスト）の名前 ----------
+# テーブル名に値が入っていると（瑞穂野ケミカル_台帳）、マスク後に《マスク》_台帳 となり、
+# 《》は名前に使えない文字なので、テーブルを参照する数式（=SUM(…[数量])）がエラーになっていた
+# （LibreOffice で Err:501。Excel ではファイルの修復扱いになる）
+
+def _table_book(path):
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["鈴木一郎_品名", "数量"])
+    ws.append(["a", 1])
+    ws.append(["b", 2])
+    ws.add_table(Table(displayName="鈴木一郎_台帳", ref="A1:B3"))
+    ws["D1"] = "=SUM(鈴木一郎_台帳[数量])"
+    wb.save(path)
+    return path
+
+
+def test_table_name_stays_valid_after_mask(tmp_path):
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _table_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, build_literal_rules([("鈴木一郎", "《マスク》")]))
+    assert ooxml_leaks(out, ["鈴木一郎"]) == {}
+    ws = openpyxl.load_workbook(out).active
+    names = list(ws.tables.keys())
+    assert len(names) == 1 and _is_valid_excel_name(names[0]), names
+    t = ws.tables[names[0]]
+    assert t.name == t.displayName == names[0]
+    assert ws["D1"].value == f"=SUM({names[0]}[数量])", ws["D1"].value
+    assert ws["A1"].value == t.tableColumns[0].name, "見出しのセルと列名がずれた"
+
+
+@pytest.mark.skipif(not __import__("shutil").which("soffice"), reason="LibreOffice が無い")
+def test_table_formula_still_computes(tmp_path):
+    import subprocess
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _table_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    process_file(src, out, build_literal_rules([("鈴木一郎", "《マスク》")]))
+    subprocess.run(["soffice", "--headless", "--convert-to", "ods", "--outdir", str(tmp_path), str(out)],
+                   capture_output=True, timeout=180, check=True)
+    x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
+    cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
+    assert "Err:" not in x and cells == ["3"], cells
