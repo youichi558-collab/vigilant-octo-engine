@@ -86,6 +86,30 @@ class UnsupportedFormatError(ValueError):
     """マスクに対応していない形式。原本をコピーすると未マスクのまま出力に混ざるため、処理しない"""
 
 
+# 氏名・社名に多い異体字。設定には「高橋」「山崎」と打っても、文書側は正式表記の
+# 「髙橋」「山﨑」のことがある（逆もある）。同じまとまりの字は同じ字として扱う。
+# 別人の名前まで消えることはあるが、漏らさない側に倒す
+_KANJI_VARIANT_GROUPS = (
+    "高髙", "崎﨑嵜碕", "斎齋齊斉", "辺邊邉", "沢澤", "島嶋嶌", "浜濱濵", "国國", "広廣",
+    "桜櫻", "徳德", "吉𠮷", "栄榮", "恵惠", "滝瀧", "竜龍", "関關", "槙槇", "条條", "富冨",
+    "真眞", "黒黑", "寿壽", "実實", "団團", "増增", "曽曾", "渕淵", "峰峯", "穂穗", "蔵藏",
+    "県縣", "与與", "豊豐", "礼禮", "会會", "伝傳", "静靜", "晋晉", "塚塚", "隆隆", "神神",
+    "福福", "都都", "郎郞", "朗朗", "羽羽", "海海", "祐祐", "禎禎", "德德", "瀬瀨", "蓮蓮",
+    "鴎鷗", "躯軀", "庄荘", "舘館", "柳栁", "籠篭", "藪薮", "檜桧", "萩萩", "櫛櫛",
+)
+_KANJI_VARIANTS: dict[str, set[str]] = {}
+for _g in _KANJI_VARIANT_GROUPS:
+    for _c in _g:
+        _KANJI_VARIANTS.setdefault(unicodedata.normalize("NFKC", _c), set()).update(_g)
+_KANJI_CANON = {c: unicodedata.normalize("NFKC", g[0]) for g in _KANJI_VARIANT_GROUPS for c in g}
+_KANJI_CANON.update({unicodedata.normalize("NFKC", c): unicodedata.normalize("NFKC", g[0])
+                     for g in _KANJI_VARIANT_GROUPS for c in g})
+# 異体字の選択子（葛󠄀 のように字の後ろに付いて字形を指定する見えない文字）
+_VS_CHARS = "\ufe00-\ufe0f\U000e0100-\U000e01ef"
+_VS_OPT = f"[{_VS_CHARS}]?"
+_VS_RE = re.compile(f"[{_VS_CHARS}]")
+
+
 def tolerant_pattern(value: str) -> str:
     """値の完全一致(re.escape)の代わりに、全角/半角の数字・ハイフン類・スペースの
     表記ゆれを許容する正規表現パターン文字列を作る。
@@ -118,7 +142,7 @@ def tolerant_pattern(value: str) -> str:
             # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
             parts.append(f"{_SPACE_CLASS}*")
         elif len(nc) == 1:
-            alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ())}
+            alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ()), *_KANJI_VARIANTS.get(nc, ())}
             if nc.isascii() and nc.isalpha():
                 # 英字は大文字/小文字を問わない（Mizuho ⇔ MIZUHO ⇔ ｍｉｚｕｈｏ）
                 for other in (nc.lower(), nc.upper()):
@@ -129,8 +153,9 @@ def tolerant_pattern(value: str) -> str:
                 parts.append("(?:" + "|".join(re.escape(x) for x in sorted(alts, key=len, reverse=True)) + ")")
         else:  # ㈱ のように複数文字に展開される文字は、そのままの形だけ
             parts.append(re.escape(c))
-    # 文字の間に挿入されうる空白を許容する(値自体が空白を含む位置は上で処理済み)
-    return f"{_SPACE_CLASS}*".join(parts)
+    # 文字の間に挿入されうる空白を許容する(値自体が空白を含む位置は上で処理済み)。
+    # 字の後ろの異体字の選択子も許す
+    return f"{_VS_OPT}{_SPACE_CLASS}*".join(parts) + (_VS_OPT if parts else "")
 
 
 def _build_width_variants() -> dict[str, list[str]]:
@@ -1355,8 +1380,10 @@ def render_pdf_pages(pdf_bytes: bytes, max_pages: int = 10, scale: float = 1.5, 
 
 def _norm_char(c: str) -> str:
     """照合用の文字正規化: 全角/半角の差・英字の大文字/小文字・ハイフン類の字種差を吸収する"""
+    if _VS_RE.fullmatch(c):
+        return ""  # 異体字の選択子は字形の指定だけなので照合では無視する
     c = unicodedata.normalize("NFKC", c)
-    c = "".join(ch.lower() if ch.isascii() else ch for ch in c)
+    c = "".join(ch.lower() if ch.isascii() else _KANJI_CANON.get(ch, ch) for ch in c)
     # ハイフン・ダッシュ類はすべて '-' に寄せる
     return "".join("-" if ch in HYPHEN_CHARS else ch for ch in c)
 
