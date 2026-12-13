@@ -1776,6 +1776,42 @@ def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     return text, total
 
 
+# CSV の列の区切り（, と、前後の空白・囲みの "）。値が列をまたぐ（姓,名）ときに、文字の間に入る
+_CSV_SEP = r'[ \t]*"?[ \t]*,[ \t]*"?[ \t]*'
+_CSV_SEP_RE = re.compile(_CSV_SEP)
+
+
+def _csv_split_rules(rules: list[MaskRule]) -> list[MaskRule]:
+    """値そのもののルールを、文字の間に列の区切りが入っても一致する形にする（CSV 用）"""
+    joiner = f"{_VS_OPT}{_SPACE_CLASS}*"
+    out = []
+    for r in rules:
+        if not r.literal or joiner not in r.pattern.pattern:
+            continue
+        pat = r.pattern.pattern.replace(joiner, f"{_VS_OPT}(?:{_CSV_SEP}|{_SPACE_CLASS}*)")
+        try:
+            out.append(MaskRule(pattern=re.compile(pat), label=r.label, literal=True))
+        except re.error:
+            continue
+    return out
+
+
+def _mask_csv_split_values(text: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """CSV で列に分けて入れた値（鈴木,一郎）を置き換える。列がずれないよう、区切りは残して
+    先の列にラベルを入れ、後の列を空にする"""
+    total = 0
+    for rule in _csv_split_rules(rules):
+        def fix(m):
+            nonlocal total
+            seps = _CSV_SEP_RE.findall(m.group(0))
+            if not seps:
+                return m.group(0)
+            total += 1
+            return rule.label + "".join(x.strip(" \t") for x in seps)
+        text = rule.pattern.sub(fix, text)
+    return text, total
+
+
 def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -> int:
     suffix = input_path.suffix.lower()
     text, enc, bom = _read_text_bytes(input_path.read_bytes())
@@ -1788,6 +1824,9 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
         count += n
     new_text, n = _mask_encoded_words(new_text, rules)  # メールの件名の形・Base64 の語
     count += n
+    if suffix == ".csv":  # 列に分けて入れた値（姓,名）
+        new_text, n = _mask_csv_split_values(new_text, rules)
+        count += n
     if suffix == ".md":
         new_text, n = _apply_markup_rules(new_text, rules, markdown=True)
         count += n
@@ -2428,6 +2467,17 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
         import html as _html
         text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
     flagged = audit_text_blob(text, literal_texts, regex_rules, generalize, unit="行")
+    if suffix == ".csv" and literal_texts:  # 列に分けて入れた値（姓,名）
+        seen = {h for f in flagged for h in f["hits"]}
+        for i, line in enumerate(text.splitlines()):
+            if "," not in line:
+                continue
+            for f in audit_text_blob(_CSV_SEP_RE.sub("", line), literal_texts, None, False,
+                                     unit=f"行{i + 1}（列の区切りを除いた文字）"):
+                f["hits"] = [h for h in f["hits"] if h not in seen]
+                if f["hits"]:
+                    f["location"] = f"行{i + 1}（列の区切りを除いた文字）"
+                    flagged.append(f)
     # メールの件名・差出人の形（=?…?=）や Base64 で書かれた値（ログ等）
     seen = {h for f in flagged for h in f["hits"]}
     for i, line in enumerate(text.splitlines()):
