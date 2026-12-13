@@ -38,3 +38,12 @@ def test_other_words_untouched(tmp_path):
     src.write_text("株式会社ほか 1号 ケース\n", encoding="utf-8")
     process_file(src, out, build_literal_rules([("株式会社瑞穂野", "《マスク》"), ("1号機", "《マスク》")]))
     assert out.read_text(encoding="utf-8") == "株式会社ほか 1号 ケース\n"
+
+
+def test_core_company_name_offered_as_candidate():
+    """正式名（株式会社〇〇）のほかに、種類を付けずに書いた所があれば、〇〇も候補に並べる（55周目）"""
+    from mask_tool import scan_text_candidates
+    got = {c["value"] for c in scan_text_candidates("納入先: 株式会社瑞穂野ケミカル 御中\n瑞穂野ケミカルの第3ライン")}
+    assert {"株式会社瑞穂野ケミカル", "瑞穂野ケミカル"} <= got, got
+    only = {c["value"] for c in scan_text_candidates("納入先: 株式会社瑞穂野ケミカル 御中\n以上")}
+    assert "瑞穂野ケミカル" not in only, "正式名の中にしか無ければ並べない"

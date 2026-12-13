@@ -1994,6 +1994,17 @@ def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) ->
         except re.error:
             pass
 
+    # 会社名から会社の種類（株式会社・(株) 等）を除いた名前。文書の別の所に種類を付けずに書かれて
+    # いる（「瑞穂野ケミカルの設備」）と、正式名だけを選んでも残るので、候補として並べる
+    for r in list(results):
+        core = _CORP_TOKEN.sub("", r["value"]).strip(" 　")
+        if len(core) < 2 or core == r["value"] or core in seen:
+            continue
+        rest = re.sub(tolerant_pattern(r["value"]), "\0", text)  # 正式名で書かれた所を除いて探す
+        if re.search(tolerant_pattern(core), rest):
+            seen.add(core)
+            results.append({"value": core, "label": "会社名(株式会社等を除いた名前)"})
+
     return results
 
 
