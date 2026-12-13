@@ -2432,11 +2432,29 @@ _HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|prompt
                               rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText)\b')
 
 
-def _iter_human_text_attrs(root):
+# ピボットテーブル・スライサー・タイムラインは、元の表の値を属性に写して持つ（元データの s v="…"・項目名 n・
+# 見出し caption 等。109周目: 書式パターンの値が残っていた）。参照し合う名前（name・sourceName）は
+# 同じルールで同じ文字になるので、そろったまま変わる
+_PIVOT_PARTS = ("xl/pivotCache/", "xl/pivotTables/", "xl/slicers/", "xl/slicerCaches/", "xl/timelines/",
+                "xl/timelineCaches/")
+_PIVOT_TEXT_ATTRS = {"n", "name", "caption", "sourceName", "uniqueName", "displayFolder"}
+
+
+def _is_pivot_part(name: str) -> bool:
+    return name.startswith(_PIVOT_PARTS) and name.endswith(".xml")
+
+
+def _iter_human_text_attrs(root, pivot: bool = False):
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
         owner = _local_name(el.tag)
+        if pivot:
+            for key, val in el.attrib.items():
+                local = _local_name(key)
+                if val and ((local == "v" and owner == "s") or local in _PIVOT_TEXT_ATTRS):
+                    yield el, key, val
+            continue
         for key, val in el.attrib.items():
             local = _local_name(key)
             if not val or key.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"):
@@ -2458,14 +2476,16 @@ def _iter_ooxml_human_attr_texts(source):
                 if not name.endswith(".xml"):
                     continue
                 data = z.read(name)
-                if not _HUMAN_ATTR_HINT.search(data):
+                pivot = _is_pivot_part(name)
+                if not pivot and not _HUMAN_ATTR_HINT.search(data):
                     continue
                 try:
                     root = etree.fromstring(data)
                 except etree.XMLSyntaxError:
                     continue
-                for el, key, val in _iter_human_text_attrs(root):
-                    yield f"代替テキスト・ヒント等({name.split('/')[-1]} の {_local_name(el.tag)}/{_local_name(key)})", val
+                kind = "ピボットテーブル・スライサー" if pivot else "代替テキスト・ヒント等"
+                for el, key, val in _iter_human_text_attrs(root, pivot):
+                    yield f"{kind}({name.split('/')[-1]} の {_local_name(el.tag)}/{_local_name(key)})", val
     except (zipfile.BadZipFile, OSError):
         return
 
@@ -2491,7 +2511,7 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
         is_rels = name.endswith(".rels")
         is_word = name.startswith("word/") and name.endswith(".xml")
         is_ppt = name.startswith("ppt/") and name.endswith(".xml")
-        has_attrs = name.endswith(".xml") and _HUMAN_ATTR_HINT.search(data) is not None
+        has_attrs = name.endswith(".xml") and (_HUMAN_ATTR_HINT.search(data) is not None or _is_pivot_part(name))
         if not (is_rels or is_word or is_ppt or has_attrs):
             new_items.append((info, data))
             continue
@@ -2530,7 +2550,7 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
                         el.text = new
                         n += k
         if has_attrs:
-            for el, key, val in _iter_human_text_attrs(root):
+            for el, key, val in _iter_human_text_attrs(root, _is_pivot_part(name)):
                 new, k = apply_rules(val, rules)
                 if k:
                     el.set(key, new)
