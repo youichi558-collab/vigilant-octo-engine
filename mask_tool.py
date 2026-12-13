@@ -4950,6 +4950,32 @@ def _w_on(el) -> bool:
     return el.get(f"{{{_W_NS}}}val", "true").lower() not in ("0", "false", "off")
 
 
+def _docx_run_white_on_white(r, rpr, w: str) -> bool:
+    """白い文字で、文字・段落・表のセル・図形のどれにも塗りが無い（白い紙の上で見えない）"""
+    color = rpr.find(f"{w}color")
+    if color is None or (color.get(f"{w}val") or "").upper() not in ("FFFFFF", "WHITE"):
+        return False
+    if rpr.find(f"{w}highlight") is not None:
+        return False
+
+    def shaded(el):
+        shd = el.find(f"{w}shd") if el is not None else None
+        fill = (shd.get(f"{w}fill") or "auto").upper() if shd is not None else "AUTO"
+        return fill not in ("AUTO", "FFFFFF")
+
+    if shaded(rpr):
+        return False
+    for a in r.iterancestors():
+        tag = a.tag.rsplit("}", 1)[-1]
+        if tag == "p" and shaded(a.find(f"{w}pPr")):
+            return False
+        if tag == "tc" and shaded(a.find(f"{w}tcPr")):
+            return False
+        if tag == "txbxContent":
+            return False  # 図形の中（図形の塗りは別の所にあり、見えているか分からない）
+    return True
+
+
 def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
     """Word の隠し文字（書式・スタイルの「隠し文字」）を取り除き、黒い蛍光ペン・黒い網掛けに黒い文字
     （黒塗りのつもりで塗っただけの文字）を同じ長さの ■ にする。どちらも画面では読めないので、見て
@@ -4970,8 +4996,10 @@ def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
                     hidden_styles.add(style.get(f"{w}styleId"))
         except etree.XMLSyntaxError:
             pass
-    hidden, black = 0, 0
+    hidden, black, n_white = 0, 0, 0
     new_items, changed = [], False
+    doc_xml = dict((i.filename, d) for i, d in items).get("word/document.xml", b"")
+    has_background = b"<w:background" in doc_xml
     for info, data in items:
         name = info.filename
         if not (name.startswith("word/") and name.endswith(".xml")) or b"<w:r" not in data and b":r>" not in data:
@@ -5004,6 +5032,8 @@ def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
                     is_black = ((hl is not None and hl.get(f"{w}val") == "black")
                                 or (shd is not None and (shd.get(f"{w}fill") or "").upper() == "000000"))
             if not (is_hidden or is_black):
+                if rpr is not None and _docx_run_white_on_white(r, rpr, w) and not has_background:
+                    n_white += sum(len((t.text or "").strip()) for t in r.iter(f"{w}t"))
                 continue
             for t in r.iter(f"{w}t"):
                 if not t.text:
@@ -5028,6 +5058,9 @@ def _strip_docx_hidden_text(path: Path) -> tuple[int, int]:
     if hidden:
         _warn(f"Word の隠し文字（画面・印刷に出ない文字。{hidden}文字）を取り除きました"
               "（見て確認するときに気づけず、ファイルには残って読めるため）")
+    if n_white:
+        _warn(f"白い文字（白い紙の上で見えない文字。{n_white}文字）があります。中の文字もマスクの対象ですが、"
+              "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
     if black:
         _warn(f"黒い蛍光ペン・黒い網掛けで塗っただけの文字（{black}文字）を ■ に置き換えました"
               "（見た目は黒い帯でも文字は残り、コピーで読めるため。帯の長さはそのままです）")
@@ -6243,6 +6276,27 @@ def _warn_dropped_ooxml_parts(input_path: Path, output_path: Path) -> None:
               "必要なら元のファイルで確認してください）: " + "、".join(dict.fromkeys(lost)))
 
 
+def _xlsx_rgb(color) -> str | None:
+    """openpyxl の色を RRGGBB で返す（テーマ・色番号の色は分からないので None）"""
+    rgb = getattr(color, "rgb", None) if color is not None else None
+    if getattr(color, "type", "rgb") != "rgb" or not isinstance(rgb, str) or len(rgb) < 6:
+        return None
+    return rgb[-6:].upper()
+
+
+def _xlsx_text_invisible(cell) -> bool:
+    """文字の色が背景と同じ（白い文字で塗りなし・塗りと同じ色の文字）"""
+    font = _xlsx_rgb(getattr(cell.font, "color", None))
+    if font is None:
+        return False
+    fill = cell.fill
+    if getattr(fill, "fill_type", None) in (None, "none"):
+        return font == "FFFFFF"
+    if fill.fill_type == "solid":
+        return _xlsx_rgb(fill.fgColor) == font
+    return False
+
+
 def _xlsx_hidden_places(wb) -> list[str]:
     """画面に見えない所にある値の場所（非表示のシート・値のある非表示の行と列・;;; で隠したセル）"""
     from openpyxl.utils import get_column_letter
@@ -6258,7 +6312,7 @@ def _xlsx_hidden_places(wb) -> list[str]:
             if d.hidden:
                 lo, hi = (d.min or 0), (d.max or 0)
                 cols.update(range(lo, hi + 1) if lo and hi else [])
-        hr, hc, fmt = set(), set(), []
+        hr, hc, fmt, same = set(), set(), [], []
         for row in ws.iter_rows():
             for c in row:
                 if c.value in (None, ""):
@@ -6269,6 +6323,8 @@ def _xlsx_hidden_places(wb) -> list[str]:
                     hc.add(c.column)
                 if isinstance(c.number_format, str) and c.number_format.replace(" ", "").startswith(";;;"):
                     fmt.append(c.coordinate)
+                elif _xlsx_text_invisible(c):
+                    same.append(c.coordinate)
         parts = []
         if hr:
             parts.append("行 " + ",".join(str(r) for r in sorted(hr)[:10]) + ("…" if len(hr) > 10 else ""))
@@ -6276,6 +6332,8 @@ def _xlsx_hidden_places(wb) -> list[str]:
             parts.append("列 " + ",".join(get_column_letter(x) for x in sorted(hc)[:10]) + ("…" if len(hc) > 10 else ""))
         if fmt:
             parts.append("表示形式 ;;; で隠したセル " + ",".join(fmt[:10]) + ("…" if len(fmt) > 10 else ""))
+        if same:
+            parts.append("背景と同じ色の文字のセル " + ",".join(same[:10]) + ("…" if len(same) > 10 else ""))
         if parts:
             out.append(f"シート「{ws.title}」の" + "・".join(parts))
     return out

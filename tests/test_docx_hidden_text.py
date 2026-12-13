@@ -72,3 +72,14 @@ def test_visible_highlight_kept(tmp_path):
     warnings = process_file(src, out, RULES)
     assert _body(out) == "注意事項見出し自動の色"
     assert not any("黒い蛍光ペン" in w or "隠し文字" in w for w in warnings), warnings
+
+
+def test_white_text_warned(tmp_path):
+    # 白い文字（白い紙の上で見えない）は知らせる。網掛けの上・表の塗ったセルの白い文字は見えるので知らせない（75周目）
+    src = _doc(tmp_path, '<w:r><w:t xml:space="preserve">見える </w:t></w:r>'
+                         '<w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>旧客先 SECRETCO</w:t></w:r>')
+    out = tmp_path / "out.docx"
+    warnings = process_file(src, out, RULES)
+    assert any("白い文字" in w for w in warnings), warnings
+    src2 = _doc(tmp_path, '<w:r><w:rPr><w:color w:val="FFFFFF"/><w:shd w:val="clear" w:fill="1F4E79"/></w:rPr><w:t>見出し</w:t></w:r>')
+    assert not any("白い文字" in w for w in process_file(src2, tmp_path / "o2.docx", RULES))

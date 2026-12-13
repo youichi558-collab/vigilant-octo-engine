@@ -43,3 +43,23 @@ def test_nothing_hidden_no_warning(tmp_path):
     src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
     wb.save(src)
     assert not any("見えない" in w for w in process_file(src, out, RULES))
+
+
+def test_same_color_text_warned(tmp_path):
+    # 白い文字（塗りなし）・塗りと同じ色の文字は画面に見えない（75周目）
+    from openpyxl.styles import Font, PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "見える"
+    ws["C3"] = "SECRETCO"
+    ws["C3"].font = Font(color="FFFFFFFF")
+    ws["D4"] = "旧単価"
+    ws["D4"].font = Font(color="FF336699")
+    ws["D4"].fill = PatternFill("solid", fgColor="FF336699")
+    ws["E5"] = "白地に黒"
+    ws["E5"].font = Font(color="FFFFFFFF")
+    ws["E5"].fill = PatternFill("solid", fgColor="FF000000")  # 黒地に白い文字は見える
+    src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
+    wb.save(src)
+    msg = " ".join(w for w in process_file(src, out, RULES) if "見えない" in w)
+    assert "C3" in msg and "D4" in msg and "E5" not in msg, msg
