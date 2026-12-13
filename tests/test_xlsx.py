@@ -295,3 +295,45 @@ def test_defined_name_still_computes(tmp_path):
     x = zipfile.ZipFile(tmp_path / "out.ods").read("content.xml").decode()
     cells = re.findall(r'table:formula="[^"]*"[^>]*?office:value="([^"]*)"', x)
     assert "Err:" not in x and sorted(cells) == ["96", "96"], cells
+
+
+# ---------- 21周目: 保存し直すときに落ちる部品 ----------
+# Excelは openpyxl で読み込んで保存し直すため、扱えない部品（スレッド形式のコメント等）は
+# 黙って出力から無くなっていた。マスクではなく欠落なので、そう分かるように警告する。
+
+def _threaded_comment_book(path):
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "x"
+    wb.save(path)
+    tc = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ThreadedComments '
+          'xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+          '<threadedComment ref="A1" dT="2024-01-01T00:00:00.00" personId="{AAAAAAAA-0000-0000-0000-000000000001}" '
+          'id="{BBBBBBBB-0000-0000-0000-000000000001}"><text>山田工業に確認</text></threadedComment></ThreadedComments>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships '
+            'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdT" '
+            'Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
+            'Target="../threadedComments/threadedComment1.xml"/></Relationships>')
+    rewrite_zip(path, {"[Content_Types].xml": lambda x: x.replace(
+        "</Types>", '<Override PartName="/xl/threadedComments/threadedComment1.xml" '
+        'ContentType="application/vnd.ms-excel.threadedcomments+xml"/></Types>')},
+        add={"xl/threadedComments/threadedComment1.xml": tc, "xl/worksheets/_rels/sheet1.xml.rels": rels})
+    return path
+
+
+def test_dropped_threaded_comments_are_reported(tmp_path):
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = _threaded_comment_book(tmp_path / "in.xlsx")
+    out = tmp_path / "out.xlsx"
+    warnings = process_file(src, out, build_literal_rules([("山田工業", "《マスク》")]))
+    assert ooxml_leaks(out, ["山田工業"]) == {}
+    assert any("欠落" in w and "スレッド形式のコメント" in w for w in warnings), warnings
+
+
+def test_no_dropped_warning_for_plain_book(tmp_path, secret_map):
+    from app import build_literal_rules
+    from mask_tool import process_file
+    src = make_xlsx(tmp_path / "in.xlsx", secret_map)
+    out = tmp_path / "out.xlsx"
+    warnings = process_file(src, out, build_literal_rules([(secret_map["company"], "《マスク》")]))
+    assert not any("欠落" in w for w in warnings), warnings

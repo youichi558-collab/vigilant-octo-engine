@@ -3503,6 +3503,77 @@ def _xlsx_number_text(val) -> str:
     return str(val)
 
 
+# 保存し直したときに無くなっても知らせなくてよい部品（中身がもともと要らない・意図して捨てるもの）
+# sharedStrings: 文字はセルの中に移る（openpyxl はセルに直接書く）
+_DROP_OK = ("thumbnail", "calcChain", "printerSettings", ".person+xml", "sharedStrings")
+# 無くなったときに知らせる名前（Content-Type の一部 → 画面に出す名前）
+_DROP_NAMES = (
+    ("threadedcomments", "スレッド形式のコメント（返信できるコメント。Excelが一緒に保存するメモ形式の写しは残ります）"),
+    ("pivotTable", "ピボットテーブル"),
+    ("pivotCache", "ピボットテーブルの元データ"),
+    ("slicer", "スライサー"),
+    ("timeline", "タイムライン"),
+    ("connections", "外部データの接続"),
+    ("queryTable", "クエリ"),
+    ("customXml", "ユーザー定義のデータ"),
+    ("vbaProject", "マクロ"),
+    ("ink", "手書きの書き込み"),
+    ("model", "データモデル"),
+)
+
+
+def _ooxml_part_kinds(path: Path) -> "collections.Counter":
+    """ZIP内の部品を種類（Content-Type）ごとに数える。部品の名前が付け替わっても比べられる"""
+    import collections
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        try:
+            ct = z.read("[Content_Types].xml").decode("utf-8")
+        except KeyError:
+            return collections.Counter()
+    overrides = dict(re.findall(r'PartName="/([^"]+)"\s+ContentType="([^"]+)"', ct))
+    defaults = {e.lower(): t for e, t in re.findall(r'Extension="([^"]+)"\s+ContentType="([^"]+)"', ct)}
+    kinds = collections.Counter()
+    for n in names:
+        if n.endswith("/") or n == "[Content_Types].xml":
+            continue
+        t = overrides.get(n) or defaults.get(n.rsplit(".", 1)[-1].lower(), "")
+        if t.endswith("relationships+xml"):
+            continue
+        if n == "docProps/custom.xml" and b"<property" not in _zip_read(path, n):
+            continue  # 項目の無いユーザー設定のプロパティ（無くなっても失うものが無い）
+        kinds[(t, "thumbnail" if "thumbnail" in n else "customXml" if n.startswith("customXml/") else "")] += 1
+    return kinds
+
+
+def _zip_read(path: Path, name: str) -> bytes:
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        return z.read(name)
+
+
+def _warn_dropped_ooxml_parts(input_path: Path, output_path: Path) -> None:
+    try:
+        before, after = _ooxml_part_kinds(input_path), _ooxml_part_kinds(output_path)
+    except Exception:  # noqa: BLE001
+        return
+    lost = []
+    for (t, hint), n in before.items():
+        if after.get((t, hint), 0) >= n:
+            continue
+        key = f"{t} {hint}"
+        if any(ok in key for ok in _DROP_OK):
+            continue
+        name = next((label for k, label in _DROP_NAMES if k.lower() in key.lower()), None)
+        if not name and "custom-properties" in t:
+            name = "ユーザー設定のプロパティ"
+        lost.append(name or f"その他の部品（{t.rsplit('/', 1)[-1] or '種類不明'}）")
+    if lost:
+        _warn("保存し直すときに、次の部分が出力から無くなりました（マスクではなく欠落です。"
+              "必要なら元のファイルで確認してください）: " + "、".join(dict.fromkeys(lost)))
+
+
 def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     try:
@@ -3617,6 +3688,8 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
     _quote_masked_sheet_refs(output_path)
     _fix_masked_defined_names(output_path)
+    # Excelは読み込んで保存し直すので、ライブラリが扱えない部品は黙って落ちる。欠落を知らせる
+    _warn_dropped_ooxml_parts(input_path, output_path)
     return total
 
 
