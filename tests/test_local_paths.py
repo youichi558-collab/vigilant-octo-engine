@@ -1,0 +1,132 @@
+"""Office が自動で書き込む「手元のフォルダーの場所」を消すこと（14周目）。
+
+Excel は保存した場所を xl/workbook.xml の x15ac:absPath に書き込む
+（C:\\Users\\<Windowsのユーザー名>\\Documents\\<客先名>様\\…）。Word はテンプレートの場所、
+どの形式も別ファイルへのリンク先をフルパスで持つ。画面には出ず、入力した値とも関係なく、
+利用者名・客先名のフォルダー構成がそのまま社外に出る。
+"""
+import base64
+import io
+import json
+
+import pytest
+
+from builders import make_docx, make_pptx, make_xlsx, rewrite_zip
+from leak_check import ooxml_leaks
+from mask_tool import process_file
+
+USER = "suzuki.ichiro"
+FOLDER = "瑞穂野ケミカル様"
+PATH = f"C:\\Users\\{USER}\\Documents\\{FOLDER}\\2026"
+LEAKS = [USER, FOLDER]
+
+ABS_PATH = ('<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+            '<mc:Choice Requires="x15"><x15ac:absPath url="' + PATH + '\\" '
+            'xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"/>'
+            '</mc:Choice></mc:AlternateContent>')
+
+
+def _external_rel(rid: str, target: str) -> str:
+    return (f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            f'relationships/hyperlink" Target="{target}" TargetMode="External"/>')
+
+
+def _add_rel(rels_name: str, rel: str):
+    return {rels_name: lambda x: x.replace("</Relationships>", rel + "</Relationships>")}
+
+
+@pytest.fixture
+def secret_map(secrets):
+    return dict(zip(("company", "person", "phone", "equip"), secrets))
+
+
+def test_xlsx_abs_path_removed(tmp_path, rules, secret_map):
+    src = make_xlsx(tmp_path / "in.xlsx", secret_map, with_image=False)
+    rewrite_zip(src, {"xl/workbook.xml": lambda x: x.replace("<sheets>", ABS_PATH + "<sheets>", 1)})
+    assert ooxml_leaks(src, LEAKS), "前提: 保存場所が入っている"
+    out = tmp_path / "out.xlsx"
+    warnings = process_file(src, out, rules)
+    assert ooxml_leaks(out, LEAKS) == {}
+    import openpyxl
+    openpyxl.load_workbook(out)  # 開ける（Excel は保存し直すときに absPath を捨てるので警告は出ない）
+
+
+@pytest.mark.parametrize("target", [
+    f"file:///{PATH.replace(chr(92), '/')}/見積.xlsx",
+    f"{PATH}\\見積.xlsx",
+    f"\\\\fileserver\\{USER}\\{FOLDER}\\見積.xlsx",
+    f"../../{USER}/{FOLDER}/見積.xlsx",
+])
+@pytest.mark.parametrize("maker,rels", [
+    (make_docx, "word/_rels/document.xml.rels"),
+    (make_pptx, "ppt/slides/_rels/slide1.xml.rels"),
+])
+def test_link_to_local_file_keeps_only_file_name(tmp_path, rules, secret_map, maker, rels, target):
+    """別ファイルへのリンク先（手元・共有フォルダーのパス）は、ファイル名だけを残す"""
+    name = {"make_docx": "in.docx", "make_xlsx": "in.xlsx", "make_pptx": "in.pptx"}[maker.__name__]
+    src = maker(tmp_path / name, secret_map)
+    rewrite_zip(src, _add_rel(rels, _external_rel("rIdLocal1", target)))
+    assert ooxml_leaks(src, LEAKS), "前提: リンク先にフォルダーが入っている"
+    out = tmp_path / ("out_" + name)
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, LEAKS) == {}
+    import zipfile
+    assert "見積.xlsx" in zipfile.ZipFile(out).read(rels).decode()
+
+
+@pytest.mark.parametrize("target", [
+    f"file:///{PATH.replace(chr(92), '/')}/見積.xlsx",
+    f"\\\\fileserver\\{USER}\\{FOLDER}\\見積.xlsx",
+])
+def test_xlsx_cell_link_to_local_file(tmp_path, rules, target):
+    import zipfile
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "見積はこちら"
+    wb.active["A1"].hyperlink = target
+    src = tmp_path / "in.xlsx"
+    wb.save(src)
+    assert ooxml_leaks(src, LEAKS), "前提: リンク先にフォルダーが入っている"
+    out = tmp_path / "out.xlsx"
+    warnings = process_file(src, out, rules)
+    assert ooxml_leaks(out, LEAKS) == {}
+    rels = zipfile.ZipFile(out).read("xl/worksheets/_rels/sheet1.xml.rels").decode()
+    assert "見積.xlsx" in rels
+    assert any("フォルダー" in w for w in warnings), warnings
+
+
+def test_web_link_is_kept(tmp_path, rules, secret_map):
+    """社外のWebページへのリンクはそのまま（パスではない）"""
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    url = "https://www.example.com/catalog/a/b.pdf"
+    rewrite_zip(src, _add_rel("word/_rels/document.xml.rels", _external_rel("rIdWeb1", url)))
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    import zipfile
+    assert url in zipfile.ZipFile(out).read("word/_rels/document.xml.rels").decode()
+
+
+def test_word_template_path_removed(tmp_path, rules, secret_map):
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    tpl = f"file:///{PATH.replace(chr(92), '/')}/社内書式.dotm"
+    rel = ('<Relationship Id="rIdTpl" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+           f'relationships/attachedTemplate" Target="{tpl}" TargetMode="External"/>')
+    rewrite_zip(src, {"word/_rels/document.xml.rels":
+                      lambda x: x.replace("</Relationships>", rel + "</Relationships>")})
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, LEAKS) == {}
+
+
+def test_screen_reports_removed_paths(tmp_path, secrets, secret_map):
+    from app import app
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, _add_rel("word/_rels/document.xml.rels",
+                              _external_rel("rIdLocal1", f"{PATH}\\見積.xlsx")))
+    c = app.test_client()
+    r = c.post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"), "val_0": secrets[0]},
+               content_type="multipart/form-data")
+    assert r.status_code == 200
+    assert ooxml_leaks(r.data, LEAKS) == {}
+    warnings = json.loads(base64.b64decode(r.headers["X-Mask-Warnings"]).decode())
+    assert any("フォルダー" in w for w in warnings), warnings

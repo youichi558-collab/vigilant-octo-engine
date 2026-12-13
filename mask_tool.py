@@ -439,6 +439,72 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     return xml, total
 
 
+# Office が自動で書き込む「手元のフォルダーの場所」。Excel は保存した場所を absPath に、
+# Word はテンプレートの場所を、どの形式も別ファイルへのリンク先をフルパスで持つ
+# （C:\\Users\\<Windowsのユーザー名>\\Documents\\<客先名>様\\…）。画面に出ず、入力した値とも
+# 関係なく利用者名・フォルダー構成が漏れるため、値に関係なく取り除く。
+_ABS_PATH_BLOCK = re.compile(
+    r"<mc:AlternateContent\b[^>]*>(?:(?!</mc:AlternateContent>).)*?absPath\b"
+    r"(?:(?!</mc:AlternateContent>).)*?</mc:AlternateContent>", re.S)
+_ABS_PATH_ELEM = re.compile(r"<(?:\w+:)?absPath\b[^>]*?(?:/>|>.*?</(?:\w+:)?absPath>)", re.S)
+_EXTERNAL_REL = re.compile(r"<Relationship\b[^>]*?TargetMode=\"External\"[^>]*?>")
+_WEB_TARGET = re.compile(r"(?i)^(?:https?|mailto|tel|ftp|news|urn):")
+
+
+def _local_target_basename(target: str) -> str | None:
+    """リンク先が手元・共有フォルダーのパスなら、ファイル名だけにしたものを返す（Web等は None）"""
+    import html as _html
+    from urllib.parse import unquote
+    t = _html.unescape(target)
+    if _WEB_TARGET.match(t) or ("/" not in t and "\\" not in t):
+        return None
+    base = re.split(r"[\\/]", unquote(t).rstrip("\\/"))[-1]
+    return base.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+
+
+def _strip_local_paths(path: Path) -> int:
+    """保存場所（absPath）を消し、別ファイルへのリンク先・テンプレートの場所をファイル名だけにする"""
+    import zipfile
+    count = 0
+    changed = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if not (name.endswith(".rels") or name.endswith(".xml")):
+                continue
+            try:
+                xml = z.read(name).decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            new = xml
+            if name.endswith(".xml") and "absPath" in new:
+                new, n1 = _ABS_PATH_BLOCK.subn("", new)
+                new, n2 = _ABS_PATH_ELEM.subn("", new)
+                count += n1 + n2
+            if name.endswith(".rels"):
+                def fix(m):
+                    nonlocal count
+                    tag = m.group(0)
+                    tm = re.search(r'Target="([^"]*)"', tag)
+                    base = _local_target_basename(tm.group(1)) if tm else None
+                    if base is None:
+                        return tag
+                    count += 1
+                    return tag[:tm.start(1)] + base + tag[tm.end(1):]
+                new = _EXTERNAL_REL.sub(fix, new)
+            if new != xml:
+                changed[name] = new.encode("utf-8")
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+    if count:
+        _warn(f"保存したフォルダーの場所・別ファイルへのリンク先のフォルダー（{count}件）を取り除きました"
+              "（Windowsのユーザー名やフォルダー名が入るため。リンク先はファイル名だけ残します）")
+    return count
+
+
 def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
     import zipfile
@@ -2140,6 +2206,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
+    _strip_local_paths(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
@@ -2989,6 +3056,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
+    _strip_local_paths(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     # 置き換えたシート名を参照する数式に引用符を付ける（付けないと数式エラーになる）
     _quote_masked_sheet_refs(output_path)
@@ -3224,6 +3292,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_links_and_fields(output_path, rules)
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
+    _strip_local_paths(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
     _quote_masked_sheet_refs(output_path)  # グラフが参照する埋め込みExcelのシート名
     return total
