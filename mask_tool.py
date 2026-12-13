@@ -780,9 +780,114 @@ def _strip_png_metadata(data: bytes) -> bytes | None:
 
 
 def _strip_image_metadata(data: bytes) -> bytes | None:
-    """埋め込み情報を取り除いた画像を返す（JPEG/PNG）。変わらない・対象外なら None"""
-    new = _strip_jpeg_metadata(data) if data[:2] == b"\xff\xd8" else _strip_png_metadata(data)
+    """埋め込み情報を取り除いた画像を返す（JPEG/PNG/TIFF/GIF/WebP）。変わらない・対象外なら None"""
+    if data[:2] == b"\xff\xd8":
+        new = _strip_jpeg_metadata(data)
+    elif data[:4] in (b"II*\x00", b"MM\x00*"):
+        new = _strip_tiff_metadata(data)
+    elif data[:4] == b"GIF8":
+        new = _strip_gif_metadata(data)
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        new = _strip_webp_metadata(data)
+    else:
+        new = _strip_png_metadata(data)
     return new if new is not None and new != data else None
+
+
+def _strip_tiff_metadata(data: bytes) -> bytes | None:
+    """TIFF を画素だけで作り直す（作成者・説明・文書名・EXIF 等のタグを捨てる）。
+    2ページ目以降は文書に表示されないので捨てる（隠れたページになるため）"""
+    import io
+    from PIL import Image
+    try:
+        im = Image.open(io.BytesIO(data))
+        frames = getattr(im, "n_frames", 1)
+        im.seek(0)
+        im.load()
+        comp = im.info.get("compression") or "raw"
+        mode = im.mode if im.mode in ("1", "L", "RGB", "RGBA", "CMYK") else "RGB"
+        work = im.convert(mode) if im.mode != mode else im
+        clean = Image.frombytes(work.mode, work.size, work.tobytes())
+        buf = io.BytesIO()
+        try:
+            clean.save(buf, "TIFF", compression=comp, dpi=im.info.get("dpi") or (96, 96))
+        except Exception:  # noqa: BLE001
+            buf = io.BytesIO()
+            clean.save(buf, "TIFF", compression="tiff_lzw")
+    except Exception:  # noqa: BLE001
+        return None
+    if frames > 1:
+        _warn(f"文書に貼った TIFF 画像の2ページ目以降（{frames - 1}ページ。文書には1ページ目だけが表示されます）を取り除きました")
+    return buf.getvalue()
+
+
+def _strip_gif_metadata(data: bytes) -> bytes | None:
+    """GIF のコメント・アプリの拡張（XMP 等）を捨てる。コマ（アニメーション）は残す"""
+    out = bytearray(data[:13])
+    if len(data) < 13:
+        return None
+    flags = data[10]
+    pos = 13
+    if flags & 0x80:
+        pos += 3 * (2 << (flags & 7))
+    out = bytearray(data[:pos])
+    n = len(data)
+    try:
+        while pos < n:
+            b = data[pos]
+            if b == 0x3B:  # 終わり
+                out.append(0x3B)
+                return bytes(out)
+            if b == 0x21:  # 拡張
+                label = data[pos + 1]
+                q = pos + 2
+                while data[q]:
+                    q += data[q] + 1
+                q += 1
+                block = data[pos:q]
+                if label == 0xFE:  # コメント
+                    pass
+                elif label == 0xFF and not data[pos + 3:pos + 14].startswith((b"NETSCAPE2.0", b"ANIMEXTS1.0")):
+                    pass  # XMP 等のアプリの拡張（繰り返しの指定だけ残す）
+                else:
+                    out += block
+                pos = q
+            elif b == 0x2C:  # 画像
+                q = pos + 10
+                lflags = data[pos + 9]
+                if lflags & 0x80:
+                    q += 3 * (2 << (lflags & 7))
+                q += 1  # LZW の最小符号長
+                while data[q]:
+                    q += data[q] + 1
+                q += 1
+                out += data[pos:q]
+                pos = q
+            else:
+                return None
+    except IndexError:
+        return None
+    return None
+
+
+def _strip_webp_metadata(data: bytes) -> bytes | None:
+    """WebP の EXIF・XMP の塊を捨てる（画素はそのまま）"""
+    chunks, pos, n = [], 12, len(data)
+    while pos + 8 <= n:
+        tag = data[pos:pos + 4]
+        size = int.from_bytes(data[pos + 4:pos + 8], "little")
+        body = data[pos + 8:pos + 8 + size]
+        if len(body) < size:
+            return None
+        chunks.append([tag, bytearray(body)])
+        pos += 8 + size + (size & 1)
+    kept = [c for c in chunks if c[0] not in (b"EXIF", b"XMP ")]
+    for c in kept:
+        if c[0] == b"VP8X" and c[1]:
+            c[1][0] &= ~0x0C & 0xFF  # EXIF・XMP ありの印を消す
+    body = b"WEBP" + b"".join(t + len(b).to_bytes(4, "little") + bytes(b) + (b"\x00" if len(b) & 1 else b"")
+                              for t, b in kept)
+    return b"RIFF" + len(body).to_bytes(4, "little") + body
 
 
 def _strip_ooxml_image_metadata(path: Path) -> int:
@@ -790,7 +895,8 @@ def _strip_ooxml_image_metadata(path: Path) -> int:
     changed = {}
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
-            if "/media/" in name and name.lower().endswith((".jpg", ".jpeg", ".jpe", ".jfif", ".png")):
+            if "/media/" in name and name.lower().endswith((".jpg", ".jpeg", ".jpe", ".jfif", ".png",
+                                                             ".tif", ".tiff", ".gif", ".webp")):
                 new = _strip_image_metadata(z.read(name))
                 if new is not None:
                     changed[name] = new
