@@ -2121,18 +2121,41 @@ def _paragraph_text_nodes(p_element) -> list:
     (w:sdt)等の内側のrunも含める。python-docx の para.runs / para.text はこれらの一部しか
     返さないため、そこに頼ると値が残る。ただし段落内に置かれたテキストボックスの中身
     (w:txbxContent)は別の段落として扱うので除く（二重に処理しない）。
+
+    ルビ（ふりがな）の読み w:rt は除く。読みは振った文字の直前に置かれるため、含めると
+    「鈴木」「すずき」「一郎」とつながって名前に一致しない。読みは、振った文字をマスクした
+    ときに消す（_drop_masked_ruby_readings）。
     """
     from docx.oxml.ns import qn
     txbx = qn("w:txbxContent")
+    rt = qn("w:rt")
     tags = {qn(f"w:{t}") for t in _DOCX_TEXT_TAGS}
     nodes = []
     for el in p_element.iter(*tags):
         parent = el.getparent()
+        in_reading = False
         while parent is not None and parent is not p_element and parent.tag != txbx:
+            if parent.tag == rt:
+                in_reading = True
             parent = parent.getparent()
-        if parent is p_element:
+        if parent is p_element and not in_reading:
             nodes.append(el)
     return nodes
+
+
+def _drop_masked_ruby_readings(nodes: list) -> None:
+    """文字を書き換えたルビの読み（ふりがな）を空にする。読みは名前そのものなので残さない"""
+    from docx.oxml.ns import qn
+    ruby, rt = qn("w:ruby"), qn("w:rt")
+    for n in nodes:
+        parent = n.getparent()
+        while parent is not None and parent.tag != ruby:
+            parent = parent.getparent()
+        if parent is None:
+            continue
+        for reading in parent.iter(rt):
+            for t in reading.iter(qn("w:t")):
+                t.text = ""
 
 
 def _paragraph_text(p_element) -> str:
@@ -2172,13 +2195,17 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule], preserve_space: b
                 texts[i] = head + (rule.label if not placed else "") + tail
                 placed = True
             total += 1
+    changed = []
     for n, t in zip(nodes, texts):
         if (n.text or "") != t:
             n.text = t
+            changed.append(n)
             # 先頭・末尾の空白が消えないようにする（WordprocessingML の w:t の場合。
             # DrawingML の a:t は空白をそのまま保つので付けない）
             if preserve_space:
                 n.set(qn("xml:space"), "preserve")
+    if preserve_space and changed:
+        _drop_masked_ruby_readings(changed)
     return total
 
 

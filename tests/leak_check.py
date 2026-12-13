@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 
 _TAG = re.compile(r"<[^>]*>")
+_READING = re.compile(r"<(w:rt|rPh)\b[^>]*>.*?</\1>", re.S)
 
 
 def _norm(s: str) -> str:
@@ -54,7 +55,11 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                                   data[1:].decode("utf-16-le", "ignore"),
                                   data.decode("cp932", "ignore")])
             else:
-                text = html.unescape(_TAG.sub("", data.decode("utf-8", "replace")))
+                xml = data.decode("utf-8", "replace")
+                text = html.unescape(_TAG.sub("", xml))
+                # ふりがな（Wordのルビ w:rt、Excelの読み rPh）は文字の間に挟まるので、
+                # 除いた形でも見る（「鈴木」+「すずき」+「一郎」でも「鈴木一郎」と分かる）
+                text += "\n" + html.unescape(_TAG.sub("", _READING.sub("", xml)))
                 # 属性値（name="..." descr="..." 等）にも値が入りうる
                 text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', data.decode("utf-8", "replace"))))
             hits = find_in_text(text, secrets)
