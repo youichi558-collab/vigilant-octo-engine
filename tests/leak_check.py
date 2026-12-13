@@ -10,6 +10,7 @@ PDFはページ本文・文書情報・XMPメタデータ・しおり・注釈�
 import html
 import re
 import unicodedata
+import io
 import zipfile
 from pathlib import Path
 
@@ -86,6 +87,8 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                     text += "\n" + hf.replace("\x00", "&")
                 # 属性値（name="..." descr="..." 等）にも値が入りうる
                 text += "\n" + html.unescape(" ".join(re.findall(r'="([^"]*)"', data.decode("utf-8", "replace"))))
+                # Base64 で書いた値（文書プロパティの vt:blob、図形の o:gfxdata 等）。ZIP なら中も見る
+                text += "\n" + _base64_values_text(xml)
             hits = find_in_text(text, secrets)
             if hits:
                 found[_prefix + name] = hits
@@ -220,6 +223,29 @@ def _pdf_names_text(data: bytes) -> str:
 # ---------- 画像ファイル単体 ----------
 # ツールは Pillow で読み直して書き出すので、検査は Pillow を使わず
 # ファイルのバイト列とチャンク/セグメント構造を直接調べる。
+
+def _base64_values_text(xml: str) -> str:
+    import base64
+    out = []
+    for v in re.findall(r'(?:>|=")([A-Za-z0-9+/=\s&#xA;]{12,})(?:<|")', xml):
+        v = re.sub(r"\s+|&#xA;|&#10;", "", v)
+        try:
+            raw = base64.b64decode(v + "=" * (-len(v) % 4))
+        except Exception:
+            continue
+        datas = [raw]
+        if raw[:2] == b"PK":
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                    datas += [z.read(n) for n in z.namelist()]
+            except Exception:
+                pass
+        for d in datas:
+            out += [d.decode("utf-8", "ignore"), d.decode("utf-16-le", "ignore"),
+                    d[1:].decode("utf-16-le", "ignore"), d.decode("cp932", "ignore"),
+                    html.unescape(_TAG.sub("", d.decode("utf-8", "ignore")))]
+    return "\n".join(out)
+
 
 def _byte_forms(s: str) -> list[bytes]:
     forms = [s.encode("utf-8"), s.encode("utf-16-le"), s.encode("utf-16-be")]

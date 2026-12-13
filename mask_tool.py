@@ -1594,6 +1594,134 @@ def _mask_pct_encoded(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     return _PCT_TOKEN.sub(fix, text), total
 
 
+# ---- XMLの中の Base64（文書プロパティの vt:blob、図形の o:gfxdata、Word の w:binData 等） ----
+# 値が Base64 の形で入っていると、文字の掃除にも検査にもかからず残っていた（80周目）。
+# 値全体が Base64 のものを戻し、文字として読めれば同じ文字コード・同じ形で書き直す。
+# 文字として読めない（ZIP・画像等）のに値が入っているものは中身ごと取り除く。
+_XML_B64_VALUE = re.compile(r"\s*(?:[A-Za-z0-9+/]\s*){8,}(?:=\s*){0,2}")
+
+
+def _b64_value_bytes(value: str) -> bytes | None:
+    if not _XML_B64_VALUE.fullmatch(value):
+        return None
+    t = re.sub(r"\s+", "", value)
+    if len(t) % 4:
+        return None
+    try:
+        return base64.b64decode(t, validate=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _blob_readings(raw: bytes) -> list[str]:
+    """バイト列を文字として読める限り読んだもの（ZIPなら中の部品も）。検査・判定用"""
+    import io
+    import zipfile
+    out = [raw.decode("utf-8", "ignore"), raw.decode("utf-16-le", "ignore"),
+           raw[1:].decode("utf-16-le", "ignore"), raw.decode("cp932", "ignore")]
+    if raw[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                for n in z.namelist():
+                    d = z.read(n)
+                    out += [n, d.decode("utf-8", "ignore"), d.decode("utf-16-le", "ignore"),
+                            d[1:].decode("utf-16-le", "ignore")]
+                    if d.lstrip()[:1] == b"<":
+                        import html as _html
+                        out.append(_html.unescape(re.sub(r"<[^>]*>", "", d.decode("utf-8", "ignore"))))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _blob_as_text(raw: bytes) -> tuple[str, str, bytes, bytes] | None:
+    """文字の入れ物として読めるなら (文字, 文字コード, 先頭のBOM, 末尾のNUL) を返す"""
+    for enc, bom in (("utf-16-le", b"\xff\xfe"), ("utf-8", b"\xef\xbb\xbf")):
+        if raw.startswith(bom):
+            raw = raw[len(bom):]
+            break
+    else:
+        bom = b""
+    cands = ["utf-16-le", "utf-8", "cp932"] if not bom else [enc]
+    for enc in cands:
+        if enc == "utf-16-le" and len(raw) % 2:
+            continue
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        body = text.rstrip("\x00")
+        if body and all(c.isprintable() or c in "\r\n\t" for c in body):
+            return body, enc, bom, text[len(body):].encode(enc)
+    return None
+
+
+def _mask_xml_b64_value(value: str, rules: list[MaskRule]) -> tuple[str, int, bool]:
+    """(新しい値, 置換数, 中身ごと取り除いたか)"""
+    raw = _b64_value_bytes(value)
+    if raw is None:
+        return value, 0, False
+    as_text = _blob_as_text(raw)
+    if as_text:
+        text, enc, bom, tail = as_text
+        new, n = apply_rules(text, rules)
+        if n:
+            try:
+                data = new.encode(enc)
+            except UnicodeEncodeError:
+                data = new.encode("utf-8")
+            return base64.b64encode(bom + data + tail).decode("ascii"), n, False
+    if any(r.pattern.search(t) for t in _blob_readings(raw) for r in rules):
+        return "", 1, True
+    return value, 0, False
+
+
+_XML_B64_DROPPED = [0]
+
+
+def _mask_xml_b64(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
+    """XMLの文字・属性値のうち、値全体が Base64 のものを戻して照合し、書き直す"""
+    import html
+    total = 0
+
+    def fix(raw):
+        nonlocal total
+        new, n, dropped = _mask_xml_b64_value(html.unescape(raw), rules)
+        if n:
+            total += n
+            _XML_B64_DROPPED[0] += dropped
+            return new
+        return None
+
+    def text_repl(m):
+        new = fix(m.group(1))
+        return m.group(0) if new is None else ">" + new + "<"
+
+    def attr_repl(m):
+        raw = m.group(3) if m.group(3) is not None else m.group(4)
+        new = fix(raw)
+        q = m.group(2)[0]
+        return m.group(0) if new is None else m.group(1) + q + new + q
+
+    xml = re.sub(r"<[^<>!?][^<>]*>", lambda m: _OOXML_ATTR_VALUE.sub(attr_repl, m.group(0)), xml)
+    xml = _OOXML_TEXT_SEGMENT.sub(text_repl, xml)
+    return xml, total
+
+
+def _xml_b64_readings(xml: str) -> list[str]:
+    """検査用: XMLの中の Base64 の値を戻して読んだもの"""
+    import html
+    vals = list(_OOXML_TEXT_SEGMENT.findall(xml))
+    for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
+        vals += [m.group(3) if m.group(3) is not None else m.group(4) for m in _OOXML_ATTR_VALUE.finditer(tag)]
+    out = []
+    for v in vals:
+        raw = _b64_value_bytes(html.unescape(v))
+        if raw:
+            out += _blob_readings(raw)
+    return out
+
+
 def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
     import zipfile
@@ -1625,10 +1753,16 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
             new_xml, n = _sweep_xml_text(xml, literal_rules)
             new_xml, n2 = _mask_pct_encoded(new_xml, literal_rules)
             n += n2
+            new_xml, n3 = _mask_xml_b64(new_xml, literal_rules)
+            n += n3
             if n:
                 data = new_xml.encode("utf-8")
                 total += n
         new_items.append((info, data))
+    if _XML_B64_DROPPED[0]:
+        _warn(f"ファイル内部に Base64 の形で入っていたデータのうち、値を含むもの（{_XML_B64_DROPPED[0]}件。"
+              "図形の予備のデータ・文書プロパティの値等）を取り除きました")
+        _XML_B64_DROPPED[0] = 0
 
     if total:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1665,6 +1799,8 @@ def _iter_ooxml_all_part_texts(source):
                 for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
                     for m in _OOXML_ATTR_VALUE.finditer(tag):
                         texts.append(html.unescape(m.group(3) if m.group(3) is not None else m.group(4)))
+                # Base64 の形で入った値（vt:blob・o:gfxdata 等）も戻して調べる
+                texts += _xml_b64_readings(xml)
                 # タグで分割された値も見つかるよう、文字は連結しても調べる
                 yield name, "\n".join(texts) + "\n" + "".join(_OOXML_TEXT_SEGMENT.findall(xml))
     except (zipfile.BadZipFile, OSError):
