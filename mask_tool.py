@@ -3224,6 +3224,45 @@ def _bbox_center(bbox):
     return fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
 
 
+def _remove_strokes_inside(page) -> int:
+    """これから塗る範囲（redact 注釈）にすっぽり入った線を、黒塗りの前に取り除く。
+    取り除けずに残った本数を返す。塗る範囲の注釈はいったん外し、線を消してから同じ範囲で付け直す"""
+    import fitz
+    pending = list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or [])
+    rects = [a.rect for a in pending]
+    if not rects:
+        return 0
+    targets = []
+    for d in page.get_cdrawings():
+        if "s" not in (d.get("type") or ""):
+            continue
+        r = fitz.Rect(d["rect"])
+        if r.is_empty and r.width == 0 and r.height == 0:
+            continue
+        if any((R + (-0.01, -0.01, 0.01, 0.01)).contains(r) for R in rects):
+            w = d.get("width") or 1.0
+            margin = max(10 * w, 8.0) + 2.0
+            targets.append(r + (-margin, -margin, margin, margin))
+    if not targets or not hasattr(fitz, "PDF_REDACT_TEXT_NONE"):
+        return len(targets)  # 文字を残して線だけ消す指定ができない（古い PyMuPDF）
+    for a in pending:
+        page.delete_annot(a)
+    for t in targets:
+        page.add_redact_annot(t, fill=False)
+    left = 0
+    try:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                              graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                              text=fitz.PDF_REDACT_TEXT_NONE)
+    except (TypeError, AttributeError):
+        for a in list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []):
+            page.delete_annot(a)
+        left = len(targets)
+    for r in rects:
+        page.add_redact_annot(r, fill=(0, 0, 0))
+    return left
+
+
 _STROKE_SHORT = 6.0     # 線で描いた文字の1画の長さの目安（ポイント）
 _STROKE_MIN_COUNT = 300  # これより多く短い線・曲線があれば、線で描いた文字がありそうとみなす
 
@@ -3325,6 +3364,9 @@ def _remove_pdf_text_outside_view(doc, page) -> int:
         restore()
 
 
+_PDF_SHX_REDACTED = [0]
+
+
 def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
     """注釈（付箋・テキストボックス等の本文・作成者名・件名）にルールを適用する。
 
@@ -3336,6 +3378,13 @@ def _mask_pdf_annots(doc, page, rules: list[MaskRule]) -> int:
     for annot in page.annots() or []:
         info = annot.info or {}
         updates = {}
+        # AutoCAD が PDF に書き出す「SHX 文字」は、線で描いた文字の上に、同じ文字を本文に持つ
+        # 見えない注釈（件名 AutoCAD SHX Text）を重ねる。本文に値があれば、下の線も値なので範囲ごと塗る
+        if "SHX" in (info.get("subject") or "") + (info.get("title") or ""):
+            body = info.get("content") or ""
+            if body and apply_rules(body, rules)[1]:
+                page.add_redact_annot(annot.rect, fill=(0, 0, 0))
+                _PDF_SHX_REDACTED[0] += 1
         for field in _PDF_ANNOT_FIELDS:
             val = info.get(field)
             if isinstance(val, str) and val:
@@ -3641,7 +3690,9 @@ def mask_pdf(
         sys.exit("エラー: pip install pymupdf が必要です")
 
     _PDF_PATHS_STRIPPED[0] = 0
+    _PDF_SHX_REDACTED[0] = 0
     covered_annots = 0
+    stroke_left = 0
     # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
     doc, hidden_layers = _open_pdf_all_layers(input_path)
     total_pages = len(doc)
@@ -3735,6 +3786,9 @@ def mask_pdf(
         # 表示されるので、黒塗りの上に残って見える。取り除く
         covered_annots += _remove_annots_over_redactions(page)
 
+        # 線（ストローク）は線の太さの約10倍の余白を含めて「覆われた」か判定されるので、塗る範囲に
+        # すっぽり入った細い線（線で描いた文字・線のロゴ）が黒い四角の下に残る。取り出せるので先に消す
+        stroke_left += _remove_strokes_inside(page)
         # 画像・ベクターグラフィックにも黒塗りを適用
         try:
             page.apply_redactions(
@@ -3765,6 +3819,12 @@ def mask_pdf(
     # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
     _remove_pdf_private_data(doc)
 
+    if stroke_left:
+        _warn(f"黒塗りした範囲の中の線（{stroke_left}本）を取り除けませんでした（PyMuPDF が古いため）。"
+              "黒い四角の下に線が残り、取り出すと見えるので、PyMuPDF を新しくしてからやり直してください")
+    if _PDF_SHX_REDACTED[0]:
+        _warn(f"CAD の SHX 文字（線で描いた文字。{_PDF_SHX_REDACTED[0]}か所）に値があったので、"
+              "その範囲の線を黒塗りしました（同じ文字を持つ見えない注釈で見つけました）")
     if covered_annots:
         _warn(f"黒塗りした範囲に重なっていた注釈（スタンプ・手書き・入力欄等。{covered_annots}件）を取り除きました"
               "（注釈はページの上に重ねて表示されるので、黒塗りの上に残って見えるため）")
