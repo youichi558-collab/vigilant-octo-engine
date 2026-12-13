@@ -200,6 +200,12 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
     try:
         for i, page in enumerate(doc, 1):
             check(f"page{i}", page.get_text())
+            # 画面の並びでも調べる（描いた順が逆だと取り出した文字はつながらない）。ツールは PyMuPDF の
+            # sort=True を使うので、こちらは文字を1字ずつ自分で行（高さ）→左右の順に並べる
+            chars = [(round((c["bbox"][1] + c["bbox"][3]) / 4), c["bbox"][0], c["c"])
+                     for b in page.get_text("rawdict").get("blocks", []) if b.get("type") == 0
+                     for ln in b["lines"] for sp in ln["spans"] for c in sp["chars"]]
+            check(f"page{i}/visual", "".join(c for _, _, c in sorted(chars)))
             for annot in page.annots() or []:
                 info = annot.info or {}
                 check(f"page{i}/annot", " ".join(str(v) for v in info.values()))

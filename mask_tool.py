@@ -3882,6 +3882,9 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     flagged = []
     for i, page in enumerate(doc):
         hits = _collect_hits(page.get_text(), literals, gen_pats, regex_rules)
+        # 画面の並び（上→下・左→右）に並べ直した文字（描いた順が画面の並びと違うと、つながらない）
+        hits += [h for h in _collect_hits(page.get_text(sort=True), literals, gen_pats, regex_rules)
+                 if h not in hits]
         # 切り抜きの形（クリップ）の外に置かれて見えない文字（既定の取り出しでは出てこない）
         noclip = page.get_text(flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_MEDIABOX_CLIP)
         hits += [f"見えない所/{h}" for h in _collect_hits(noclip, literals, gen_pats, regex_rules) if h not in hits]
@@ -4130,28 +4133,41 @@ def _redact_text_occurrences(page, targets: list[str], generalize: bool = False)
 
     # sort=True で視覚的な並び順(上→下、左→右)に文字を取得する
     # スペースは「区切りマーカー」として保持する(塗り広げの停止条件に使う)
+    blocks = [b for b in page.get_text("rawdict", sort=True).get("blocks", []) if b.get("type") == 0]
+    # 同じブロックの中の行は、描いた順のまま（左右逆に描かれた「一郎」「鈴木」は、画面では「鈴木一郎」と
+    # 並んで見えても、つながらない。127周目）。上→下・左→右に並べ直した順でも照合する
+    orders = [[ln for b in blocks for ln in b.get("lines", [])]]
+    visual = [ln for b in blocks for ln in sorted(
+        b.get("lines", []), key=lambda ln: (round((ln["bbox"][1] + ln["bbox"][3]) / 2), ln["bbox"][0]))]
+    if [id(x) for x in visual] != [id(x) for x in orders[0]]:
+        orders.append(visual)
+    count = 0
+    for lines in orders:
+        count += _redact_in_line_order(page, lines, patterns)
+    return count
+
+
+def _redact_in_line_order(page, lines, patterns) -> int:
+    import fitz
     items: list[tuple[str, "fitz.Rect | None", int]] = []  # (char, rect, line_id)
     line_bboxes: list["fitz.Rect"] = []
     line_char_counts: list[int] = []  # 行ごとの非スペース文字数
-    for block in page.get_text("rawdict", sort=True).get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            line_id = len(line_bboxes)
-            line_bboxes.append(fitz.Rect(line["bbox"]))
-            n_chars = 0
-            for span in line.get("spans", []):
-                for ch in span.get("chars", []):
-                    c = ch.get("c", "")
-                    if not c:
-                        continue
-                    if c.isspace():
-                        items.append((" ", None, line_id))
-                    else:
-                        items.append((c, fitz.Rect(ch["bbox"]), line_id))
-                        n_chars += 1
-            line_char_counts.append(n_chars)
-            items.append((" ", None, line_id))  # 行末も区切り扱い
+    for line in lines:
+        line_id = len(line_bboxes)
+        line_bboxes.append(fitz.Rect(line["bbox"]))
+        n_chars = 0
+        for span in line.get("spans", []):
+            for ch in span.get("chars", []):
+                c = ch.get("c", "")
+                if not c:
+                    continue
+                if c.isspace():
+                    items.append((" ", None, line_id))
+                else:
+                    items.append((c, fitz.Rect(ch["bbox"]), line_id))
+                    n_chars += 1
+        line_char_counts.append(n_chars)
+        items.append((" ", None, line_id))  # 行末も区切り扱い
 
     # 正規化ストリームと、各位置→itemsインデックスの対応表を作る
     stream_chars: list[str] = []
@@ -5990,6 +6006,14 @@ def mask_pdf(
             for rect in page.search_for(s):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
                 total += 1
+        # 画面の並び（上→下・左→右）でつながる値。描いた順が逆（「一郎」を先に、左に「鈴木」を後から）だと、
+        # 取り出した文字も検索もつながらない（127周目）
+        sorted_text = page.get_text(sort=True)
+        if sorted_text != page_text:
+            visual_only = {m.group() for rule in rules for m in rule.pattern.finditer(sorted_text)}
+            visual_only = {v for v in visual_only if v.strip() and not page.search_for(v)}
+            if visual_only:
+                total += _redact_text_occurrences(page, sorted(visual_only))
         # 切り抜きの形（クリップ）の外に置かれて見えない文字。既定の取り出しでは出てこない。
         # 見えていないので黒い四角は描かず、文字だけを取り除く
         hidden_text = page.get_text(flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_MEDIABOX_CLIP)
