@@ -2349,6 +2349,18 @@ def _ooxml_av_hits(source, literals: list[str]) -> list[tuple[str, list[str]]]:
     return found
 
 
+def _audit_ooxml_human_attrs(source, regex_rules) -> list[dict]:
+    """代替テキスト等の属性に、書式パターン（電話番号の形等）が残っていないか（値そのものは全パートの検査で見る）"""
+    if not regex_rules:
+        return []
+    found: dict[str, set] = {}
+    for where, text in _iter_ooxml_human_attr_texts(source):
+        hits = _collect_hits(text, [], [], regex_rules)
+        if hits:
+            found.setdefault(where, set()).update(hits)
+    return [{"location": k, "hits": sorted(v)} for k, v in found.items()]
+
+
 def _ooxml_images_with_metadata(source) -> list[str]:
     """埋め込み情報（撮影者名等）が残っている画像の部品名（名前の拡張子に関係なく中身で見る）"""
     import zipfile
@@ -2381,6 +2393,51 @@ _OOXML_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _OOXML_P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
+# 人が書く文字を持つ属性（106周目）。代替テキスト（画像・図形・グラフの「説明」「タイトル」）・図形の名前・
+# リンクのヒント・入力規則のメッセージ等。全パートの掃除は値そのものしか消さないので、電話番号・
+# メールアドレス等の書式パターンが残っていた（PowerPoint の代替テキスト）
+_HUMAN_TEXT_ATTRS = {"descr", "tooltip", "prompt", "error", "promptTitle", "errorTitle"}
+_HUMAN_TITLE_OWNERS = {"cNvPr", "docPr"}  # title・name はこの要素のものだけ（他では ID・書式名）
+_HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="')
+
+
+def _iter_human_text_attrs(root):
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        owner = _local_name(el.tag)
+        for key, val in el.attrib.items():
+            local = _local_name(key)
+            if not val or key.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"):
+                continue
+            if local in _HUMAN_TEXT_ATTRS or (local in ("title", "name") and owner in _HUMAN_TITLE_OWNERS):
+                yield el, key, val
+
+
+def _iter_ooxml_human_attr_texts(source):
+    """（検査用）人が書く文字を持つ属性の値を (場所, 文字) で列挙する"""
+    import zipfile
+    from lxml import etree
+    if hasattr(source, "seek"):
+        source.seek(0)
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if not name.endswith(".xml"):
+                    continue
+                data = z.read(name)
+                if not _HUMAN_ATTR_HINT.search(data):
+                    continue
+                try:
+                    root = etree.fromstring(data)
+                except etree.XMLSyntaxError:
+                    continue
+                for el, key, val in _iter_human_text_attrs(root):
+                    yield f"代替テキスト・ヒント等({name.split('/')[-1]} の {_local_name(key)})", val
+    except (zipfile.BadZipFile, OSError):
+        return
+
+
 def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSX/PPTXの、リンク先・フィールドコード・コメント本文に全ルールを適用する"""
     import zipfile
@@ -2402,7 +2459,8 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
         is_rels = name.endswith(".rels")
         is_word = name.startswith("word/") and name.endswith(".xml")
         is_ppt = name.startswith("ppt/") and name.endswith(".xml")
-        if not (is_rels or is_word or is_ppt):
+        has_attrs = name.endswith(".xml") and _HUMAN_ATTR_HINT.search(data) is not None
+        if not (is_rels or is_word or is_ppt or has_attrs):
             new_items.append((info, data))
             continue
         try:
@@ -2439,6 +2497,12 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
                     if k:
                         el.text = new
                         n += k
+        if has_attrs:
+            for el, key, val in _iter_human_text_attrs(root):
+                new, k = apply_rules(val, rules)
+                if k:
+                    el.set(key, new)
+                    n += k
         if n:
             data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             total += n
@@ -3695,6 +3759,7 @@ def audit_docx(source, literal_texts: list[str] | None = None,
         if hits:
             flagged.append({"location": where, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
+    flagged += _audit_ooxml_human_attrs(source, regex_rules)
     return flagged
 
 
@@ -7691,6 +7756,7 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
             loc = f"{sheet_name}!{coord}" + ("(数式)" if is_formula else "")
             flagged.append({"location": loc, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
+    flagged += _audit_ooxml_human_attrs(source, regex_rules)
     return flagged
 
 
@@ -8160,6 +8226,7 @@ def audit_pptx(source, literal_texts: list[str] | None = None,
         if hits:
             flagged.append({"location": where, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
+    flagged += _audit_ooxml_human_attrs(source, regex_rules)
     return flagged
 
 
