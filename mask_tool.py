@@ -2869,13 +2869,17 @@ def _mask_escaped_values(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 
 
 _TOLERANT_JOIN = f"{_SPACE_CLASS}*"
-_MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|<[^<>]*>)*"
+# 126周目: HTML の空白の名前付き参照（鈴木&nbsp;一郎）と、ルビの読み（<ruby>鈴木<rt>すずき</rt></ruby>一郎）も
+# 間に入ってよい。読みは名前の一部なので、一致した範囲ごと消える
+_MARKUP_GAP_REF = r"&(?:nbsp|ensp|emsp|emsp13|emsp14|thinsp|hairsp|numsp|puncsp|MediumSpace|NoBreak|ZeroWidthSpace|shy);"
+_RUBY_READING_RE = re.compile(r"<[rR][tT]\b[^<>]*>[^<]*</[rR][tT]\s*>|<[rR][pP]\b[^<>]*>[^<]*</[rR][pP]\s*>")
+_MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|{_RUBY_READING_RE.pattern}|{_MARKUP_GAP_REF}|<[^<>]*>)*"
 
 
 # Markdown: 値の途中の強調（**・_・~~）・コード（`）・エスケープ（\\）・HTML のタグと注釈は、表示では消えて
 # 文字がつながる（鈴木**一郎** → 鈴木一郎）
 _MD_MARK = r"<!--.*?-->|<[^<>]*>|\*+|_+|~~|`+|\\"
-_MD_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|{_MD_MARK})*"
+_MD_JOIN = f"(?:[ 　\\t\\r\\n{_OTHER_SPACES}{_ZERO_WIDTH}]|{_MARKUP_GAP_REF}|{_MD_MARK})*"
 
 
 def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False) -> tuple[str, int]:
@@ -2886,8 +2890,11 @@ def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False
     for rule in rules:
         if not rule.literal or _TOLERANT_JOIN not in rule.pattern.pattern:
             continue
-        pat = re.compile(rule.pattern.pattern.replace(_TOLERANT_JOIN, _MD_JOIN if markdown else _MARKUP_JOIN)
-                         .replace(re.escape("&"), "(?:&amp;|&)"), re.S)
+        src = rule.pattern.pattern.replace(_TOLERANT_JOIN, _MD_JOIN if markdown else _MARKUP_JOIN) \
+            .replace(re.escape("&"), "(?:&amp;|&)")
+        if not markdown:  # 最後の文字の後ろのルビの読み（<ruby>一郎<rt>いちろう</rt>）も一緒に消す
+            src = f"(?:{src})(?:{_RUBY_READING_RE.pattern})*"
+        pat = re.compile(src, re.S)
 
         def repl(m, label=rule.label):
             out, placed = [], False
@@ -2900,6 +2907,11 @@ def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False
             return "".join(out)
         text, n = pat.subn(repl, text)
         count += n
+    if not markdown and "<" in text:
+        # 先に普通の照合で消えた値（<ruby>鈴木一郎<rt>すずきいちろう</rt>）の直後の読みも消す（タグは残す）
+        for label in {r.label for r in rules if r.literal and r.label}:
+            text = re.sub(f"(?<={re.escape(label)})(?:{_RUBY_READING_RE.pattern})+",
+                          lambda m: "".join(re.findall(r"<[^<>]*>", m.group(0))), text)
     return text, count
 
 
@@ -4046,7 +4058,8 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
                     flagged.append(f)
     if suffix == ".md":  # 強調・タグの記号を除いた（表示される）文字でも調べる
         seen = {h for f in flagged for h in f["hits"]}
-        shown = re.sub(r"<!--.*?-->|<[^<>\n]*>|[*_~`\\]", "", text)
+        import html as _html
+        shown = _html.unescape(re.sub(r"<!--.*?-->|<[^<>\n]*>|[*_~`\\]", "", text))  # &nbsp; 等も文字で表示される
         for f in audit_text_blob(shown, literal_texts, regex_rules, generalize, unit="行"):
             f["hits"] = [h for h in f["hits"] if h not in seen]
             if f["hits"]:
@@ -4054,7 +4067,9 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
     if suffix in _MARKUP_SUFFIXES:
         seen = {h for f in flagged for h in f["hits"]}
         body = _TAG.sub("", text)
-        for f in audit_text_blob(re.sub(r"\s+", "", body), literal_texts, regex_rules, generalize,
+        if "<r" in text.lower():  # ルビの読みを除いた本文（<ruby>鈴木<rt>すずき</rt></ruby>一郎）も
+            body += "\n" + _TAG.sub("", _RUBY_READING_RE.sub("", text))
+        for f in audit_text_blob(re.sub(r"[^\S\n]+", "", body), literal_texts, regex_rules, generalize,
                                  unit="タグを除いた本文"):
             f["hits"] = [h for h in f["hits"] if h not in seen]
             if f["hits"]:
