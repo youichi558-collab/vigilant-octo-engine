@@ -158,3 +158,27 @@ def test_pdf_links_to_local_files(tmp_path):
     assert any(f.endswith("dwg.pdf") for f in files) and any(f.endswith("b.xlsx") for f in files), files
     assert "https://www.example.com/x/y.html" in files
     assert any("フォルダー" in w for w in warnings), warnings
+
+
+# ---------- 32周目: Word の差し込み印刷のデータの場所 ----------
+# 差し込み印刷の文書は、宛先一覧のファイルの場所を接続文字列・問い合わせ文（settings.xml）に
+# フルパスで持つ（C:\Users\<ユーザー名>\Desktop\顧客.xlsx）。リンク先（.rels）ではないので残っていた
+
+def test_docx_mail_merge_source_path_removed(tmp_path, rules, secret_map):
+    import re
+    import zipfile
+    path = r"C:\Users\suzuki.ichiro\Desktop\Yamada_case\list.xlsx"
+    mm = ('<w:mailMerge><w:mainDocumentType w:val="formLetters"/><w:linkToQuery/><w:dataType w:val="native"/>'
+          f'<w:connectString w:val="Provider=Microsoft.ACE.OLEDB.12.0;User ID=Admin;Data Source={path};Mode=Read"/>'
+          f'<w:query w:val="SELECT * FROM `{path}`.`Sheet1$`"/>'
+          f'<w:odso><w:udl w:val="Provider=Microsoft.ACE.OLEDB.12.0;Data Source={path}"/>'
+          f'<w:src w:val="\\\\fileserver\\share\\list.xlsx"/><w:table w:val="Sheet1$"/></w:odso></w:mailMerge>')
+    src = make_docx(tmp_path / "in.docx", secret_map)
+    rewrite_zip(src, {"word/settings.xml": lambda x: re.sub(r"(<w:settings[^>]*>)", lambda m: m.group(1) + mm, x, count=1)})
+    out = tmp_path / "out.docx"
+    warnings = process_file(src, out, rules)
+    xml = zipfile.ZipFile(out).read("word/settings.xml").decode()
+    for s in ("suzuki.ichiro", "Yamada_case", "fileserver", "Desktop"):
+        assert s not in xml, s
+    assert "list.xlsx" in xml and "Sheet1$" in xml, "ファイル名・シート名は残す"
+    assert any("フォルダー" in w for w in warnings), warnings

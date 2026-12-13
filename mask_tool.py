@@ -664,6 +664,11 @@ _EXTERNAL_REL = re.compile(r"<Relationship\b[^>]*?TargetMode=\"External\"[^>]*?>
 _WEB_TARGET = re.compile(r"(?i)^(?:https?|mailto|tel|ftp|news|urn):")
 
 
+_MAIL_MERGE = re.compile(r"<w:mailMerge\b.*?</w:mailMerge>", re.S)
+# 文字列の中のフォルダー部分（C:\\Users\\…\\、\\\\サーバー\\共有\\…\\）。ファイル名は残す
+_WIN_DIRS = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|file:/+)(?:[^\\/\"`;<>|*?\r\n]*[\\/])+")
+
+
 def _local_target_basename(target: str) -> str | None:
     """リンク先が手元・共有フォルダーのパスなら、ファイル名だけにしたものを返す（Web等は None）"""
     import html as _html
@@ -689,6 +694,14 @@ def _strip_local_paths(path: Path) -> int:
             except UnicodeDecodeError:
                 continue
             new = xml
+            if name == "word/settings.xml" and "mailMerge" in new:
+                # 差し込み印刷の宛先一覧の場所（接続文字列・問い合わせ文の中のフルパス）
+                block = _MAIL_MERGE.search(new)
+                if block:
+                    fixed, n = _WIN_DIRS.subn("", block.group(0))
+                    if n:
+                        new = new[:block.start()] + fixed + new[block.end():]
+                        count += n
             if name.endswith(".xml") and "absPath" in new:
                 new, n1 = _ABS_PATH_BLOCK.subn("", new)
                 new, n2 = _ABS_PATH_ELEM.subn("", new)
@@ -718,12 +731,70 @@ def _strip_local_paths(path: Path) -> int:
     return count
 
 
+_PART_REF_ATTR = re.compile(r'(\s(?:Target|PartName)=")([^"]*)(")')
+
+
+def _rename_masked_parts(path: Path, rules: list[MaskRule]) -> int:
+    """部品の名前（ZIP 内のファイル名。他のソフトが作った文書では貼った画像の元のファイル名になる）に
+    値が入っていれば付け替え、参照（.rels の Target・[Content_Types].xml の PartName）も同じ名前に直す。
+    部品の名前には《》を使わない（使える文字に限る）"""
+    import zipfile
+    from urllib.parse import unquote
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        names = [i.filename for i in infos]
+    seg_map: dict[str, str] = {}
+    for name in names:
+        for seg in name.split("/"):
+            if seg in seg_map or not seg:
+                continue
+            new, n = apply_rules(seg, rules)
+            if n:
+                new = re.sub(r"[《》]", "", new) or "masked"
+                seg_map[seg] = new
+    if not seg_map:
+        return 0
+
+    def map_path(p: str) -> str:
+        return "/".join(seg_map.get(unquote(seg), seg) for seg in p.split("/"))
+
+    taken = set(names)
+    rename = {}
+    for name in names:
+        new = map_path(name)
+        if new != name:
+            base, k = new, 2
+            while new in taken:
+                stem, dot, ext = base.rpartition(".")
+                new = f"{stem}_{k}.{ext}" if dot else f"{base}_{k}"
+                k += 1
+            taken.add(new)
+            rename[name] = new
+            seg_map[name.rsplit("/", 1)[-1]] = new.rsplit("/", 1)[-1]  # 重なりで付け直した名前も参照に反映
+    with zipfile.ZipFile(path) as z:
+        items = []
+        for info in infos:
+            data = z.read(info.filename)
+            if info.filename.endswith(".rels") or info.filename == "[Content_Types].xml":
+                xml = data.decode("utf-8")
+                data = _PART_REF_ATTR.sub(lambda m: m.group(1) + map_path(m.group(2)) + m.group(3), xml).encode("utf-8")
+            items.append((rename.get(info.filename, info.filename), info, data))
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for new_name, info, data in items:
+            zi = zipfile.ZipInfo(new_name, date_time=info.date_time)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, data)
+    return len(rename)
+
+
 def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     """保存済みDOCX/XLSXの全XMLパートに、値そのもののルールを適用する"""
     import zipfile
     literal_rules = [r for r in rules if r.literal]
     if not literal_rules:
         return 0
+    # 部品の名前を先に付け替える（後の掃除で参照の方だけが書き換わり、部品が切れるのを防ぐ）
+    _rename_masked_parts(path, literal_rules)
     try:
         with zipfile.ZipFile(path) as z:
             items = [(info, z.read(info.filename)) for info in z.infolist()]

@@ -40,6 +40,10 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
     source = io.BytesIO(path) if isinstance(path, bytes) else path
     with zipfile.ZipFile(source) as z:
         for name in z.namelist():
+            # 部品の名前（ZIP内のファイル名）にも値が入りうる
+            hits = find_in_text(name, secrets)
+            if hits:
+                found.setdefault(f"{_prefix}(部品名){name}", []).extend(hits)
             data = z.read(name)
             if data[:2] == b"PK":
                 try:
