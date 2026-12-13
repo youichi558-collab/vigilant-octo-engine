@@ -59,6 +59,15 @@ def find_in_text(text: str, secrets: list[str]) -> list[str]:
             except Exception:
                 continue
             stream += "\n" + _norm(raw.decode("utf-8", "ignore")) + "\n" + _norm(raw.decode("cp932", "ignore"))
+    # 日本語のドメイン名（xn--… の形）
+    for m in re.finditer(r"xn--[a-z0-9-]+", text, re.I):
+        try:
+            stream += "\n" + _norm(m.group(0).lower().encode().decode("idna"))
+        except Exception:
+            try:
+                stream += "\n" + _norm(m.group(0)[4:].encode().decode("punycode"))
+            except Exception:
+                pass
     found = [s for s in secrets if _norm(s) in stream]
     # バイト・文字の番号を並べて書いた形（\xe9\x88、16進ダンプ、=E9=88 、8進数、%u9234、U+9234）
     flat = re.sub(r"=\r?\n", "", text)

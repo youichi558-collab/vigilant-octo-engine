@@ -2307,6 +2307,10 @@ def _encoded_tokens_matching(text: str, rules: list[MaskRule]) -> list[str]:
         dec = _decode_b64_token(m.group(0))
         if dec and any(r.pattern.search(dec[0]) for r in rules):
             out.append(m.group(0))
+    for m in _PUNY_LABEL.finditer(text) if "-" in text else ():
+        plain = _puny_plain(m.group(0))
+        if plain and any(r.pattern.search(plain) for r in rules):
+            out.append(m.group(0))
     for kind, (tok, _) in _BYTE_FORMS.items():
         for m in tok.finditer(text):
             if any(r.pattern.search(p) for p, _ in _byte_form_plains(kind, m.group(0)) for r in rules):
@@ -2359,6 +2363,21 @@ def _mask_byte_forms(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     return text, total
 
 
+# 日本語のドメイン名（瑞穂野ケミカル.jp）は、URL・メールアドレスでは xn--lckl2lybv868csnhv36b.jp の形になる（86周目まで残っていた）
+_PUNY_LABEL = re.compile(r"(?<![\w-])[xX][nN]--[a-zA-Z0-9-]+")
+
+
+def _puny_plain(label: str) -> str | None:
+    try:
+        return label[4:].encode("ascii").decode("punycode")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _puny_encode(text: str) -> str:
+    return "xn--" + text.encode("punycode").decode("ascii")
+
+
 def _encoded_plains(text: str) -> list[str]:
     """テキストの中のメールの形・Base64 の語を戻した文字（検査用）"""
     out = []
@@ -2372,6 +2391,8 @@ def _encoded_plains(text: str) -> list[str]:
         if dec:
             out.append(dec[0])
     out += _byte_form_texts(text)
+    if "-" in text:
+        out += [p for p in (_puny_plain(m.group(0)) for m in _PUNY_LABEL.finditer(text)) if p]
     return out
 
 
@@ -2415,6 +2436,19 @@ def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 
     if "=?" in text:
         text = _ENC_WORD_RUN.sub(fix_mime, text)
+    def fix_puny(m):
+        nonlocal total
+        plain = _puny_plain(m.group(0))
+        if not plain:
+            return m.group(0)
+        new, n = apply_rules(plain, rules)
+        if not n:
+            return m.group(0)
+        total += n
+        return _puny_encode(new)
+
+    if "-" in text:  # 日本語のドメイン名（xn--…）。Base64 の語より先に戻す
+        text = _PUNY_LABEL.sub(fix_puny, text)
     text = _B64_TOKEN.sub(fix_b64, text)
     text, n = _mask_byte_forms(text, rules)
     return text, total + n
