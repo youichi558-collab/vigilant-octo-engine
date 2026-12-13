@@ -3781,7 +3781,12 @@ def _canon_corp_forms(s: str) -> str:
     return _CORP_TOKEN.sub(one, s)
 
 
+_HALF_KANA_RUN = re.compile(r"[\uff61-\uff9f]+")
+
+
 def _norm_str(s: str) -> str:
+    # 半角カナは並びごと全角にする（1文字ずつでは「ｽﾞ」が「ス」と濁点に分かれ、「ズ」と一致しない。125周目）
+    s = _HALF_KANA_RUN.sub(lambda m: unicodedata.normalize("NFKC", m.group()), s)
     s = _canon_corp_forms(_compose_marks(s))
     return "".join(_norm_char(c) for c in s if not c.isspace())
 
