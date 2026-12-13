@@ -102,6 +102,7 @@ def tolerant_pattern(value: str) -> str:
     空白入りが残るため、文字の間に空白があっても一致するようにする。
 
     英字・記号・カナの全角/半角（ＭＺ⇔MZ、（株）⇔(株)、ガ⇔ｶﾞ）も同じ値として扱う。
+    英字の大文字/小文字（Mizuho⇔MIZUHO）も同じ値として扱う（ロゴ・表題・メールアドレスで混ざるため）。
     """
     # 半角カナの濁点・半濁点は別の文字なので、先に1文字にまとめる（ｶﾞ→ガ）
     value = re.sub(r"[\uff66-\uff9d][\uff9e\uff9f]",
@@ -118,6 +119,10 @@ def tolerant_pattern(value: str) -> str:
             parts.append(f"{_SPACE_CLASS}*")
         elif len(nc) == 1:
             alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ())}
+            if nc.isascii() and nc.isalpha():
+                # 英字は大文字/小文字を問わない（Mizuho ⇔ MIZUHO ⇔ ｍｉｚｕｈｏ）
+                for other in (nc.lower(), nc.upper()):
+                    alts |= {other, *_WIDTH_VARIANTS.get(other, ())}
             if len(alts) == 1:
                 parts.append(re.escape(c))
             else:  # 長いもの（半角カナ＋濁点）から試す
@@ -942,8 +947,9 @@ def render_pdf_pages(pdf_bytes: bytes, max_pages: int = 10, scale: float = 1.5, 
 
 
 def _norm_char(c: str) -> str:
-    """照合用の文字正規化: 全角/半角の差・ハイフン類の字種差を吸収する"""
+    """照合用の文字正規化: 全角/半角の差・英字の大文字/小文字・ハイフン類の字種差を吸収する"""
     c = unicodedata.normalize("NFKC", c)
+    c = "".join(ch.lower() if ch.isascii() else ch for ch in c)
     # ハイフン・ダッシュ類はすべて '-' に寄せる
     return "".join("-" if ch in HYPHEN_CHARS else ch for ch in c)
 
@@ -968,9 +974,17 @@ def _norm_str(s: str) -> str:
     return "".join(_norm_char(c) for c in s if not c.isspace())
 
 
+class _AuditLiteral(str):
+    """照合用に正規化した値（小文字化を含む）。検査結果には入力に近い表記（.shown）を出す"""
+    def __new__(cls, original: str):
+        obj = super().__new__(cls, _norm_str(original))
+        obj.shown = "".join(unicodedata.normalize("NFKC", c) for c in original if not c.isspace())
+        return obj
+
+
 def _build_audit_matchers(literal_texts: list[str] | None, generalize: bool) -> tuple[list[str], list[re.Pattern]]:
     """監査(残存チェック)用の照合対象を組み立てる。戻り値: (正規化済みリテラル一覧, 汎化パターン一覧)"""
-    literals = [_norm_str(t) for t in (literal_texts or []) if _norm_str(t)]
+    literals = [_AuditLiteral(t) for t in (literal_texts or []) if _norm_str(t)]
     gen_pats = []
     if generalize:
         for tn in literals:
@@ -989,7 +1003,7 @@ def _collect_hits(raw_val: str, literals: list[str], gen_pats: list[re.Pattern],
     hits = []
     for lit in literals:
         if lit in stream:
-            hits.append(f"文字列: {lit[:20]}")
+            hits.append(f"文字列: {getattr(lit, 'shown', lit)[:20]}")
     for pat in gen_pats:
         m = pat.search(stream)
         if m:

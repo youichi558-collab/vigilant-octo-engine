@@ -17,8 +17,8 @@ _TAG = re.compile(r"<[^>]*>")
 
 
 def _norm(s: str) -> str:
-    """全角/半角・空白・ハイフン字種の違いを吸収する（表記ゆれでの見逃しを防ぐ）"""
-    s = unicodedata.normalize("NFKC", s)
+    """全角/半角・英字の大文字/小文字・空白・ハイフン字種の違いを吸収する（表記ゆれでの見逃しを防ぐ）"""
+    s = unicodedata.normalize("NFKC", s).casefold()
     s = re.sub(r"[‐‑‒–—―−ー－]", "-", s)
     return re.sub(r"\s+", "", s)
 

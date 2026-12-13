@@ -423,3 +423,17 @@ def test_too_large_file_message(page):
     page.click("#btnProcess")
     page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')")
     assert "大きすぎ" in page.text_content("#errorBox")
+
+
+# ---------- 10周目 ----------
+
+def test_value_letter_case_differs_from_text(page, tmp_path):
+    """ローマ字の客先名を「Mizuho Kogyo」と入れても、本文の「MIZUHO KOGYO」「mizuho kogyo」が消える"""
+    src = tmp_path / "memo.txt"
+    src.write_text("表題: MIZUHO KOGYO 向け\n本文: Mizuho Kogyo 様\n連絡: mizuho kogyo\n", encoding="utf-8")
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    _value_field(page, "customer_full").fill("Mizuho Kogyo")
+    out = _run(page, tmp_path)
+    assert "mizuho" not in out.read_text(encoding="utf-8").lower()
