@@ -141,3 +141,79 @@ def test_docx_split_in_glossary(tmp_path):
     out = tmp_path / "out.docx"
     mask_docx(src, out, RULES)
     assert not ooxml_leaks(out, [SECRET])
+
+
+# ---------- 30周目: Excel・Word のグラフ・図形の文字 ----------
+# グラフの見出し・図形（テキストボックス）の文字は DrawingML の段落（a:p）にあり、PowerPoint と
+# 同じように書式の切れ目で分かれる。Excel・Word では段落として照合しておらず、分かれた値が残った
+
+_A = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+_SPLIT_A = '<a:r><a:t>瑞穂</a:t></a:r><a:r><a:rPr b="1"/><a:t>野ケミカル</a:t></a:r>'
+
+
+def _xlsx_with_chart(path):
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for r in [["a", 1], ["b", 2]]:
+        ws.append(r)
+    ch = BarChart()
+    ch.title = "TITLEX"
+    ch.add_data(Reference(ws, min_col=2, min_row=1, max_row=2))
+    ws.add_chart(ch, "D2")
+    wb.save(path)
+    return path
+
+
+def test_xlsx_chart_title_split(tmp_path):
+    import zipfile
+    from builders import rewrite_zip
+    src = _xlsx_with_chart(tmp_path / "a.xlsx")
+    chart = [n for n in zipfile.ZipFile(src).namelist() if "charts/chart" in n][0]
+    rewrite_zip(src, {chart: lambda x: re.sub(r"<a:r>(<a:rPr[^>]*/>)?<a:t>TITLEX</a:t></a:r>", _SPLIT_A, x)})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])
+
+
+def test_xlsx_textbox_split(tmp_path):
+    import zipfile
+    from builders import rewrite_zip
+    src = _xlsx_with_chart(tmp_path / "a.xlsx")
+    drawing = [n for n in zipfile.ZipFile(src).namelist() if n.startswith("xl/drawings/drawing")][0]
+    sp = ('<twoCellAnchor><from><col>1</col><colOff>0</colOff><row>10</row><rowOff>0</rowOff></from>'
+          '<to><col>4</col><colOff>0</colOff><row>13</row><rowOff>0</rowOff></to>'
+          '<sp macro="" textlink=""><nvSpPr><cNvPr id="9" name="TB"/><cNvSpPr txBox="1"/></nvSpPr><spPr/>'
+          f'<txBody><a:bodyPr {_A}/><a:p {_A}>{_SPLIT_A}</a:p></txBody></sp><clientData/></twoCellAnchor>')
+    rewrite_zip(src, {drawing: lambda x: x.replace("</wsDr>", sp + "</wsDr>")})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.xlsx"
+    mask_xlsx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])
+
+
+def test_docx_chart_title_split(tmp_path):
+    """Word に入れたグラフ（word/charts/）の見出し"""
+    import docx
+    from builders import rewrite_zip
+    src = tmp_path / "a.docx"
+    d = docx.Document()
+    d.add_paragraph("hello")
+    d.save(src)
+    chart = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+             f'{_A}><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p>{_SPLIT_A}</a:p></c:rich></c:tx></c:title>'
+             '<c:plotArea><c:layout/></c:plotArea></c:chart></c:chartSpace>')
+    rel = ('<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+           'Target="charts/chart1.xml"/></Relationships>')
+    ct = ('<Override PartName="/word/charts/chart1.xml" '
+          'ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>')
+    rewrite_zip(src, {"word/_rels/document.xml.rels": lambda x: x.replace("</Relationships>", rel),
+                      "[Content_Types].xml": lambda x: x.replace("</Types>", ct)},
+                add={"word/charts/chart1.xml": chart})
+    assert ooxml_leaks(src, [SECRET])
+    out = tmp_path / "out.docx"
+    mask_docx(src, out, RULES)
+    assert not ooxml_leaks(out, [SECRET])

@@ -2931,6 +2931,9 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
+    # グラフ・SmartArt・図形の DrawingML の段落（書式の切れ目で分かれた値）
+    total += _mask_drawingml_paragraphs(output_path, "word/", rules)
+
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
@@ -3968,6 +3971,9 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
 
+    # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
+    total += _mask_drawingml_paragraphs(output_path, "xl/", rules)
+
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
@@ -4160,6 +4166,43 @@ def _mask_ooxml_embedded_objects(path: Path, prefix: str, rules: list[MaskRule])
 
 _PPTX_AV_SUFFIXES = (".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpg", ".mpeg",
                      ".mp3", ".m4a", ".wav", ".wma", ".aac")
+
+
+def _mask_drawingml_paragraphs(path: Path, prefix: str, rules: list[MaskRule]) -> int:
+    """保存済みのWord/Excelの、グラフ・図形・SmartArt 等の DrawingML の段落（a:p）を照合する。
+    書式の切れ目で文字が分かれる（グラフの見出しの一部だけ太字 等）ので、段落の文字をつないで照合する
+    （PowerPoint と同じ扱い）。全パートの掃除は値がそのまま並んでいないと消せない"""
+    import zipfile
+    from lxml import etree
+    with zipfile.ZipFile(path) as z:
+        items = [(info, z.read(info.filename)) for info in z.infolist()]
+    total, changed = 0, False
+    new_items = []
+    marker = f"{{{_A_NS}}}p".encode()
+    for info, data in items:
+        name = info.filename
+        if (name.startswith(prefix) and name.endswith(".xml") and "/_rels/" not in name
+                and b"drawingml/2006/main" in data):
+            try:
+                root = etree.fromstring(data)
+            except etree.XMLSyntaxError:
+                root = None
+            if root is not None:
+                n = 0
+                for p in root.iter(marker.decode()):
+                    nodes = _drawingml_paragraph_nodes(p)
+                    if nodes:
+                        n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
+                if n:
+                    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    total += n
+                    changed = True
+        new_items.append((info, data))
+    if changed:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in new_items:
+                z.writestr(info, data)
+    return total
 
 
 def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
