@@ -1711,6 +1711,17 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     # 入力した値・選んだ候補（リテラル）だけで調べる
     for xref, text in _iter_pdf_data_stream_texts(doc):
         meta_hits += [f"PDF内部のデータ(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
+    # 名前（/名前。名前付きのリンク先の見出し・タグ名等）
+    lit_lower = [str(t).lower().encode("utf-8", "ignore") for t in (literal_texts or []) if str(t).isascii()]
+
+    def _maybe_name(data: bytes) -> bool:
+        if b"#" in data:
+            return True
+        low = data.lower()
+        return any(n and n in low for n in lit_lower)
+
+    for xref, text in _iter_pdf_name_texts(doc, _maybe_name):
+        meta_hits += [f"PDF内部の名前(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
     for entry in flagged:
         entry["hits"] = sorted(set(entry["hits"] + by_page.pop(entry["page"], [])))
     for page_no, hits in by_page.items():
@@ -2445,6 +2456,189 @@ def _sweep_pdf_strings(doc, rules: list[MaskRule]) -> int:
     return total
 
 
+_PDF_NAME_DELIM = frozenset(b" \t\r\n\f\x00/[]()<>{}%")
+
+
+def _pdf_name_tokens(data: bytes):
+    """PDF の記述から名前（/名前）を (開始, 終了, # を含む生の名前) で列挙する（文字列の中は飛ばす）"""
+    i, n = 0, len(data)
+    while i < n:
+        c = data[i]
+        if c == 0x28:  # ( 文字列 )
+            depth, i = 1, i + 1
+            while i < n and depth:
+                ch = data[i]
+                if ch == 0x5C:
+                    i += 2
+                    continue
+                depth += (ch == 0x28) - (ch == 0x29)
+                i += 1
+        elif c == 0x3C:  # <16進の文字列> か <<辞書
+            if i + 1 < n and data[i + 1] == 0x3C:
+                i += 2
+            else:
+                j = data.find(b">", i)
+                i = n if j < 0 else j + 1
+        elif c == 0x25:  # % 注釈（描画の命令の中）
+            j = data.find(b"\n", i)
+            i = n if j < 0 else j + 1
+        elif c == 0x2F:
+            j = i + 1
+            while j < n and data[j] not in _PDF_NAME_DELIM:
+                j += 1
+            yield i, j, data[i + 1:j]
+            i = j
+        else:
+            i += 1
+
+
+def _pdf_name_text(raw: bytes) -> str:
+    """# の付いた名前を文字に戻す（UTF-8、だめなら Shift_JIS）"""
+    b = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), raw)
+    for enc in ("utf-8", "cp932"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return b.decode("latin-1")
+
+
+def _pdf_name_bytes(text: str) -> bytes:
+    out = []
+    for ch in text:
+        if ch.isascii() and (ch.isalnum() or ch in "-_.+*"):
+            out.append(ch)
+        else:
+            out.append("".join("#%02X" % b for b in ch.encode("utf-8")))
+    return "".join(out).encode("ascii")
+
+
+def _pdf_name_used_anywhere(doc, name: bytes) -> bool:
+    pat = re.compile(rb"/" + re.escape(name) + rb"(?![^\s/\[\]()<>{}%])")
+    for xref in range(1, doc.xref_length()):
+        try:
+            if pat.search((doc.xref_object(xref, compressed=False) or "").encode("latin-1", "ignore")):
+                return True
+            if doc.xref_is_stream(xref) and pat.search(doc.xref_stream(xref) or b""):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _mask_pdf_names(doc, rules: list[MaskRule]) -> int:
+    """名前（/名前）に入った値を付け替える。
+
+    名前は文字列とは別の種類の値で、名前付きのリンク先（Word のしおり名等）の見出し・リソースの呼び名・
+    描画の命令のタグ名・構造の種類などに使われ、文字列の掃除にかからない。同じ名前はファイルの中の
+    どこでも同じ新しい名前にする（名前で参照し合っているため。名前に使えない《》は除く）。
+    書式のパターン（電話番号の形等）は使わない。/F1・/Type のような決まった名前に当たると壊れるため、
+    入力した値・選んだ候補（値そのもの）だけで照らす。
+    """
+    rules = [r for r in rules if r.literal]
+    if not rules:
+        return 0
+    xrefs = []
+    for xref in range(1, doc.xref_length()):
+        try:
+            src = doc.xref_object(xref, compressed=False)
+        except Exception:  # noqa: BLE001
+            continue
+        if src and "/" in src:
+            xrefs.append((xref, src))
+    streams = _pdf_drawing_stream_xrefs(doc)
+    stream_data = {}
+    for xref in streams:
+        try:
+            stream_data[xref] = doc.xref_stream(xref) or b""
+        except Exception:  # noqa: BLE001
+            pass
+    def maybe(data: bytes) -> bool:
+        # 名前を1つずつ読むのは遅いので、値が入りうるもの（# で書いた日本語か、値そのもの）だけ読む
+        return b"#" in data or any(r.pattern.search(data.decode("latin-1")) for r in rules)
+
+    xrefs = [(x, src) for x, src in xrefs if maybe(src.encode("latin-1", "ignore"))]
+    stream_data = {x: d for x, d in stream_data.items() if maybe(d)}
+    existing, mapping, total = set(), {}, 0
+    sources = [src.encode("latin-1", "ignore") for _, src in xrefs] + list(stream_data.values())
+    for data in sources:
+        for _, _, raw in _pdf_name_tokens(data):
+            existing.add(raw)
+    for raw in sorted(existing):
+        if not raw:
+            continue
+        text = _pdf_name_text(raw)
+        new, n = apply_rules(text, rules)
+        if not n:
+            continue
+        cleaned = re.sub(r"[《》\s]+", "", new).strip() or "Masked"
+        cand = _pdf_name_bytes(cleaned)
+        base, k = cand, 2
+        # 読まなかったところにある名前とも重ならないようにする（名前は参照し合うため）
+        while cand in existing or cand in mapping.values() or _pdf_name_used_anywhere(doc, cand):
+            cand = base + b"_%d" % k
+            k += 1
+        mapping[raw] = cand
+        total += n
+    if not mapping:
+        return 0
+
+    def rename(data: bytes) -> bytes:
+        out, last = [], 0
+        for a, b, raw in _pdf_name_tokens(data):
+            if raw in mapping:
+                out += [data[last:a], b"/", mapping[raw]]
+                last = b
+        if not out:
+            return data
+        out.append(data[last:])
+        return b"".join(out)
+
+    for xref, src in xrefs:
+        data = src.encode("latin-1", "ignore")
+        new = rename(data)
+        if new != data:
+            try:
+                doc.update_object(xref, new.decode("latin-1"))
+            except Exception:  # noqa: BLE001
+                pass
+    for xref, data in stream_data.items():
+        new = rename(data)
+        if new != data:
+            try:
+                doc.update_stream(xref, new)
+            except Exception:  # noqa: BLE001
+                pass
+    return total
+
+
+def _iter_pdf_name_texts(doc, maybe=lambda data: True):
+    """名前（/名前）を文字に戻して (xref, 文字) で列挙する（マスク後検査用）。
+    maybe: 値が入りうるか素早く見る関数（名前を1つずつ読むのは遅いので、それ以外は読まない）"""
+    for xref in range(1, doc.xref_length()):
+        chunks = []
+        try:
+            data = (doc.xref_object(xref, compressed=False) or "").encode("latin-1", "ignore")
+            if maybe(data):
+                chunks.append(data)
+        except Exception:  # noqa: BLE001
+            pass
+        for data in chunks:
+            names = [_pdf_name_text(raw) for _, _, raw in _pdf_name_tokens(data) if raw]
+            if names:
+                yield xref, " ".join(names)
+    for xref in _pdf_drawing_stream_xrefs(doc):
+        try:
+            data = doc.xref_stream(xref) or b""
+        except Exception:  # noqa: BLE001
+            continue
+        if not maybe(data):
+            continue
+        names = [_pdf_name_text(raw) for _, _, raw in _pdf_name_tokens(data) if raw]
+        if names:
+            yield xref, " ".join(names)
+
+
 _PDF_WIDE = (-14400, -14400, 14400, 14400)  # PDFで扱える最大の用紙
 
 
@@ -2948,6 +3142,8 @@ def mask_pdf(
     total += _sweep_pdf_strings(doc, hidden_rules)
     # 描画の命令の中の ActualText・Alt 等（黒塗りは字形だけを消すので残る）
     total += _mask_pdf_marked_content(doc, hidden_rules)
+    # 名前（/名前。名前付きのリンク先の見出し・タグ名等。文字列ではないので上の掃除にかからない）
+    total += _mask_pdf_names(doc, hidden_rules)
     # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
     _remove_pdf_private_data(doc)
 

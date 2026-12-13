@@ -135,6 +135,7 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 decoded.append(b[2:].decode("utf-16-be", "ignore") if b[:2] == b"\xfe\xff"
                                else b.decode("utf-8", "ignore"))
             check(f"xref{xref}/strings", unquote(" ".join(decoded)))
+            check(f"xref{xref}/names", _pdf_names_text(obj.encode("latin-1", "ignore")))
         # ASCIIの値はストリームの生バイトでも探す（抽出されないテキスト・隠しオブジェクト対策）
         ascii_secrets = [s for s in secrets if s.isascii()]
         if ascii_secrets:
@@ -171,6 +172,7 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                         except ValueError:
                             pass
                 check(f"xref{xref}/stream", " ".join(utf16))
+                check(f"xref{xref}/names", _pdf_names_text(data))
         # ファイルの生のバイト列（参照されなくなった古い版・壊れた部分など、読み込みでは見えない所）
         raw_file = Path(path).read_bytes()
         for s, f in forms:
@@ -190,6 +192,19 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
     finally:
         doc.close()
     return found
+
+
+def _pdf_names_text(data: bytes) -> str:
+    """PDF の名前（/名前。辞書のキー・タグ名・名前付きのリンク先等）を #xx を戻して UTF-8・Shift_JIS で読む"""
+    out = []
+    for m in re.finditer(rb"/([^\s/\[\]()<>{}%]+)", data):
+        tok = m.group(1)
+        if b"#" not in tok:
+            continue
+        raw = re.sub(rb"#([0-9A-Fa-f]{2})", lambda x: bytes([int(x.group(1), 16)]), tok)
+        out.append(raw.decode("utf-8", "ignore"))
+        out.append(raw.decode("cp932", "ignore"))
+    return " ".join(out)
 
 
 # ---------- 画像ファイル単体 ----------
