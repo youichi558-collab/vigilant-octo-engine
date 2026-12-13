@@ -206,6 +206,26 @@ def test_hyperlink_base_and_manager_removed(tmp_path, rules, secret_map, kind):
     assert ooxml_leaks(out, list(secret_map.values())) == {}
 
 
+@pytest.mark.parametrize("kind", ["docx", "pptx"])
+def test_template_full_path_removed(tmp_path, rules, secret_map, kind):
+    """文書プロパティの「テンプレート」（docProps/app.xml の Template）がフルパスで入っていた（95周目）"""
+    import re
+    import zipfile
+    src = tmp_path / f"in.{kind}"
+    {"docx": make_docx, "pptx": make_pptx}[kind](src, secret_map)
+
+    def ed(x):
+        x = re.sub(r"<Template>.*?</Template>|<Template/>", "", x)
+        return x.replace("</Properties>", r"<Template>C:\Users\suzuki.ichiro\AppData\Roaming\Microsoft"
+                                          r"\Templates\Yamada_case.dotm</Template></Properties>")
+    rewrite_zip(src, {"docProps/app.xml": ed})
+    out = tmp_path / f"out.{kind}"
+    process_file(src, out, rules)
+    app = zipfile.ZipFile(out).read("docProps/app.xml").decode()
+    assert "suzuki.ichiro" not in app and "AppData" not in app, app
+    assert "<Template>Yamada_case.dotm</Template>" in app, "ファイル名は残す"
+
+
 def test_web_hyperlink_base_kept(tmp_path, rules, secret_map):
     import zipfile
     src = make_docx(tmp_path / "in.docx", secret_map)

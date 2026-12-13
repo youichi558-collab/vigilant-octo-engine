@@ -1687,6 +1687,14 @@ def _strip_local_paths(path: Path) -> int:
                         return ""
                     return m.group(0)
                 new = re.sub(r"<HyperlinkBase>([^<]*)</HyperlinkBase>", drop_base, new)
+            if name == "docProps/app.xml" and "<Template>" in new:
+                # 使ったテンプレート。フルパス（C:\\Users\\<ユーザー名>\\AppData\\…\\Normal.dotm）で入ることがある
+                def fix_template(m):
+                    nonlocal count
+                    fixed, k = _WIN_DIRS.subn("", m.group(1))
+                    count += k
+                    return f"<Template>{fixed}</Template>"
+                new = re.sub(r"<Template>([^<]*)</Template>", fix_template, new)
             if name.endswith(".xml") and "absPath" in new:
                 new, n1 = _ABS_PATH_BLOCK.subn("", new)
                 new, n2 = _ABS_PATH_ELEM.subn("", new)
