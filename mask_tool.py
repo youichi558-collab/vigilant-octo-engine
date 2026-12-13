@@ -1377,19 +1377,27 @@ _TOLERANT_JOIN = f"{_SPACE_CLASS}*"
 _MARKUP_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|<[^<>]*>)*"
 
 
-def _apply_markup_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
-    """値の途中にタグがあっても一致させる。タグは残し、最初の文字の所にラベルを入れて他の文字は消す"""
+# Markdown: 値の途中の強調（**・_・~~）・コード（`）・エスケープ（\\）・HTML のタグと注釈は、表示では消えて
+# 文字がつながる（鈴木**一郎** → 鈴木一郎）
+_MD_MARK = r"<!--.*?-->|<[^<>]*>|\*+|_+|~~|`+|\\"
+_MD_JOIN = f"(?:[ 　\\t\\r\\n{_ZERO_WIDTH}]|{_MD_MARK})*"
+
+
+def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False) -> tuple[str, int]:
+    """値の途中にタグがあっても一致させる。タグは残し、最初の文字の所にラベルを入れて他の文字は消す。
+    markdown: 強調などの記号も、タグと同じく間に入ってよいものとして扱い、残す"""
     count = 0
+    keep = re.compile(f"({_MD_MARK})" if markdown else r"(<[^<>]*>)", re.S)
     for rule in rules:
         if not rule.literal or _TOLERANT_JOIN not in rule.pattern.pattern:
             continue
-        pat = re.compile(rule.pattern.pattern.replace(_TOLERANT_JOIN, _MARKUP_JOIN)
-                         .replace(re.escape("&"), "(?:&amp;|&)"))
+        pat = re.compile(rule.pattern.pattern.replace(_TOLERANT_JOIN, _MD_JOIN if markdown else _MARKUP_JOIN)
+                         .replace(re.escape("&"), "(?:&amp;|&)"), re.S)
 
         def repl(m, label=rule.label):
             out, placed = [], False
-            for seg in re.split(r"(<[^<>]*>)", m.group(0)):
-                if seg.startswith("<") and seg.endswith(">"):
+            for seg in keep.split(m.group(0)):
+                if seg and keep.fullmatch(seg):
                     out.append(seg)
                 elif seg.strip() and not placed:
                     out.append(label)
@@ -1409,6 +1417,9 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
     count += n
     if suffix not in _MARKUP_SUFFIXES and suffix != ".json":
         new_text, n = _mask_escaped_values(new_text, rules)
+        count += n
+    if suffix == ".md":
+        new_text, n = _apply_markup_rules(new_text, rules, markdown=True)
         count += n
     if suffix in _MARKUP_SUFFIXES:
         new_text, n = _apply_markup_rules(new_text, rules)
@@ -2024,6 +2035,13 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
         import html as _html
         text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
     flagged = audit_text_blob(text, literal_texts, regex_rules, generalize, unit="行")
+    if suffix == ".md":  # 強調・タグの記号を除いた（表示される）文字でも調べる
+        seen = {h for f in flagged for h in f["hits"]}
+        shown = re.sub(r"<!--.*?-->|<[^<>\n]*>|[*_~`\\]", "", text)
+        for f in audit_text_blob(shown, literal_texts, regex_rules, generalize, unit="行"):
+            f["hits"] = [h for h in f["hits"] if h not in seen]
+            if f["hits"]:
+                flagged.append(f)
     if suffix in _MARKUP_SUFFIXES:
         seen = {h for f in flagged for h in f["hits"]}
         body = _TAG.sub("", text)
