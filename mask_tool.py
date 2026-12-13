@@ -542,6 +542,54 @@ def _drop_ooxml_image_layers(path: Path) -> int:
     return count
 
 
+# ---- 代わりに表示する画像（mc:Fallback）・ズームの縮小画像 ----
+# 新しい形式（新しいグラフ・数式・インク等）は、古い Office 向けに、その時点の見た目を描いた画像を
+# mc:Fallback に持つ。中の文字をマスクしても画像はマスク前のまま。スライドズーム・セクションズーム・
+# サマリーズームは、飛び先のスライドを写した縮小画像を持つ（これもマスク前のまま）。どちらも黒く塗る。
+
+_MC_FALLBACK = re.compile(r"<mc:Fallback\b.*?</mc:Fallback>", re.S)
+_ZOOM_BLOCK = re.compile(r'<((?:\w+:)?)graphicData\b[^>]*uri="[^"]*zoom[^"]*"[^>]*>.*?</\1graphicData>', re.S | re.I)
+_REL_REF = re.compile(r'\br:(?:embed|id|link|pict)="([^"]+)"')
+
+
+def _blacken_stale_renderings(path: Path) -> int:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            parts = {i.filename: z.read(i.filename) for i in z.infolist()}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    fallback, outside, zoom = set(), set(), set()
+    for name, data in parts.items():
+        if not name.endswith(".xml") or (b"mc:Fallback" not in data and b"zoom" not in data.lower()):
+            continue
+        xml = data.decode("utf-8", "ignore")
+        rels = _rel_targets_in(parts, name)
+        fb_text = "".join(m.group(0) for m in _MC_FALLBACK.finditer(xml))
+        rest = _MC_FALLBACK.sub("", xml)
+        fallback |= {rels[i] for i in _REL_REF.findall(fb_text) if i in rels}
+        outside |= {rels[i] for i in _REL_REF.findall(rest) if i in rels}
+        for m in _ZOOM_BLOCK.finditer(xml):
+            zoom |= {rels[i] for i in _REL_REF.findall(m.group(0)) if i in rels}
+    def is_image(t):
+        data = parts.get(t)
+        return bool(data) and "/media/" in t and _blacken_image_bytes(data) is not None
+
+    fb_only = {t for t in fallback - outside if is_image(t)}
+    zoom = {t for t in zoom if is_image(t)}
+    targets = sorted(fb_only | zoom)
+    if not targets:
+        return 0
+    blacked, failed = _blacken_xlsx_images(path, targets)
+    if fb_only:
+        _warn(f"古い Office で代わりに表示する画像（新しい形式のグラフ・数式等を描いたもの。{len(fb_only)}件）を黒塗りしました"
+              "（マスク前の内容が写っているため。新しい Office での表示は変わりません）")
+    if zoom:
+        _warn(f"ズーム（スライドズーム等）の縮小画像（飛び先のスライドを写したもの。{len(zoom)}件）を黒塗りしました"
+              "（マスク前のスライドが写っているため）")
+    return blacked
+
+
 # ---- 中身を調べられない部品（ActiveX コントロール・マクロ・種類の分からないバイナリ） ----
 # XML でも画像でもない部品は、文字がどの形で入っているか分からず（マクロのソースは圧縮されている等）
 # 掃除も検査もかからない。中身を空にして知らせる（埋め込みオブジェクトと同じ扱い）。
@@ -3906,6 +3954,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
+    _blacken_stale_renderings(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
@@ -5085,6 +5134,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
+    _blacken_stale_renderings(output_path)
     _empty_opaque_ooxml_parts(output_path)
 
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
@@ -5378,6 +5428,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _blacken_ooxml_thumbnail(output_path)
     _drop_ooxml_printer_settings(output_path)
     _drop_ooxml_image_layers(output_path)
+    _blacken_stale_renderings(output_path)
     _empty_opaque_ooxml_parts(output_path)
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
