@@ -432,7 +432,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v24 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v25 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -459,6 +459,7 @@
 
     <div class="section">
       <div class="section-label">置き換えリスト（実際の値を入力）<span style="font-size:11px;font-weight:400;color:#888;">すべて《マスク》に置換</span></div>
+      <div style="font-size:11px;color:#888;margin:-2px 0 6px;">1つの欄に複数入れるときは「、」で区切る（例: 霧島 遥人、綾瀬 真琴）</div>
       {% for rule in value_rules %}
       <div class="field-row">
         <div class="field-wrap">

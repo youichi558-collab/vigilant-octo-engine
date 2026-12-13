@@ -67,9 +67,22 @@ def collect_entered_values(form: dict, value_rules: list) -> list[tuple[str, str
     entered = []
     for i, rule in enumerate(value_rules):
         val = form.get(f"val_{i}", "").strip()
-        if val:
-            entered.append((val, rule["label"]))
+        if not val:
+            continue
+        entered.append((val, rule["label"]))
+        # 欄が足りないと「霧島 遥人、綾瀬 真琴」のように1つの欄へ区切って入れる。
+        # 全体のままだと一致する所が無く、どちらの名前も残る。区切った一つずつも対象にする
+        # 「・」（外国人名・社名）と半角の「/」（図番 A/B 等）は値の一部なので区切りにしない。
+        # 区切った後が1文字・数字だけ（「1,234」の 234 等）になるものは、関係ない所まで
+        # 消えるので対象にしない（全体のままのルールは残る）
+        parts = [p.strip() for p in VALUE_SEPARATORS.split(val)]
+        if len(parts) > 1:
+            entered.extend((p, rule["label"]) for p in parts
+                           if len(p) >= 2 and not re.fullmatch(r"[\d\W_]+", p))
     return entered
+
+
+VALUE_SEPARATORS = re.compile(r"[、,，／;；\n]")
 
 
 def build_pattern_rules(form: dict, pattern_rules: list) -> list[MaskRule]:

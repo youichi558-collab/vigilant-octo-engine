@@ -84,3 +84,33 @@ def test_full_and_half_width_variants(entered, written):
     rules = build_literal_rules([(entered, "《マスク》")])
     out, n = apply_rules(f"宛先 {written} 御中", rules)
     assert out == "宛先 《マスク》 御中", out
+
+
+@pytest.mark.parametrize("entered,written", [
+    ("霧島 遥人", "霧島遥人"),      # 入力は姓名の間に空白、本文は詰めて書く
+    ("霧島　遥人", "霧島遥人"),
+    ("霧島遥人", "霧島　遥人"),     # 逆（従来から対応）
+])
+def test_space_in_value_is_optional(entered, written):
+    """氏名の間の空白は、入力・本文のどちらにあっても無くても消える"""
+    from app import build_literal_rules
+    from mask_tool import apply_rules
+    out, _ = apply_rules(f"担当 {written} 様", build_literal_rules([(entered, "《マスク》")]))
+    assert out == "担当 《マスク》 様", out
+
+
+@pytest.mark.parametrize("entered", ["霧島 遥人、綾瀬 真琴", "霧島 遥人,綾瀬 真琴", "霧島 遥人／綾瀬 真琴"])
+def test_several_values_in_one_field(entered):
+    """1つの欄に複数の名前を区切って入れても、それぞれが消える（欄の数が足りないとこうする）"""
+    from app import build_literal_rules, collect_entered_values
+    from mask_tool import apply_rules
+    entries = collect_entered_values({"val_0": entered}, [{"label": "《マスク》"}])
+    out, _ = apply_rules("担当: 霧島 遥人 様\n副担当: 綾瀬 真琴 様", build_literal_rules(entries))
+    assert "霧島" not in out and "綾瀬" not in out, out
+
+
+def test_separator_inside_number_does_not_split_off_digits():
+    """「PO-1,234」のような値は、区切った後の数字だけ（234）を対象にしない"""
+    from app import collect_entered_values
+    values = [v for v, _ in collect_entered_values({"val_0": "PO-1,234"}, [{"label": "x"}])]
+    assert "234" not in values and "PO-1,234" in values

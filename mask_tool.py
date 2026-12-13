@@ -114,7 +114,8 @@ def tolerant_pattern(value: str) -> str:
         elif c in HYPHEN_CHARS:
             parts.append(f"(?:{_HYPHEN_ALT})")
         elif c in SPACE_CHARS:
-            parts.append(f"{_SPACE_CLASS}+")
+            # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
+            parts.append(f"{_SPACE_CLASS}*")
         elif len(nc) == 1:
             alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ())}
             if len(alts) == 1:

@@ -356,3 +356,15 @@ def test_text_line_check_on_rotated_page(page, tmp_path):
     page.locator("#candidateList .candidate-item", has_text="ROTLINE-0425").locator("input").check()
     out = _run(page, tmp_path)
     assert "ROTLINE-0425" not in fitz.open(str(out))[0].get_text()
+
+
+# ---------- 8周目: 入力の仕方 ----------
+
+def test_several_names_in_one_field_via_screen(page, tmp_path):
+    """画面の1つの欄に「、」区切りで2人入れると、どちらも消える"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    page.locator("input[name^='val_']").first.fill("霧島 遥人、綾瀬 真琴")
+    text = _run(page, tmp_path).read_text(encoding="utf-8")
+    assert "霧島" not in text and "綾瀬" not in text
