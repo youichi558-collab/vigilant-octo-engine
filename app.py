@@ -284,8 +284,10 @@ def process():
             flagged = audit_file(output_name, tmp_out.read_bytes(), candidate_texts, rules, generalize)
         audit_json = json.dumps(flagged[:50], ensure_ascii=False)
         response.headers["X-Mask-Audit"] = base64.b64encode(audit_json.encode()).decode()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        # 検査できなかったことを画面に出す（「残存なし」と取り違えさせない）
+        response.headers["X-Mask-Audit-Error"] = base64.b64encode(
+            f"検査中にエラーが発生しました: {e}".encode()).decode()
 
     return response
 

@@ -71,7 +71,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
   独立した方法で調べる（`tests/leak_check.py`）。ツールの検査だけで合否を決めると
   ツールと同じ見落としをテストも共有するため
 - **画面（`templates/index.html`）を変えたら、ブラウザで操作する確認を回す。**
-  `python -m pytest tests/test_ui_browser.py`（全テストにも含まれる）。`samples/files/` の全ファイルを
+  `python -m pytest tests/test_ui_browser.py tests/test_ui_scenarios.py`（全テストにも含まれる）。`samples/files/` の全ファイルを
   人と同じ操作（設定の読込→ファイル選択→画像クリック→範囲ドラッグ→マスク実行→ダウンロード）で通し、
   画面の表示と、ダウンロードしたファイルの残存を調べる。落ちたら原因を直して再実行し、通るまで繰り返す。
   テストを緩めて通さない（人が普通にする操作で落ちるなら、それは画面の不具合）

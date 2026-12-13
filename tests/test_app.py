@@ -139,3 +139,16 @@ def test_pptx_scan_and_images(client, tmp_path, secret_map):
     assert images and all(i["part"].startswith("ppt/media/") for i in images)
     resp = post(client, src, {"val_0": "山田工業株式会社", "img_part": images[0]["part"]})
     assert resp.status_code == 200
+
+
+def test_audit_error_is_reported(tmp_path, monkeypatch):
+    """マスク後検査が例外で失敗したら、そのことをヘッダーで画面に伝える（黙って「残存なし」に見せない）"""
+    import app as app_module
+    monkeypatch.setattr(app_module, "audit_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    src = tmp_path / "a.txt"
+    src.write_text("山田工業株式会社", encoding="utf-8")
+    client = app_module.app.test_client()
+    resp = post(client, src, {"val_0": "山田工業株式会社"})
+    assert resp.status_code == 200
+    assert "X-Mask-Audit" not in resp.headers
+    assert "boom" in base64.b64decode(resp.headers["X-Mask-Audit-Error"]).decode()

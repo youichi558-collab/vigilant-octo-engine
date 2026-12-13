@@ -431,7 +431,7 @@
 <header>
   <h1>マスクツール</h1>
   <span class="badge">社外秘情報の隠蔽</span>
-  <span style="font-size:11px;color:#aaa;margin-left:auto;">v20 (2026-12-13)</span>
+  <span style="font-size:11px;color:#aaa;margin-left:auto;">v21 (2026-12-13)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -583,7 +583,7 @@
     </div>
 
     <button type="submit" class="btn-process" id="btnProcess" disabled>
-      <span>🔒</span> マスク実行
+      <span>🔒</span> <span id="btnProcessLabel">マスク実行</span>
     </button>
 
     <div class="spinner" id="spinner">
@@ -607,6 +607,10 @@
       </div>
       <div id="auditOkBox" style="display:none; margin-top:10px; padding:8px 12px; background:#f0fff4; border:1px solid #9fd9ae; border-radius:8px; font-size:12px; color:#1d7a3a;">
         <span id="auditOkText">✅ 全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした</span>
+      </div>
+      <div id="auditFailBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
+        <b>⚠ マスク後検査を実行できませんでした</b>（残りが無いかを確かめていません。マスク済みファイルを開いて内容を確認してください）
+        <div id="auditFailText" style="margin-top:6px;"></div>
       </div>
       <div id="warnBox" style="display:none; margin-top:10px; padding:10px 12px; background:#fff8ec; border:1px solid #f0c780; border-radius:8px; font-size:12px; color:#8a5a00;">
         <b>⚠ マスクできなかった・取り除いた箇所</b>（内容を確認してください）
@@ -836,9 +840,46 @@ let currentPdfFile = null;
 let currentIsImage = false;  // 画像ファイル単体（1枚。範囲は塗る画像の画素座標）
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff', '.webp'];
 
+// ---------- 読み込みの状態 ----------
+// ファイルを選ぶと、候補の検出・画像の一覧・プレビューをサーバーに問い合わせる。
+// 終わる前に実行すると、検出された候補（最初からチェック済み）や画像の選択が送られず、
+// 値が残ったファイルができる。読み込み中は実行ボタンを押せなくする。
+// また、選び直した後に前のファイルの応答が届いても捨てる（混ざると別ファイルの画像を塗る）。
+let fileGen = 0;        // ファイルを選ぶたびに増える
+let pendingLoads = 0;   // 今のファイルの読み込み中の数
+let processing = false; // マスク実行中
+function beginLoad(gen) {
+  if (gen !== fileGen) return;
+  pendingLoads++;
+  updateProcessButton();
+}
+function endLoad(gen) {
+  if (gen !== fileGen) return;
+  pendingLoads = Math.max(0, pendingLoads - 1);
+  updateProcessButton();
+}
+function updateProcessButton() {
+  const hasFile = !!document.getElementById('fileInput').files[0];
+  document.getElementById('btnProcess').disabled = !hasFile || pendingLoads > 0 || processing;
+  document.getElementById('btnProcessLabel').textContent =
+    (hasFile && pendingLoads > 0) ? '読み込み中…' : 'マスク実行';
+}
+
+let previewSeq = 0;     // ページ切り替えを続けて押したとき、最後の応答だけ使う
 async function loadPreviewPage() {
   const file = currentPdfFile;
   if (!file) return;
+  const gen = fileGen;
+  const seq = ++previewSeq;
+  beginLoad(gen);
+  try {
+    await loadPreviewPageInner(file, gen, seq);
+  } finally {
+    endLoad(gen);
+  }
+}
+
+async function loadPreviewPageInner(file, gen, seq) {
 
   const pageNum = parseInt(document.getElementById('pageNumInput').value) || 1;
   const list    = document.getElementById('pagePreviewList');
@@ -854,6 +895,7 @@ async function loadPreviewPage() {
     fd.append('page_num', pageNum);
     const res  = await fetch('/render_pages', { method: 'POST', body: fd });
     const data = await res.json();
+    if (gen !== fileGen || seq !== previewSeq) return;  // 選び直し・ページ切り替え後の古い応答
     loading.style.display = 'none';
 
     if (data.error) {  // 画像を読めない（アニメーション・壊れている等）
@@ -926,7 +968,11 @@ async function loadPreviewPage() {
       card.appendChild(wrap);
       list.appendChild(card);
 
+      // 読み込み済みの画像では onload と直後の呼び出しの両方が走ることがある。
+      // 2回準備すると1回のドラッグで範囲が2つ登録され、✕で1つ消しても残りが塗られていた
       img.onload = () => {
+        if (canvas.dataset.ready) return;
+        canvas.dataset.ready = '1';
         canvas.width  = img.offsetWidth  || 340;
         canvas.height = img.offsetHeight || Math.round(340 * p.pdf_height / p.pdf_width);
         setupPageCanvas(canvas, p.page, p.pdf_width, p.pdf_height);
@@ -1061,14 +1107,16 @@ function onFileSelect(input) {
   const sfn = document.getElementById('selectedFileName');
   const btn = document.getElementById('btnProcess');
 
+  fileGen++;
+  pendingLoads = 0;
+  const gen = fileGen;
   if (file) {
     sfn.textContent = file.name + '  (' + formatSize(file.size) + ')';
     sf.classList.add('visible');
-    btn.disabled = false;
   } else {
     sf.classList.remove('visible');
-    btn.disabled = true;
   }
+  updateProcessButton();
   resetResult();
 
   // 範囲選択リセット
@@ -1091,21 +1139,26 @@ function onFileSelect(input) {
       '<span style="font-size:12px;color:#8a5a00;">画像の中の文字は自動検出できません。下のプレビューで隠す範囲を囲んでください</span>';
   } else if (file) {
     autoScanLoading.style.display = 'block';
+    beginLoad(gen);
     (async () => {
       try {
         const fd = new FormData();
         fd.append('file', file);
         const res = await fetch('/scan_candidates', { method: 'POST', body: fd });
         const data = await res.json();
+        if (gen !== fileGen) return;  // 選び直した後に届いた、前のファイルの結果
         autoScanLoading.style.display = 'none';
         // 旧形式を変換できない（Officeが無い等）場合は、実行前にここで理由を出す
         if (data.error) showError(data.error);
         lastDetected = data.candidates || [];
         renderAutoScanList();
       } catch (e) {
+        if (gen !== fileGen) return;
         autoScanLoading.style.display = 'none';
         document.getElementById('autoScanList').innerHTML =
           '<span style="font-size:12px;color:#c0392b;">検出エラー</span>';
+      } finally {
+        endLoad(gen);
       }
     })();
   }
@@ -1133,7 +1186,7 @@ function onFileSelect(input) {
   // 旧形式の .doc/.xls/.ppt は新形式に変換した結果の画像を選ぶ
   const isOoxmlWithImages = ['.xlsx', '.pptx', '.docx', '.xls', '.ppt', '.doc'].some(ext => lowerName.endsWith(ext));
   document.getElementById('imagePanel').style.display = (isPdf || isOoxmlWithImages) ? 'block' : 'none';
-  if (isPdf || isOoxmlWithImages) loadImages(file);
+  if (isPdf || isOoxmlWithImages) loadImages(file, gen);
 
   if (isImage) {
     document.getElementById('pageNumInput').value = 1;
@@ -1154,7 +1207,16 @@ function onFileSelect(input) {
 // --- 画像抽出（非同期） ---
 // 識別子は形式で異なる（PDFはxref、XLSX/PPTXはZIP内のパス）。実行時は
 // data-xref / data-part のどちらが入っているかで送信先の項目名を切り替える。
-async function loadImages(file) {
+async function loadImages(file, gen) {
+  beginLoad(gen);
+  try {
+    await loadImagesInner(file, gen);
+  } finally {
+    endLoad(gen);
+  }
+}
+
+async function loadImagesInner(file, gen) {
   const imageGrid    = document.getElementById('imageGrid');
   const imageLoading = document.getElementById('imageLoading');
   imageGrid.innerHTML = '';
@@ -1164,6 +1226,7 @@ async function loadImages(file) {
     fd.append('file', file);
     const res = await fetch('/extract_images', { method: 'POST', body: fd });
     const data = await res.json();
+    if (gen !== fileGen) return;  // 選び直した後に届いた、前のファイルの画像
     imageLoading.style.display = 'none';
     if (data.error) {
       imageGrid.innerHTML = '';
@@ -1227,6 +1290,7 @@ async function loadImages(file) {
       imageGrid.appendChild(wrap);
     });
   } catch (e) {
+    if (gen !== fileGen) return;
     imageLoading.style.display = 'none';
     imageGrid.innerHTML = '<span style="font-size:12px;color:#c0392b;">画像読み込みエラー</span>';
   }
@@ -1264,7 +1328,8 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
   const spinner = document.getElementById('spinner');
   const btn = document.getElementById('btnProcess');
   spinner.classList.add('visible');
-  btn.disabled = true;
+  processing = true;
+  updateProcessButton();
 
   try {
     const formData = new FormData(this);
@@ -1337,7 +1402,7 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
           Uint8Array.from(atob(warnHeader), c => c.charCodeAt(0))));
         if (warnings.length > 0) {
           document.getElementById('warnList').innerHTML = warnings
-            .map(w => `<div>${w.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</div>`).join('');
+            .map(w => `<div>${escapeHtml(w)}</div>`).join('');
           warnBox.style.display = 'block';
         }
       } catch (e) { /* 警告の解析失敗は無視 */ }
@@ -1346,10 +1411,20 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
     // マスク後検査の結果表示
     const auditBox = document.getElementById('auditBox');
     const auditOkBox = document.getElementById('auditOkBox');
+    const auditFailBox = document.getElementById('auditFailBox');
     auditBox.style.display = 'none';
     auditOkBox.style.display = 'none';
+    auditFailBox.style.display = 'none';
     const auditHeader = response.headers.get('X-Mask-Audit');
-    if (auditHeader) {
+    // 検査結果が無い・読めないときは「残存なし」と区別して知らせる（黙って完了にしない）
+    const auditFailed = reason => {
+      document.getElementById('auditFailText').textContent = reason || '';
+      auditFailBox.style.display = 'block';
+    };
+    if (!auditHeader) {
+      const err = response.headers.get('X-Mask-Audit-Error');
+      auditFailed(err ? decodeHeader(err) : '');
+    } else {
       try {
         const flagged = JSON.parse(new TextDecoder().decode(
           Uint8Array.from(atob(auditHeader), c => c.charCodeAt(0))));
@@ -1360,7 +1435,8 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
             const loc = (f.page !== undefined)
               ? (f.page === 0 ? '文書情報' : `p.${f.page}`)
               : f.location;
-            return `<div>${loc}: ${f.hits.map(h => h.replace(/</g,'&lt;')).join(' / ')}</div>`;
+            // 場所・内容はファイル由来の文字（シート名等）なので、HTMLとして解釈させない
+            return `<div>${escapeHtml(loc)}: ${f.hits.map(escapeHtml).join(' / ')}</div>`;
           }).join('');
           auditBox.style.display = 'block';
         } else {
@@ -1370,16 +1446,26 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
             : '✅ 全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした';
           auditOkBox.style.display = 'block';
         }
-      } catch (e) { /* 検査結果の解析失敗は無視 */ }
+      } catch (e) { auditFailed('検査結果を読めませんでした'); }
     }
 
   } catch (err) {
     showError('通信エラー: ' + err.message);
   } finally {
     spinner.classList.remove('visible');
-    btn.disabled = false;
+    processing = false;
+    updateProcessButton();
   }
 });
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function decodeHeader(b64) {
+  try { return new TextDecoder().decode(Uint8Array.from(atob(b64), c => c.charCodeAt(0))); }
+  catch (e) { return ''; }
+}
 
 function showError(msg) {
   const box = document.getElementById('errorBox');

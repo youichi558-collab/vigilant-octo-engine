@@ -106,6 +106,25 @@ def _drag_region(page, region):
     page.mouse.up()
 
 
+def _dark_ratio(path: Path, region) -> float:
+    """出力の region（PDFは pt、画像は表示上の画素）のうち、真っ黒に近い画素の割合。
+    外周の1割は除く（ドラッグの端数で縁がわずかにずれるため）"""
+    import io
+    from PIL import Image, ImageOps
+    mx = (region["x1"] - region["x0"]) * 0.1
+    my = (region["y1"] - region["y0"]) * 0.1
+    box = (region["x0"] + mx, region["y0"] + my, region["x1"] - mx, region["y1"] - my)
+    if path.suffix.lower() == ".pdf":
+        import fitz
+        doc = fitz.open(str(path))
+        pix = doc[int(region.get("page", 0))].get_pixmap(dpi=72, clip=fitz.Rect(*box))
+        im = Image.open(io.BytesIO(pix.tobytes("png")))
+    else:
+        im = ImageOps.exif_transpose(Image.open(path)).crop(tuple(int(v) for v in box))
+    hist = im.convert("L").histogram()
+    return sum(hist[:12]) / max(1, sum(hist))  # 塗りつぶしは真っ黒。暗い背景（監視画面等）と区別する
+
+
 def _leaks(path: Path) -> dict:
     suf = path.suffix.lower()
     secrets = check_samples.SECRETS
@@ -193,6 +212,11 @@ def test_mask_through_browser(server, browser, src, tmp_path):
         dl.value.save_as(out)
         assert out.stat().st_size > 0
         assert _leaks(out) == {}, f"残存あり: {_leaks(out)}"
+
+        # 9. 囲んだ範囲が、出力の同じ場所で黒くなっている（画面の座標と画素の対応のずれを見つける）
+        for r in regions:
+            ratio = _dark_ratio(out, r)
+            assert ratio > 0.9, f"囲んだ範囲が塗られていない（黒い割合 {ratio:.2f}）: {r}"
 
         assert not errors, errors
     finally:
