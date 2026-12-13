@@ -130,3 +130,31 @@ def test_screen_reports_removed_paths(tmp_path, secrets, secret_map):
     assert ooxml_leaks(r.data, LEAKS) == {}
     warnings = json.loads(base64.b64decode(r.headers["X-Mask-Warnings"]).decode())
     assert any("フォルダー" in w for w in warnings), warnings
+
+
+def test_pdf_links_to_local_files(tmp_path):
+    """PDFの「別ファイルを開く」「別PDFへ」「file: のリンク」も、フォルダーを消してファイル名だけ残す"""
+    import fitz
+    from leak_check import pdf_leaks
+    doc = fitz.open()
+    p = doc.new_page()
+    p.insert_text((50, 80), "see drawing")
+    p.insert_link({"kind": fitz.LINK_LAUNCH, "from": fitz.Rect(50, 60, 200, 90),
+                   "file": f"C:/Users/{USER}/Documents/{FOLDER}/dwg.pdf"})
+    p.insert_link({"kind": fitz.LINK_GOTOR, "from": fitz.Rect(50, 100, 200, 120),
+                   "file": f"//fileserver/{USER}/{FOLDER}/a.pdf", "page": 0})
+    p.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(50, 130, 200, 150),
+                   "uri": f"file:///C:/Users/{USER}/{FOLDER}/b.xlsx"})
+    p.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(50, 160, 200, 180),
+                   "uri": "https://www.example.com/x/y.html"})
+    src = tmp_path / "in.pdf"
+    doc.save(src)
+    assert pdf_leaks(src, LEAKS)
+    out = tmp_path / "out.pdf"
+    warnings = process_file(src, out, [])
+    assert pdf_leaks(out, LEAKS) == {}
+    links = fitz.open(out)[0].get_links()
+    files = sorted(str(l.get("file") or l.get("uri")) for l in links)
+    assert any(f.endswith("dwg.pdf") for f in files) and any(f.endswith("b.xlsx") for f in files), files
+    assert "https://www.example.com/x/y.html" in files
+    assert any("フォルダー" in w for w in warnings), warnings

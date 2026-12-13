@@ -1688,14 +1688,34 @@ def _mask_pdf_widgets_and_links(page, rules: list[MaskRule]) -> int:
                 widget.update()
             except Exception as e:
                 _warn(f"フォーム項目の表示を更新できませんでした (p.{page.number + 1}): {e}")
+    import fitz
+    local = 0
     for link in page.get_links():
+        changed = False
+        # 別ファイルを開く・別PDFへ・file: のリンクは手元のフォルダーのパスを持つ
+        # （Windowsのユーザー名・客先フォルダー）。ファイル名だけを残す（Officeと同じ扱い）
+        f = link.get("file")
+        if link.get("kind") in (fitz.LINK_LAUNCH, fitz.LINK_GOTOR) and isinstance(f, str) and f:
+            base = _local_target_basename(f.replace("%3A", ":"))
+            if base is not None and base != f:
+                link["file"] = base
+                local += 1
+                changed = True
         uri = link.get("uri")
         if isinstance(uri, str) and uri:
-            new_uri, n = apply_rules(uri, rules)
+            base = _local_target_basename(uri) if uri.lower().startswith("file:") else None
+            new_uri, n = (base, 1) if base is not None else apply_rules(uri, rules)
+            if base is not None:
+                local += 1
             if n:
                 link["uri"] = new_uri
-                page.update_link(link)
-                total += n
+                changed = True
+                total += n if base is None else 0
+        if changed:
+            page.update_link(link)
+    if local:
+        _warn(f"別ファイルへのリンク先のフォルダー（{local}件、p.{page.number + 1}）を取り除きました"
+              "（Windowsのユーザー名やフォルダー名が入るため。リンク先はファイル名だけ残します）")
     return total
 
 

@@ -99,6 +99,23 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
         for name in doc.embfile_names():
             check(f"embfile/{name}", name)
             check(f"embfile/{name}", doc.embfile_get(name).decode("utf-8", "ignore"))
+        # リンク先（別ファイルを開く・別PDFへ・URI）。フォルダーのパスや客先名が入る
+        for i, page in enumerate(doc, 1):
+            for link in page.get_links():
+                check(f"page{i}/link", f"{link.get('file') or ''} {link.get('uri') or ''}")
+        # オブジェクトの文字列は16進（UTF-16）・URLエスケープで書かれることがあるので、戻してから探す
+        from urllib.parse import unquote
+        for xref in range(1, doc.xref_length()):
+            try:
+                obj = doc.xref_object(xref) or ""
+            except Exception:
+                continue
+            decoded = [unquote(obj)]
+            for hx in re.findall(r"<([0-9A-Fa-f\s]{4,})>", obj):
+                b = bytes.fromhex(re.sub(r"\s", "", hx) + ("0" if len(re.sub(r"\s", "", hx)) % 2 else ""))
+                decoded.append(b[2:].decode("utf-16-be", "ignore") if b[:2] == b"\xfe\xff"
+                               else b.decode("utf-8", "ignore"))
+            check(f"xref{xref}/strings", unquote(" ".join(decoded)))
         # ASCIIの値はストリームの生バイトでも探す（抽出されないテキスト・隠しオブジェクト対策）
         ascii_secrets = [s for s in secrets if s.isascii()]
         if ascii_secrets:
