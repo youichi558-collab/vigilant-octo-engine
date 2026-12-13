@@ -1315,7 +1315,18 @@ def _mask_svg_text(data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
         return data, 0
     new, n = apply_rules(text, rules)
     new, n2 = _apply_markup_rules(new, rules)
-    return (new.encode("utf-8"), n + n2) if n + n2 else (data, 0)
+    # 文字参照（&#37428;）・URL の %XX・Base64（data: の埋め込み）・\u 等で書いた値も（93周目まで残っていた）
+    new, n3 = _sweep_xml_text(new, rules)
+    new, n4 = _mask_pct_encoded(new, rules)
+    new, n5 = _mask_xml_encoded_words(new, rules)
+    # 作ったソフトが書く保存場所（inkscape:export-filename="C:\Users\<ユーザー名>\…" 等）。値に関係なく取り除く
+    new, n6 = _WIN_DIRS.subn("", new)
+    _SVG_PATHS_STRIPPED[0] += n6
+    n += n2 + n3 + n4 + n5
+    return (new.encode("utf-8"), n) if n or n6 else (data, 0)
+
+
+_SVG_PATHS_STRIPPED = [0]
 
 
 def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
@@ -1325,6 +1336,7 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
         return 0
     changed, total, vec_parts, blacked = {}, 0, 0, 0
     _EMF_GLYPH_TEXT[0] = 0
+    _SVG_PATHS_STRIPPED[0] = 0
     glyph_parts = 0
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
@@ -1334,6 +1346,8 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
             data = z.read(name)
             if low.endswith(".svg") or _looks_like_svg(data):
                 new, n = _mask_svg_text(data, rules)
+                if new != data and not n:  # 保存場所だけを取り除いた
+                    changed[name] = new
             elif _gunzip_vector(data) is not None:  # 圧縮した図（.emz・.wmz）
                 import gzip
                 plain = _gunzip_vector(data)
@@ -1374,6 +1388,9 @@ def _mask_ooxml_vector_images(path: Path, rules: list[MaskRule]) -> int:
     if vec_parts:
         _warn(f"貼り付けた図（EMF・WMF。図面・Visio・図として貼った表 等。{vec_parts}件）の中の文字を、"
               "一致した文字だけ ■ で塗りつぶしました（図の中の文字は長さを変えられないため。図の見た目を確認してください）")
+    if _SVG_PATHS_STRIPPED[0]:
+        _warn(f"貼り付けた図（SVG）に、作ったソフトが書いた保存場所（フォルダーの場所。ユーザー名が入る）があったので、"
+              f"フォルダー部分を取り除きました（{_SVG_PATHS_STRIPPED[0]}か所）")
     if glyph_parts:
         _warn(f"貼り付けた図（EMF。{glyph_parts}件）に、文字ではなく字形の番号で書かれた文字があります。読めないので、"
               "検出もマスク後検査もできません。図を目視で確認し、値があれば図を差し替えてください")
