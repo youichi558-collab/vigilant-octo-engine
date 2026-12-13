@@ -2349,6 +2349,32 @@ def _ooxml_av_hits(source, literals: list[str]) -> list[tuple[str, list[str]]]:
     return found
 
 
+def _audit_xlsx_formula_texts(source, regex_rules) -> list[dict]:
+    """（検査用）入力規則・条件付き書式・グラフの参照の式に、書式パターンが残っていないか"""
+    import html as _html
+    import zipfile
+    if not regex_rules:
+        return []
+    if hasattr(source, "seek"):
+        source.seek(0)
+    found = []
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if not (name.endswith(".xml") and (name.startswith("xl/worksheets/") or "/charts/" in name)):
+                    continue
+                xml = z.read(name).decode("utf-8", "replace")
+                elem = _XLSX_RULE_FORMULA_ELEM if name.startswith("xl/worksheets/") else _XLSX_FORMULA_ELEM
+                hits = set()
+                for m in elem.finditer(xml):
+                    hits.update(_collect_hits(_html.unescape(m.group(2)), [], [], regex_rules))
+                if hits:
+                    found.append({"location": f"式({name.split('/')[-1]})", "hits": sorted(hits)})
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return found
+
+
 def _audit_ooxml_human_attrs(source, regex_rules) -> list[dict]:
     """代替テキスト等の属性に、書式パターン（電話番号の形等）が残っていないか（値そのものは全パートの検査で見る）"""
     if not regex_rules:
@@ -7229,6 +7255,86 @@ _UNQUOTED_MASKED_SHEET = re.compile(
     r"(?<![\w'\]])([^\s'\"!=(),;:&+\-*/<>^{}\[\]]*《[^》]*》[^\s'\"!=(),;:&+\-*/<>^{}\[\]]*)!")
 
 
+def _sheet_ref_pattern(old: str) -> re.Pattern:
+    """シート名 old への参照（'旧名'! と、記号の無い名前なら引用符なしの 旧名!）"""
+    quoted = "'" + re.escape(old.replace("'", "''")) + "'"
+    if re.fullmatch(r"[^\W\d][\w.]*", old):
+        return re.compile(rf"(?:{quoted}|(?<![\w'\].]){re.escape(old)})(?=!)")
+    return re.compile(rf"{quoted}(?=!)")
+
+
+def _rewrite_zip_xml(path: Path, fix, only=lambda name: True) -> int:
+    import zipfile
+    changed = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if name.endswith(".xml") and only(name):
+                xml = z.read(name).decode("utf-8", "replace")
+                new = fix(name, xml)
+                if new != xml:
+                    changed[name] = new.encode("utf-8")
+    if changed:
+        with zipfile.ZipFile(path) as z:
+            items = [(info, changed.get(info.filename) or z.read(info.filename)) for info in z.infolist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in items:
+                z.writestr(info, data)
+    return len(changed)
+
+
+def _rename_xlsx_sheet_refs(path: Path, renamed: dict[str, str]) -> int:
+    """名前を変えたシートへの参照を新しい名前に付け替える"""
+    import html as _html
+    if not renamed:
+        return 0
+    pats = [(_sheet_ref_pattern(old), "'" + new.replace("'", "''") + "'") for old, new in renamed.items()]
+
+    def fix_text(text: str) -> str:
+        for pat, repl in pats:
+            text = pat.sub(lambda m: repl, text)
+        return text
+
+    def esc(t: str) -> str:
+        return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def fix(name, xml):
+        xml = _XLSX_FORMULA_ELEM.sub(lambda m: m.group(1) + esc(fix_text(_html.unescape(m.group(2)))) + m.group(3), xml)
+        # リンク先の場所（location="'旧名'!A1"）・ピボットの元データ（sheet="旧名"）
+        xml = re.sub(r'(\slocation=")([^"]*)(")',
+                     lambda m: m.group(1) + _html.escape(fix_text(_html.unescape(m.group(2)))) + m.group(3), xml)
+        for old, new in renamed.items():
+            xml = xml.replace(f' sheet="{_html.escape(old)}"', f' sheet="{_html.escape(new)}"')
+        return xml
+    return _rewrite_zip_xml(path, fix, lambda n: n.startswith("xl/") or "/charts/" in n)
+
+
+_XLSX_RULE_FORMULA_ELEM = re.compile(
+    r"(<(?:\w+:)?(?:formula|formula1|formula2)\b[^>]*>)([^<]*)(</(?:\w+:)?(?:formula|formula1|formula2)>)")
+
+
+def _mask_xlsx_rule_formula_strings(path: Path, rules: list[MaskRule]) -> int:
+    """入力規則・条件付き書式の式の中の文字列（"…" で囲んだ所）に全ルールを当てる。
+    一覧の選択肢（"090-1234-5678,他"）は人が書いた文字で、書式パターンの値が残っていた"""
+    import html as _html
+    count = [0]
+
+    def fix_str(m):
+        inner = m.group(1).replace('""', '"')
+        new, k = apply_rules(inner, rules)
+        if not k:
+            return m.group(0)
+        count[0] += k
+        return '"' + new.replace('"', '""') + '"'
+
+    def fix(name, xml):
+        return _XLSX_RULE_FORMULA_ELEM.sub(
+            lambda m: m.group(1) + _html.escape(re.sub(r'"((?:[^"]|"")*)"', fix_str, _html.unescape(m.group(2))),
+                                                quote=False) + m.group(3), xml)
+    if rules:
+        _rewrite_zip_xml(path, fix, lambda n: n.startswith("xl/worksheets/"))
+    return count[0]
+
+
 def _quote_masked_sheet_refs(path: Path) -> int:
     """シート名の客先名を《マスク》にすると、参照が =《マスク》_台帳!A1 と引用符なしになり、
     記号を含むシート名は引用符が要るため数式エラーになる。'《マスク》_台帳'!A1 に直す"""
@@ -7594,6 +7700,29 @@ def _mask_split_over_cells(ws, rules: list[MaskRule]) -> int:
     return total
 
 
+def _plan_xlsx_sheet_renames(wb, rules: list[MaskRule]) -> tuple[dict[str, str], int]:
+    """マスク後のシート名を決める。同名になるシートは連番で区別する（Excelは同名シートを許さない）。
+    シート名は31文字まで。戻り値: ({元の名前: 新しい名前}, 一致した数)"""
+    used = {ws.title for ws in wb.worksheets}
+    renamed: dict[str, str] = {}
+    count = 0
+    for ws in wb.worksheets:
+        new_title, n = apply_rules(ws.title, rules)
+        if not n or new_title == ws.title:
+            continue
+        used.discard(ws.title)
+        base = new_title[:31] or "Sheet"
+        candidate, i = base, 2
+        while candidate in used:
+            suffix = f"_{i}"
+            candidate = base[:31 - len(suffix)] + suffix
+            i += 1
+        used.add(candidate)
+        renamed[ws.title] = candidate
+        count += n
+    return renamed, count
+
+
 def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
               image_parts: list[str] | None = None) -> int:
     try:
@@ -7605,11 +7734,18 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     wb = openpyxl.load_workbook(str(output_path), data_only=False)
     wb_cached = openpyxl.load_workbook(str(output_path), data_only=True)
     total = 0
+    # シートの新しい名前を先に決め、数式の参照を新しい名前に付け替えてから数式をマスクする（107周目。
+    # 後で付け替えると、同じ名前を避けて連番を付けたシートへの参照が、連番の無い別のシートを指していた）
+    renamed_sheets, rename_count = _plan_xlsx_sheet_renames(wb, rules)
+    ref_pats = [(_sheet_ref_pattern(o), "'" + n.replace("'", "''") + "'") for o, n in renamed_sheets.items()]
 
     for ws in wb.worksheets:
         ws_cached = wb_cached[ws.title] if ws.title in wb_cached.sheetnames else None
         for row in ws.iter_rows():
             for cell in row:
+                if ref_pats and _is_formula_cell(cell) and isinstance(cell.value, str):
+                    for pat, repl in ref_pats:
+                        cell.value = pat.sub(lambda m, r=repl: r, cell.value)
                 if _is_formula_cell(cell):
                     total += _mask_formula_cell(cell, ws_cached, rules)
                 else:
@@ -7658,24 +7794,11 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                         part.text = new_text
                         total += n
 
-    # シート名（「〇〇工業_台帳」のように客先名が入ることがある）。
-    # マスク後に同名になるシートは連番で区別する（Excelは同名シートを許さない）。
-    used = {ws.title for ws in wb.worksheets}
+    # シート名（「〇〇工業_台帳」のように客先名が入ることがある）。新しい名前は最初に決めてある
     for ws in wb.worksheets:
-        new_title, n = apply_rules(ws.title, rules)
-        if not n or new_title == ws.title:
-            continue
-        used.discard(ws.title)
-        # シート名は31文字まで
-        base = new_title[:31] or "Sheet"
-        candidate, i = base, 2
-        while candidate in used:
-            suffix = f"_{i}"
-            candidate = base[:31 - len(suffix)] + suffix
-            i += 1
-        used.add(candidate)
-        ws.title = candidate
-        total += n
+        if ws.title in renamed_sheets:
+            ws.title = renamed_sheets[ws.title]
+    total += rename_count
 
     # 名前はマスクした後のもので知らせる（画面の警告にも客先名を出さない）
     hidden_places = _xlsx_hidden_places(wb)
@@ -7727,6 +7850,12 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
     total += _mask_drawingml_paragraphs(output_path, "xl/", rules)
 
+    # 名前を変えたシートを参照する所（グラフ・数式・名前の定義・入力規則・リンク先・ピボットの元データ）を
+    # 新しい名前に付け替える（107周目。書式パターンで変えた・同名を避けて連番を付けた・31文字で切った名前は、
+    # 全パートの掃除では付け替わらず、古い名前が残って参照も壊れていた）
+    _rename_xlsx_sheet_refs(output_path, renamed_sheets)
+    # 入力規則・条件付き書式の式の中の文字（"090-…,他" のような一覧）に書式パターンも当てる
+    total += _mask_xlsx_rule_formula_strings(output_path, rules)
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     _strip_local_paths(output_path)
     total += _mask_ooxml_vector_images(output_path, rules)
@@ -7756,6 +7885,7 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
             loc = f"{sheet_name}!{coord}" + ("(数式)" if is_formula else "")
             flagged.append({"location": loc, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
+    flagged += _audit_xlsx_formula_texts(source, regex_rules)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
     return flagged
 
