@@ -2681,6 +2681,148 @@ def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
     return total
 
 
+_PDF_CLIP_OP = re.compile(rb"(?:^|[\s\]\)>])W\*?(?=[\s\[\(<]|$)")
+
+
+def _pdf_page_images_plainly_visible(page, placements) -> bool:
+    """スキャンしたページのように、画像が用紙の内側に1枚ずつ置かれ、切り抜きも図形も注釈も無いなら
+    描いて調べるまでもなく全部見えている（多いページ数のスキャン PDF で描画を省くため。迷ったら False）。"""
+    try:
+        doc = page.parent
+        if page.first_annot is not None or page.get_cdrawings():
+            return False
+        for item in page.get_xobjects():  # フォームの中に切り抜きがあるかもしれない
+            return False
+        for xref in page.get_contents():
+            if _PDF_CLIP_OP.search(doc.xref_stream(xref) or b""):
+                return False
+        rect = page.rect
+        boxes = [p[2] for p in placements]
+        if any(not rect.contains(b) or abs(p[3].b) > 1e-6 or abs(p[3].c) > 1e-6 for b, p in zip(boxes, placements)):
+            return False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                if boxes[i].intersects(boxes[j]):
+                    return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _blank_hidden_pdf_image_parts(doc) -> int:
+    """画像のうち画面に見えていない部分（切り抜き・用紙の外・上に重ねた図形で隠れた所）の画素を消す。
+
+    隠れた部分は画面に出ないが、画像のデータには丸ごと残っていて取り出せる（Word でトリミングした
+    画像を PDF にしたもの、ロゴを白い四角で隠したもの等）。画像ごとに別の単色に置き換えた写しを描いて、
+    その色が見えている範囲を画像ごとに求め、範囲の外の画素を黒にする（見えている所は1画素も変えない）。
+    同じ画像を何か所に置いても、どこかで見えている所は残す。透明部分のある画像は扱わない。
+    """
+    import fitz
+    from PIL import Image, ImageChops
+    placements = []  # (ページ番号, xref, 置いた範囲, 変換行列, 幅, 高さ)
+    whole = set()  # 描かずに「全体が見えている」と分かった画像
+    for pno, page in enumerate(doc):
+        try:
+            # 先に画像を解かずに済む方法で調べ、スキャンのような単純なページは描かない
+            # （xrefs=True は画像ごとに中身を解いて比べるので遅い）
+            quick = page.get_image_info()
+            if quick and _pdf_page_images_plainly_visible(
+                    page, [(pno, 0, fitz.Rect(i["bbox"]), fitz.Matrix(i["transform"])) for i in quick]):
+                whole.update(img[0] for img in page.get_images(full=True))
+                continue
+            infos = page.get_image_info(xrefs=True) if quick else []
+        except Exception:  # noqa: BLE001
+            continue
+        for info in infos:
+            if info.get("xref") and not info.get("has-mask"):
+                placements.append((pno, info["xref"], fitz.Rect(info["bbox"]), fitz.Matrix(info["transform"]),
+                                   info["width"], info["height"]))
+    placements = [p for p in placements if p[1] not in whole]
+    if not placements:
+        return 0
+    tmp = fitz.open("pdf", doc.tobytes())
+    colors = {}
+    for k, xref in enumerate(sorted({p[1] for p in placements})):
+        col = (40 + (k * 37) % 180, 40 + (k * 91) % 180, 40 + (k * 151) % 180)
+        try:
+            img_mask = doc.xref_get_key(xref, "SMask")[0] != "null" or doc.xref_get_key(xref, "Mask")[0] != "null"
+            if img_mask:
+                continue
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 2, 2), False)
+            pix.set_rect(pix.irect, col)
+            tmp[next(p[0] for p in placements if p[1] == xref)].replace_image(xref, pixmap=pix)
+            colors[xref] = col
+        except Exception:  # noqa: BLE001
+            continue
+    zoom = 2.0
+    visible: dict[int, list] = {}
+    rendered = {}
+    for pno, xref, bbox, mat, w, h in placements:
+        if xref not in colors:
+            continue
+        if pno not in rendered:
+            pm = tmp[pno].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            rendered[pno] = Image.frombytes("RGB", (pm.width, pm.height), pm.samples)
+        im = rendered[pno]
+        box = (max(0, int(bbox.x0 * zoom)), max(0, int(bbox.y0 * zoom)),
+               min(im.width, int(bbox.x1 * zoom) + 1), min(im.height, int(bbox.y1 * zoom) + 1))
+        vis_px = None
+        if box[2] > box[0] and box[3] > box[1]:
+            region = im.crop(box)
+            diff = ImageChops.difference(region, Image.new("RGB", region.size, colors[xref])).convert("L")
+            got = diff.point(lambda v: 255 if v < 8 else 0).getbbox()
+            if got:
+                vr = fitz.Rect((box[0] + got[0]) / zoom, (box[1] + got[1]) / zoom,
+                               (box[0] + got[2]) / zoom, (box[1] + got[3]) / zoom)
+                # 用紙の上の範囲 → 画像の画素の範囲（変換行列の逆で単位正方形へ戻す）
+                try:
+                    unit = (vr * ~mat).normalize()
+                except Exception:  # noqa: BLE001
+                    unit = fitz.Rect(0, 0, 1, 1)
+                # 2倍の解像度で描いて求めるので、境目のずれは半ポイント以内（四捨五入で画素にそろえる）
+                vis_px = (max(0, round(unit.x0 * w)), max(0, round(unit.y0 * h)),
+                          min(w, round(unit.x1 * w)), min(h, round(unit.y1 * h)))
+        visible.setdefault(xref, [])
+        if vis_px:
+            visible[xref].append(vis_px)
+    tmp.close()
+
+    changed = 0
+    for xref, rects in visible.items():
+        w, h = next((p[4], p[5]) for p in placements if p[1] == xref)
+        if any(r[0] <= 1 and r[1] <= 1 and r[2] >= w - 1 and r[3] >= h - 1 for r in rects):
+            continue  # どこかで全体が見えている
+        try:
+            pix = fitz.Pixmap(doc, xref)
+            if pix.alpha or pix.n not in (1, 3, 4):
+                pix = fitz.Pixmap(fitz.csRGB, pix)
+            mode = {1: "L", 3: "RGB"}.get(pix.n)
+            if mode is None:
+                pix = fitz.Pixmap(fitz.csRGB, pix)
+                mode = "RGB"
+            orig = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+        except Exception:  # noqa: BLE001
+            continue
+        if orig.size != (w, h):
+            continue
+        out = Image.new(mode, orig.size, 0)
+        for r in rects:
+            if r[2] > r[0] and r[3] > r[1]:
+                out.paste(orig.crop(r), r[:2])
+        import io as _io
+        buf = _io.BytesIO()
+        out.save(buf, "PNG")
+        try:
+            doc[next(p[0] for p in placements if p[1] == xref)].replace_image(xref, stream=buf.getvalue())
+            changed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    if changed:
+        _warn(f"画像のうち画面に見えていない部分（切り抜き・用紙の外・上に重ねた図形で隠れた所。{changed}枚）を"
+              "画像のデータから消しました（画面に出なくても、画像を取り出すと見えるため。見た目は変わりません）")
+    return changed
+
+
 def mask_pdf(
     input_path: Path,
     output_path: Path,
@@ -2719,6 +2861,9 @@ def mask_pdf(
                 # 囲んだ文字が残っていた）。テキスト一覧の行（pdfW なし）は元から回転前の座標
                 rect = (rect * doc[pg].derotation_matrix).normalize()
             region_map.setdefault(pg, []).append(rect)
+
+    # 画像のうち見えていない部分（切り抜き・用紙の外・重ねた図形の下）を画像のデータから消す
+    _blank_hidden_pdf_image_parts(doc)
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)
     scan_no_text, scan_ocr = [], []
