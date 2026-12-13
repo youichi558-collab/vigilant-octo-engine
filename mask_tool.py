@@ -418,6 +418,54 @@ def _blacken_ooxml_thumbnail(path: Path) -> int:
     return len(targets)
 
 
+# ---- プリンターの設定（printerSettings*.bin） ----
+# 印刷の設定（DEVMODE）がバイナリのまま保存され、プリンター名（\\サーバー\部署・人の名前のプリンター 等）が
+# UTF-16 で入る。中身はマスクできず要らないものなので、部品ごと取り除く（印刷の設定が既定に戻るだけ）。
+# Excel は保存し直すときに openpyxl が落とす。
+
+def _drop_ooxml_printer_settings(path: Path) -> int:
+    import posixpath
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            parts = {i.filename: z.read(i.filename) for i in infos}
+    except (zipfile.BadZipFile, OSError):
+        return 0
+    targets = {n for n in parts if "/printersettings/" in n.lower() or n.lower().startswith("printersettings/")}
+    if not targets:
+        return 0
+    for name in targets:
+        del parts[name]
+    for rels_name in [n for n in parts if n.endswith(".rels")]:
+        d, base = posixpath.split(rels_name)
+        owner_dir = posixpath.dirname(d)  # .../_rels/xxx.rels → ...
+        rels = parts[rels_name].decode("utf-8")
+
+        def keep(m, owner_dir=owner_dir):
+            tgt = re.search(r'Target="([^"]*)"', m.group(0))
+            if not tgt or 'TargetMode="External"' in m.group(0):
+                return m.group(0)
+            t = tgt.group(1)
+            full = t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(owner_dir, t))
+            return "" if full in targets else m.group(0)
+
+        new = re.sub(r"<Relationship\b[^>]*/>", keep, rels)
+        if new != rels:
+            parts[rels_name] = new.encode("utf-8")
+    ct = parts.get("[Content_Types].xml")
+    if ct:
+        text = ct.decode("utf-8")
+        for name in targets:
+            text = re.sub(r'<Override\b[^>]*PartName="/%s"[^>]*/>' % re.escape(name), "", text)
+        parts["[Content_Types].xml"] = text.encode("utf-8")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info in infos:
+            if info.filename in parts:
+                z.writestr(info, parts[info.filename])
+    return len(targets)
+
+
 # ---- OOXML 全パートの最終掃除 ----
 # 個別の処理（本文・表・コメント・図形・プロパティ等）は場所ごとに書いているため、
 # 想定していない場所（リンク先、フィールドコード、名前の定義、入力規則、グラフの
@@ -3540,6 +3588,7 @@ def mask_docx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
+    _drop_ooxml_printer_settings(output_path)
 
     # 最後に全パートを掃除する（個別処理が知らない場所に残った値を消す）
     # グラフ・SmartArt・図形の DrawingML の段落（書式の切れ目で分かれた値）
@@ -4716,6 +4765,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
 
     # ファイル一覧のプレビュー画像（1ページ目を描いたもの）
     _blacken_ooxml_thumbnail(output_path)
+    _drop_ooxml_printer_settings(output_path)
 
     # グラフの見出し・図形の文字（DrawingML の段落。書式の切れ目で分かれた値）
     total += _mask_drawingml_paragraphs(output_path, "xl/", rules)
@@ -5006,6 +5056,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += _mask_ooxml_links_and_fields(output_path, rules)
     total += _mask_ooxml_properties(output_path, rules)
     _blacken_ooxml_thumbnail(output_path)
+    _drop_ooxml_printer_settings(output_path)
     _strip_local_paths(output_path)
     _strip_ooxml_image_metadata(output_path)
     total += _sweep_ooxml_literals(output_path, rules)
