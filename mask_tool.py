@@ -1490,6 +1490,10 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
         hits = _collect_hits(text, literals, gen_pats, regex_rules)
         by_page.setdefault(page_no, []).extend(f"{kind}/{h}" for h in hits)
     meta_hits += by_page.pop(0, [])
+    # データの入れ物（ストリーム）。どの文字コードか分からず読み違えた文字に誤一致しうるので、
+    # 入力した値・選んだ候補（リテラル）だけで調べる
+    for xref, text in _iter_pdf_data_stream_texts(doc):
+        meta_hits += [f"PDF内部のデータ(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
     for entry in flagged:
         entry["hits"] = sorted(set(entry["hits"] + by_page.pop(entry["page"], [])))
     for page_no, hits in by_page.items():
@@ -1859,6 +1863,96 @@ def _iter_pdf_hidden_texts(doc):
         yield 0, "添付ファイル", name
     for key, text in _pdf_object_texts(doc):
         yield 0, f"PDF内部({key})", text
+
+
+_PDF_FONT_SUBTYPES = {"/Type1C", "/CIDFontType0C", "/OpenType"}
+_PDF_DATA_STREAM_MAX = 50 * 1024 * 1024
+
+
+def _iter_pdf_data_stream_texts(doc):
+    """ページの描画・画像・フォント以外のストリーム（データの入れ物）の中身を
+    (xref, 文字) で列挙する（マスク後検査用）。
+
+    アプリの非公開データ・ページや画像ごとのXMP・XFAフォーム・未知の拡張などは、文字列ではなく
+    ストリームに入るので、全オブジェクトの文字列の検査ではかからない。どの文字コードで
+    書かれているか分からないので、UTF-8・UTF-16・Shift_JIS のそれぞれで読む。
+    文書全体のXMPは別に読むので除く。
+    """
+    skip = set()
+    for page in doc:
+        try:
+            skip.update(page.get_contents())
+        except Exception:  # noqa: BLE001
+            pass
+    kind, val = doc.xref_get_key(doc.pdf_catalog(), "Metadata")
+    if kind == "xref":
+        skip.add(int(val.split()[0]))
+    for xref in range(1, doc.xref_length()):
+        if xref in skip:
+            continue
+        try:
+            if not doc.xref_is_stream(xref):
+                continue
+            subtype = doc.xref_get_key(xref, "Subtype")[1]
+            if subtype in ("/Image", "/Form") or subtype in _PDF_FONT_SUBTYPES:
+                continue
+            if any(doc.xref_get_key(xref, k)[0] != "null" for k in ("Length1", "Length2", "Length3")):
+                continue
+            data = doc.xref_stream(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if not data or len(data) > _PDF_DATA_STREAM_MAX:
+            continue
+        for enc in ("utf-8", "utf-16-be", "utf-16-le", "cp932"):
+            text = data.decode(enc, "ignore")
+            if text.strip():
+                yield xref, text
+
+
+def _remove_pdf_private_data(doc) -> int:
+    """ページの描画に使われない「データの入れ物」を取り除く。
+
+    - ページの縮小画像（/Thumb）: マスク前のページの絵がそのまま写っている
+    - アプリの非公開データ（/PieceInfo。Illustrator の AIPrivateData 等）: 編集用に元の図を丸ごと持つ
+    - ページ・画像等ごとのXMP（/Metadata。文書全体のXMPは別に扱う）
+    - XFAフォーム（/AcroForm/XFA）: フォームの中身をXMLで持つ
+    どれもストリームなので文字列の掃除にかからず、中を確実にマスクできないため、値に関係なく取り除く
+    """
+    cat = doc.pdf_catalog()
+    counts = {"thumb": 0, "piece": 0, "meta": 0, "xfa": 0}
+    for xref in range(1, doc.xref_length()):
+        try:
+            keys = doc.xref_get_keys(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if "Thumb" in keys:
+            doc.xref_set_key(xref, "Thumb", "null")
+            counts["thumb"] += 1
+        if "PieceInfo" in keys:
+            doc.xref_set_key(xref, "PieceInfo", "null")
+            counts["piece"] += 1
+        if "Metadata" in keys and xref != cat:
+            doc.xref_set_key(xref, "Metadata", "null")
+            counts["meta"] += 1
+        if "XFA" in keys:
+            doc.xref_set_key(xref, "XFA", "null")
+            counts["xfa"] += 1
+    if doc.xref_get_key(cat, "AcroForm/XFA")[0] != "null":  # 辞書がカタログの中に直接書かれている場合
+        doc.xref_set_key(cat, "AcroForm/XFA", "null")
+        counts["xfa"] += 1
+    if counts["thumb"]:
+        _warn(f"ページの縮小画像（{counts['thumb']}ページ分）を取り除きました"
+              "（マスク前のページの絵がそのまま写っているため。ビューアが作り直すので見た目は変わりません）")
+    if counts["piece"]:
+        _warn(f"アプリの非公開データ（Illustrator 等が編集用に持つ元の図。{counts['piece']}件）を取り除きました"
+              "（中を検査・マスクしきれないため。そのアプリで開くと、元の編集状態ではなくPDFとして開きます）")
+    if counts["meta"]:
+        _warn(f"ページ・画像ごとの埋め込み情報（XMP。{counts['meta']}件）を取り除きました"
+              "（作成者・元のファイル名などが入るため。見た目は変わりません）")
+    if counts["xfa"]:
+        _warn("XFAフォーム（フォームの中身をXMLで持つもの）を取り除きました"
+              "（中を検査・マスクしきれないため。通常のフォームとして表示されます）")
+    return sum(counts.values())
 
 
 _PDF_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
@@ -2379,6 +2473,8 @@ def mask_pdf(
     # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
     _remove_pdf_javascript(doc)
     total += _sweep_pdf_strings(doc, hidden_rules)
+    # 縮小画像・非公開データ・個別のXMP・XFA（ストリームなので上の掃除にかからない）
+    _remove_pdf_private_data(doc)
 
     if outside_pages:
         _warn("ページの表示範囲の外（切り抜いた範囲の外・用紙の外）に置かれていた文字を取り除きました"

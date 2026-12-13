@@ -135,6 +135,24 @@ def pdf_leaks(path: Path, secrets: list[str]) -> dict[str, list[str]]:
                 for s in ascii_secrets:
                     if s in raw:
                         found.setdefault(f"xref{xref}", []).append(s)
+        # 全ストリーム（圧縮を戻した中身）を UTF-8・UTF-16・Shift_JIS のバイト列で探す。
+        # 非公開データ（PieceInfo）・ページや画像ごとのXMP・XFAフォーム等は文字列ではなく
+        # ストリームに入るので、上の文字列の検査ではかからない
+        forms = [(s, f) for s in secrets for f in _byte_forms(s)]
+        for xref in range(1, doc.xref_length()):
+            try:
+                data = doc.xref_stream(xref) if doc.xref_is_stream(xref) else None
+            except Exception:
+                data = None
+            if data:
+                for s, f in forms:
+                    if f in data:
+                        found.setdefault(f"xref{xref}/stream", []).append(s)
+        # ファイルの生のバイト列（参照されなくなった古い版・壊れた部分など、読み込みでは見えない所）
+        raw_file = Path(path).read_bytes()
+        for s, f in forms:
+            if f in raw_file:
+                found.setdefault("file_bytes", []).append(s)
         # ページの表示範囲の外（切り抜き範囲 CropBox の外・用紙 MediaBox の外）に置かれた文字。
         # ビューアには出ず、ページの文字の取り出しにもかからないが、ファイルには残っていて取り出せる。
         # 用紙を最大の大きさに広げてから読む
