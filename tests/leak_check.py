@@ -100,6 +100,12 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
     found = {}
     source = io.BytesIO(path) if isinstance(path, bytes) else path
     with zipfile.ZipFile(source) as z:
+        # ZIP そのものの注釈（全体・部品ごと）と付加情報（extra）にも文字を入れられる
+        zip_meta = z.comment.decode("utf-8", "ignore") + "\n" + "\n".join(
+            i.comment.decode("utf-8", "ignore") + "\n" + i.extra.decode("utf-8", "ignore") for i in z.infolist())
+        hits = find_in_text(zip_meta, secrets)
+        if hits:
+            found[f"{_prefix}(ZIPの注釈・付加情報)"] = hits
         for name in z.namelist():
             # 部品の名前（ZIP内のファイル名）にも値が入りうる
             hits = find_in_text(name, secrets)

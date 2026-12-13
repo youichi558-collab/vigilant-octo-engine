@@ -7942,6 +7942,36 @@ def _clear_pdf_creator_fields(path: Path):
     tmp.replace(path)
 
 
+def _normalize_zip_bytes(data: bytes) -> bytes:
+    """ZIP を、部品の中身だけで作り直す。ZIP そのものの注釈（全体・部品ごと）と付加情報（extra）には
+    文字を自由に入れられ、元の ZIP の情報を引き継いで書き直すと残っていた（99周目）。
+    部品の日時も揃える（編集した日時が分かるため）。中の ZIP（埋め込んだ Office 文書）も同じく作り直す"""
+    import io
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            items = [(i.filename, z.read(i.filename)) for i in z.infolist()]
+    except (zipfile.BadZipFile, OSError, RuntimeError):
+        return data
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, body in items:
+            if body[:4] == b"PK\x03\x04":
+                body = _normalize_zip_bytes(body)
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o600 << 16
+            z.writestr(info, body)
+    return buf.getvalue()
+
+
+def _normalize_ooxml_zip(path: Path) -> None:
+    data = path.read_bytes()
+    new = _normalize_zip_bytes(data)
+    if new != data:
+        path.write_bytes(new)
+
+
 def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None) -> list[str]:
     """1ファイルをマスクする。戻り値は処理中の警告（マスクできなかった箇所等）。
     非対応形式は UnsupportedFormatError（コピーもしない）。"""
@@ -7988,6 +8018,8 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
     else:
         count = mask_text_file(input_path, output_path, rules)
         print(f"  [TEXT]  {count:4d}箇所 ラベル置換 → {output_path.name}")
+    if suffix in (".docx", ".xlsx", ".pptx"):
+        _normalize_ooxml_zip(output_path)  # ZIP そのものの注釈・付加情報を残さない
     return collected_warnings()
 
 
