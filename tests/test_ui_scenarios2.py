@@ -486,3 +486,32 @@ def test_candidates_readable_in_narrow_window(page, width):
         "els => els.filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.value)")
     assert not cut, f"候補の文字列が切れている: {cut}"
     assert page.evaluate("document.documentElement.scrollWidth") <= width, "横にはみ出している"
+
+
+# ---------- 12周目 ----------
+
+@pytest.mark.parametrize("encoding", ["utf-16", "euc_jp"])
+def test_text_in_other_encoding_via_screen(page, tmp_path, encoding):
+    """メモ帳の「Unicode」(UTF-16)・EUC-JP で保存したメモでも、候補に出て値が消える"""
+    src = tmp_path / f"memo_{encoding}.txt"
+    src.write_bytes(f"宛先: {CUSTOMER} 御中\r\n電話 0299-12-3456\r\n".encode(encoding))
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    assert "0299-12-3456" in page.eval_on_selector_all(
+        "#autoScanList .candidate-val-input", "a => a.map(x => x.value)")
+    _value_field(page, "customer_full").fill(CUSTOMER)
+    out = _run(page, tmp_path)
+    text = out.read_bytes().decode("utf-8")
+    assert CUSTOMER not in text and "0299-12-3456" not in text and "御中" in text
+
+
+def test_unreadable_text_shows_error(page, tmp_path):
+    """文字コードを判定できないテキストは、ダウンロードを出さずに理由を出す"""
+    src = tmp_path / "broken.txt"
+    src.write_bytes(bytes(range(0x80, 0x100)) * 4)
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    page.click("#btnProcess")
+    page.wait_for_function("() => getComputedStyle(document.getElementById('errorBox')).display !== 'none'")
+    assert "文字コード" in page.text_content("#errorBox") or "読めない" in page.text_content("#errorBox")
+    assert not page.locator("#downloadLink").is_visible()

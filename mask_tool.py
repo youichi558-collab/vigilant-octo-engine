@@ -179,11 +179,69 @@ def load_rules(config_path: str) -> list[MaskRule]:
     return value_rules + pattern_rules
 
 
+_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def _guess_utf16(raw: bytes) -> str | None:
+    """BOMの無い UTF-16。日本語でも改行・空白・英数字の片側が 0x00 になることを手がかりにする"""
+    if len(raw) < 4 or len(raw) % 2:
+        return None
+    even, odd = raw[0::2].count(0), raw[1::2].count(0)
+    half = len(raw) // 2
+    if odd > half * 0.2 and even < half * 0.02:
+        return "utf-16-le"
+    if even > half * 0.2 and odd < half * 0.02:
+        return "utf-16-be"
+    return None
+
+
 def _decode_text_bytes(raw: bytes) -> str:
+    """テキストファイルの文字コードを判定して読む。
+
+    Shift_JIS として決め打ちで読むと、UTF-16（メモ帳の「Unicode」保存）・EUC-JP・
+    ISO-2022-JP（JIS）の文字が化けて値が一つも見つからず、元の文字の一部が残った
+    文字化けの出力が「完了」になっていた。どの文字コードでも読めないものは止める。
+    """
+    for bom, enc in _BOMS:
+        if raw.startswith(bom):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                break
+    enc16 = _guess_utf16(raw)
+    if enc16:
+        try:
+            return raw.decode(enc16)
+        except UnicodeDecodeError:
+            pass
+    if b"\x00" in raw:
+        raise UnsupportedFormatError("テキストとして読めないファイルです（文字コードを判定できません）。"
+                                     "UTF-8 か Shift_JIS で保存し直してください")
+    # JIS は英数記号だけで書かれ UTF-8 としても読めてしまうので、切り替えの記号があれば先に試す
+    if b"\x1b$" in raw:
+        try:
+            return raw.decode("iso2022_jp")
+        except UnicodeDecodeError:
+            pass
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode("cp932", errors="replace")
+        pass
+    decoded = {}
+    for enc in ("cp932", "euc_jp"):
+        try:
+            decoded[enc] = raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    if not decoded:
+        raise UnsupportedFormatError("テキストとして読めないファイルです（UTF-8・UTF-16・Shift_JIS・EUC-JP・JIS の"
+                                     "どれでもありません）。UTF-8 か Shift_JIS で保存し直してください")
+    # 両方で読めるときは、読み違えたときに出やすい半角カナ・外字の少ない方を選ぶ
+    # （EUC-JP を Shift_JIS として読むと、かなが半角カナの羅列になる）
+    def oddness(t: str) -> int:
+        return sum(1 for ch in t if "\uff61" <= ch <= "\uff9f" or "\ue000" <= ch <= "\uf8ff")
+    return min(decoded.items(), key=lambda kv: (oddness(kv[1]), kv[0] != "cp932"))[1]
 
 
 # ---------- 文書プロパティ（DOCX/XLSX 共通） ----------

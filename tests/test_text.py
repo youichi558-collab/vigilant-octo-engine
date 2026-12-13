@@ -114,3 +114,58 @@ def test_separator_inside_number_does_not_split_off_digits():
     from app import collect_entered_values
     values = [v for v, _ in collect_entered_values({"val_0": "PO-1,234"}, [{"label": "x"}])]
     assert "234" not in values and "PO-1,234" in values
+
+
+# ---------- 12周目: 文字コード ----------
+# Windowsのメモ帳で「Unicode」を選ぶと UTF-16、古いUNIX系・メールの書き出しは EUC-JP / ISO-2022-JP。
+# Shift_JIS として読み違えると値が見つからず、文字化けした出力に元の文字の一部が残ったまま
+# 「完了」になっていた。読めない文字コードは黙って通さず止める。
+
+ENCODINGS = ["utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32",
+             "cp932", "euc_jp", "iso2022_jp"]
+MEMO = ("打合せメモ\r\n宛先: {company} 御中\r\n担当: {person} 様\r\n"
+        "設備番号 {equip}・電話 {phone}\r\nカタカナ ケミカル アイウエオ ガギグゲゴ\r\n")
+
+
+def _all_forms_left(raw: bytes, secrets) -> list[str]:
+    """出力のバイト列を、ありうる文字コードすべてで読んで値を探す（ツールの読み方に頼らない）"""
+    left = set()
+    for enc in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "cp932", "euc_jp", "iso2022_jp"):
+        for off in (0, 1, 2, 3):
+            text = raw[off:].decode(enc, errors="ignore")
+            left.update(find_in_text(text, secrets))
+    return sorted(left)
+
+
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_text_encodings_are_read_correctly(tmp_path, rules, secrets, encoding):
+    from conftest import COMPANY, EQUIP, PERSON, PHONE
+    content = MEMO.format(company=COMPANY, person=PERSON, equip=EQUIP, phone=PHONE)
+    src = tmp_path / "in.txt"
+    src.write_bytes(content.encode(encoding))
+    assert _all_forms_left(src.read_bytes(), secrets), "前提: 入力には値が入っている"
+    dst = tmp_path / "out.txt"
+    n = mask_text_file(src, dst, rules)
+    assert n == len(secrets), f"{encoding}: 置換 {n} 件"
+    assert _all_forms_left(dst.read_bytes(), secrets) == []
+    out = dst.read_bytes().decode("utf-8")
+    assert "カタカナ ケミカル アイウエオ ガギグゲゴ" in out, "文字化けしている"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "euc_jp", "iso2022_jp"])
+def test_text_candidates_and_audit_other_encodings(encoding):
+    from mask_tool import audit_file, scan_file_candidates
+    from conftest import COMPANY, EQUIP, PERSON, PHONE
+    raw = MEMO.format(company=COMPANY, person=PERSON, equip=EQUIP, phone=PHONE).encode(encoding)
+    assert any(c["value"] == PHONE for c in scan_file_candidates("m.txt", raw)), "候補に出ない"
+    assert audit_file("m.txt", raw, literal_texts=[COMPANY]), "マスク後検査が残存を見逃す"
+
+
+def test_unreadable_text_is_refused(tmp_path, rules):
+    """どの文字コードでも読めないテキストは、文字化けしたまま出力せず止める"""
+    from mask_tool import UnsupportedFormatError, process_file
+    src = tmp_path / "in.txt"
+    src.write_bytes(bytes(range(0x80, 0x100)) * 4)
+    with pytest.raises(UnsupportedFormatError):
+        process_file(src, tmp_path / "out.txt", rules)
+    assert not (tmp_path / "out.txt").exists()
