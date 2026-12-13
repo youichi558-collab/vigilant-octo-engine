@@ -99,3 +99,22 @@ def test_screen_flow_removes_authors(tmp_path):
     assert ooxml_leaks(r.data, NAMES) == {}
     audit = json.loads(base64.b64decode(r.headers["X-Mask-Audit"]).decode())
     assert audit == []
+
+
+def test_embedded_workbook_author(tmp_path, secrets, rules):
+    """Word に埋め込んだ Excel の作成者名も消える（埋め込みは別の経路で処理される）"""
+    from builders import make_docx
+    from test_embeddings import WORD_OBJECT, add_object, make_emf
+    inner = Workbook()
+    inner.active["A1"] = "表"
+    inner.properties.creator = NAMES[0]
+    inner.properties.lastModifiedBy = NAMES[1]
+    buf = io.BytesIO()
+    inner.save(buf)
+    src = make_docx(tmp_path / "in.docx", dict(zip(("company", "person", "phone", "equip"), secrets)))
+    add_object(src, "word/document.xml", "word/embeddings/Microsoft_Excel_Worksheet.xlsx", buf.getvalue(),
+               "word/media/image90.emf", make_emf("表"), insert=("<w:body>", WORD_OBJECT))
+    assert ooxml_leaks(src, NAMES)
+    out = tmp_path / "out.docx"
+    process_file(src, out, rules)
+    assert ooxml_leaks(out, NAMES) == {}

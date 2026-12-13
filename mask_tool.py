@@ -3129,6 +3129,10 @@ def _mask_embedded(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes
         src.write_bytes(data)
         try:
             func = {".xlsx": mask_xlsx, ".docx": mask_docx, ".pptx": mask_pptx}[kind]
+            authors = _collect_author_names(src)  # 埋め込みにも作成者名が入る（process_file を通らない）
+            if authors:
+                rules = list(rules) + _literal_rules(authors, "《作成者》")
+                _warn(f"埋め込み文書（{name.rsplit('/', 1)[-1]}）の作成者名（{len(authors)}件）を《作成者》に置き換えました")
             n = func(src, dst, rules)
             return dst.read_bytes(), n
         except Exception as e:
