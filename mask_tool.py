@@ -2444,6 +2444,45 @@ def _is_pivot_part(name: str) -> bool:
     return name.startswith(_PIVOT_PARTS) and name.endswith(".xml")
 
 
+def _is_chart_part(name: str) -> bool:
+    """グラフの部品（110周目: 値の写しに書式パターンの値が残っていた）"""
+    return "/charts/" in name and name.endswith(".xml") and "/_rels/" not in name
+
+
+def _iter_chart_cache_values(root):
+    for el in root.iter():
+        if isinstance(el.tag, str) and _local_name(el.tag) in ("v", "pt") and el.text and el.text.strip():
+            yield el
+
+
+def _audit_chart_caches(source, regex_rules) -> list[dict]:
+    """（検査用）グラフの値の写しに、書式パターンが残っていないか（値そのものは全パートの検査で見る）"""
+    import zipfile
+    from lxml import etree
+    if not regex_rules:
+        return []
+    if hasattr(source, "seek"):
+        source.seek(0)
+    found = []
+    try:
+        with zipfile.ZipFile(source) as z:
+            for name in z.namelist():
+                if not _is_chart_part(name):
+                    continue
+                try:
+                    root = etree.fromstring(z.read(name))
+                except etree.XMLSyntaxError:
+                    continue
+                hits = set()
+                for el in _iter_chart_cache_values(root):
+                    hits.update(_collect_hits(el.text, [], [], regex_rules))
+                if hits:
+                    found.append({"location": f"グラフの値の写し({name.split('/')[-1]})", "hits": sorted(hits)})
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return found
+
+
 def _iter_human_text_attrs(root, pivot: bool = False):
     for el in root.iter():
         if not isinstance(el.tag, str):
@@ -2512,7 +2551,8 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
         is_word = name.startswith("word/") and name.endswith(".xml")
         is_ppt = name.startswith("ppt/") and name.endswith(".xml")
         has_attrs = name.endswith(".xml") and (_HUMAN_ATTR_HINT.search(data) is not None or _is_pivot_part(name))
-        if not (is_rels or is_word or is_ppt or has_attrs):
+        is_chart = _is_chart_part(name)
+        if not (is_rels or is_word or is_ppt or has_attrs or is_chart):
             new_items.append((info, data))
             continue
         try:
@@ -2549,6 +2589,12 @@ def _mask_ooxml_links_and_fields(path: Path, rules: list[MaskRule]) -> int:
                     if k:
                         el.text = new
                         n += k
+        if is_chart:  # グラフが持つ値の写し（項目名・系列名の c:v、新しいグラフの cx:pt）
+            for el in _iter_chart_cache_values(root):
+                new, k = apply_rules(el.text, rules)
+                if k:
+                    el.text = new
+                    n += k
         if has_attrs:
             for el, key, val in _iter_human_text_attrs(root, _is_pivot_part(name)):
                 new, k = apply_rules(val, rules)
@@ -3812,6 +3858,7 @@ def audit_docx(source, literal_texts: list[str] | None = None,
             flagged.append({"location": where, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
+    flagged += _audit_chart_caches(source, regex_rules)
     return flagged
 
 
@@ -7913,6 +7960,7 @@ def audit_xlsx(source, literal_texts: list[str] | None = None,
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
     flagged += _audit_xlsx_formula_texts(source, regex_rules)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
+    flagged += _audit_chart_caches(source, regex_rules)
     return flagged
 
 
@@ -8383,6 +8431,7 @@ def audit_pptx(source, literal_texts: list[str] | None = None,
             flagged.append({"location": where, "hits": sorted(set(hits))})
     flagged += _audit_ooxml_parts(source, literals, gen_pats)
     flagged += _audit_ooxml_human_attrs(source, regex_rules)
+    flagged += _audit_chart_caches(source, regex_rules)
     return flagged
 
 
