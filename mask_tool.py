@@ -3078,6 +3078,27 @@ def _open_pdf_all_layers(source):
     return fitz.open(stream=data, filetype="pdf"), value
 
 
+def _warn_pdf_hidden_layers(input_path, all_layers_doc) -> None:
+    """非表示のレイヤー（普通に開くと出ない層）に文字があることを知らせる（104周目。利用者の決定:
+    見えない文字は知らせるだけ）。中の文字もマスクの対象だが、見て確かめられない"""
+    import fitz
+    pages, chars = [], 0
+    try:
+        with (fitz.open(stream=input_path, filetype="pdf") if isinstance(input_path, (bytes, bytearray))
+              else fitz.open(str(input_path))) as shown:
+            for i, page in enumerate(all_layers_doc):
+                n = len("".join(page.get_text().split())) - len("".join(shown[i].get_text().split()))
+                if n > 0:
+                    pages.append(i + 1)
+                    chars += n
+    except Exception:  # noqa: BLE001
+        return
+    if pages:
+        _warn(f"普通に開くと表示されないレイヤー（層）に文字があります（{chars}文字）。層を表示に切り替えれば読めます。"
+              "中の文字もマスクの対象ですが、見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で"
+              f"確かめてください（ページ {_page_list(pages)}）")
+
+
 def _restore_pdf_layers(doc, original):
     if original:
         doc.xref_set_key(doc.pdf_catalog(), "OCProperties", original)
@@ -5417,6 +5438,8 @@ def mask_pdf(
     large_paths_pages = []
     # 非表示レイヤーの文字も検索・黒塗りに掛ける。保存前に元のレイヤー定義へ戻す
     doc, hidden_layers = _open_pdf_all_layers(input_path)
+    if hidden_layers:
+        _warn_pdf_hidden_layers(input_path, doc)
     total_pages = len(doc)
     total = 0
     xref_set = set(image_xrefs or [])
