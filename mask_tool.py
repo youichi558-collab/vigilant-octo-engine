@@ -3577,6 +3577,11 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     # 入力した値・選んだ候補（リテラル）だけで調べる
     for xref, text in _iter_pdf_data_stream_texts(doc):
         meta_hits += [f"PDF内部のデータ(xref {xref})/{h}" for h in _collect_hits(text, literals, [], None)]
+    for page in doc:  # 音声・動画・3Dモデル（中身をマスクできない。マスクでは取り除く）
+        for annot_xref in _pdf_annot_xrefs(doc, page):
+            sub = doc.xref_get_key(annot_xref, "Subtype")[1].lstrip("/")
+            if sub in _PDF_MEDIA_ANNOTS:
+                meta_hits.append(f"{_PDF_MEDIA_ANNOTS[sub]}(ページ {page.number + 1}・xref {annot_xref})/中身を検査できません")
     # 描画データの注釈行（% から行末まで。画面に出ない）
     comment_xrefs = set()
     for page in doc:
@@ -4098,6 +4103,10 @@ def _iter_pdf_data_stream_texts(doc):
             continue
         for enc in ("utf-8", "utf-16-be", "utf-16-le", "cp932"):
             text = data.decode(enc, "ignore")
+            if text.strip():
+                yield xref, text
+        for enc in ("utf-16-be", "utf-16-le"):  # 奇数番目のバイトから始まる UTF-16（音声のタグ等）
+            text = data[1:].decode(enc, "ignore")
             if text.strip():
                 yield xref, text
 
@@ -4952,6 +4961,57 @@ def _remove_pdf_attachments(doc) -> int:
     return removed
 
 
+_PDF_MEDIA_ANNOTS = {"Sound": "音声", "Movie": "動画", "Screen": "動画・音声", "RichMedia": "動画・音声・Flash",
+                     "3D": "3Dモデル"}
+
+
+def _pdf_annot_xrefs(doc, page) -> list[int]:
+    import re as _re
+    kind, val = doc.xref_get_key(page.xref, "Annots")
+    if kind == "xref":
+        val = doc.xref_object(int(val.split()[0]), compressed=True)
+    elif kind != "array":
+        return []
+    return [int(r) for r in _re.findall(r"(\d+) 0 R", val)]
+
+
+def _remove_pdf_media(doc) -> int:
+    """音声・動画・3Dモデルの注釈を取り除く（103周目）。中身（話し声・映像・3Dの部品名）はマスクできず、
+    曲名等のタグや3Dの部品名に値が文字のまま残っていた。添付ファイルと同じく取り除き、欠落を知らせる"""
+    import re as _re
+    removed: dict[str, int] = {}
+    for page in doc:
+        arr = doc.xref_get_key(page.xref, "Annots")
+        if arr[0] == "xref":
+            arr_xref = int(arr[1].split()[0])
+            arr = ("array", doc.xref_object(arr_xref, compressed=True))
+        else:
+            arr_xref = 0
+        if arr[0] != "array":
+            continue
+        refs = _re.findall(r"(\d+) 0 R", arr[1])
+        keep = []
+        for r in refs:
+            sub = doc.xref_get_key(int(r), "Subtype")[1].lstrip("/")
+            if sub in _PDF_MEDIA_ANNOTS:
+                kind = _PDF_MEDIA_ANNOTS[sub]
+                removed[kind] = removed.get(kind, 0) + 1
+                doc.update_object(int(r), "null")
+            else:
+                keep.append(f"{r} 0 R")
+        if len(keep) != len(refs):
+            new = "[" + " ".join(keep) + "]"
+            if arr_xref:
+                doc.update_object(arr_xref, new)
+            else:
+                doc.xref_set_key(page.xref, "Annots", new)
+    if removed:
+        kinds = "・".join(f"{k} {n}件" for k, n in removed.items())
+        _warn(f"音声・動画・3Dモデル（{kinds}）を取り除きました（中身をマスクできず、曲名・部品名等に値が文字のまま"
+              "残るため）。マスクではなく欠落です。必要なら元のファイルで内容を確認してください")
+    return sum(removed.values())
+
+
 def _mask_pdf_hidden_texts(doc, rules: list[MaskRule]) -> int:
     """XMP・しおりの文字列にルールを適用する（注釈は _mask_pdf_annots）"""
     import fitz
@@ -5501,6 +5561,7 @@ def mask_pdf(
 
     # 添付ファイル（マスクできないので取り除く）
     total += _remove_pdf_attachments(doc)
+    total += _remove_pdf_media(doc)
 
     # JavaScript を取り除き、全オブジェクトの文字列を洗う（レイヤー名・ページ番号の表示名・
     # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
