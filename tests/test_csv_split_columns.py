@@ -35,3 +35,16 @@ def test_csv_unrelated_columns_untouched(tmp_path):
     src.write_text(body, encoding="utf-8")
     process_file(src, out, RULES)
     assert out.read_text(encoding="utf-8") == body
+
+
+# Markdown の表（| 鈴木 | 一郎 |）も同じ（64周目）
+def test_markdown_table_columns(tmp_path):
+    src, out = tmp_path / "in.md", tmp_path / "out.md"
+    src.write_text("| No | 姓 | 名 |\n|---|---|---|\n| 1 | 鈴木 | 一郎 |\n| 2 | 佐藤 | 花子 |\n", encoding="utf-8")
+    assert audit_file(src.name, src.read_bytes(), [NAME])
+    process_file(src, out, RULES)
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert [ln.count("|") for ln in lines] == [4, 4, 4, 4], lines  # 列がずれない
+    assert "鈴木" not in lines[2] and "一郎" not in lines[2] and "《氏名》" in lines[2], lines
+    assert lines[3] == "| 2 | 佐藤 | 花子 |"
+    assert audit_file(out.name, out.read_bytes(), [NAME]) == []

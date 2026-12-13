@@ -1779,16 +1779,19 @@ def _mask_encoded_words(text: str, rules: list[MaskRule]) -> tuple[str, int]:
 # CSV の列の区切り（, と、前後の空白・囲みの "）。値が列をまたぐ（姓,名）ときに、文字の間に入る
 _CSV_SEP = r'[ \t]*"?[ \t]*,[ \t]*"?[ \t]*'
 _CSV_SEP_RE = re.compile(_CSV_SEP)
+# Markdown の表の列の区切り（| 鈴木 | 一郎 |）
+_MD_CELL_SEP = r"[ \t]*(?<!\\)\|[ \t]*"
+_COL_SEPS = {".csv": _CSV_SEP, ".md": _MD_CELL_SEP}
 
 
-def _csv_split_rules(rules: list[MaskRule]) -> list[MaskRule]:
-    """値そのもののルールを、文字の間に列の区切りが入っても一致する形にする（CSV 用）"""
+def _csv_split_rules(rules: list[MaskRule], sep: str = _CSV_SEP) -> list[MaskRule]:
+    """値そのもののルールを、文字の間に列の区切りが入っても一致する形にする（CSV・Markdown の表）"""
     joiner = f"{_VS_OPT}{_SPACE_CLASS}*"
     out = []
     for r in rules:
         if not r.literal or joiner not in r.pattern.pattern:
             continue
-        pat = r.pattern.pattern.replace(joiner, f"{_VS_OPT}(?:{_CSV_SEP}|{_SPACE_CLASS}*)")
+        pat = r.pattern.pattern.replace(joiner, f"{_VS_OPT}(?:{sep}|{_SPACE_CLASS}*)")
         try:
             out.append(MaskRule(pattern=re.compile(pat), label=r.label, literal=True))
         except re.error:
@@ -1796,18 +1799,19 @@ def _csv_split_rules(rules: list[MaskRule]) -> list[MaskRule]:
     return out
 
 
-def _mask_csv_split_values(text: str, rules: list[MaskRule]) -> tuple[str, int]:
-    """CSV で列に分けて入れた値（鈴木,一郎）を置き換える。列がずれないよう、区切りは残して
-    先の列にラベルを入れ、後の列を空にする"""
+def _mask_csv_split_values(text: str, rules: list[MaskRule], sep: str = _CSV_SEP) -> tuple[str, int]:
+    """CSV・Markdown の表で列に分けて入れた値（鈴木,一郎 / | 鈴木 | 一郎 |）を置き換える。
+    列がずれないよう、区切りは残して先の列にラベルを入れ、後の列を空にする"""
     total = 0
-    for rule in _csv_split_rules(rules):
+    sep_re = re.compile(sep)
+    for rule in _csv_split_rules(rules, sep):
         def fix(m):
             nonlocal total
-            seps = _CSV_SEP_RE.findall(m.group(0))
+            seps = sep_re.findall(m.group(0))
             if not seps:
                 return m.group(0)
             total += 1
-            return rule.label + "".join(x.strip(" \t") for x in seps)
+            return rule.label + "".join(x.strip(" \t") if sep == _CSV_SEP else x for x in seps)
         text = rule.pattern.sub(fix, text)
     return text, total
 
@@ -1824,8 +1828,8 @@ def mask_text_file(input_path: Path, output_path: Path, rules: list[MaskRule]) -
         count += n
     new_text, n = _mask_encoded_words(new_text, rules)  # メールの件名の形・Base64 の語
     count += n
-    if suffix == ".csv":  # 列に分けて入れた値（姓,名）
-        new_text, n = _mask_csv_split_values(new_text, rules)
+    if suffix in _COL_SEPS:  # 列に分けて入れた値（姓,名 / Markdown の表）
+        new_text, n = _mask_csv_split_values(new_text, rules, _COL_SEPS[suffix])
         count += n
     if suffix == ".md":
         new_text, n = _apply_markup_rules(new_text, rules, markdown=True)
@@ -2467,12 +2471,13 @@ def audit_text_file(raw: bytes, literal_texts: list[str] | None = None,
         import html as _html
         text = _html.unescape(text)  # 検査は読むだけなので、名前付きの参照（&amp; 等）も文字に戻す
     flagged = audit_text_blob(text, literal_texts, regex_rules, generalize, unit="行")
-    if suffix == ".csv" and literal_texts:  # 列に分けて入れた値（姓,名）
+    if suffix in _COL_SEPS and literal_texts:  # 列に分けて入れた値（姓,名 / Markdown の表）
         seen = {h for f in flagged for h in f["hits"]}
+        sep_re = re.compile(_COL_SEPS[suffix])
         for i, line in enumerate(text.splitlines()):
-            if "," not in line:
+            if not sep_re.search(line):
                 continue
-            for f in audit_text_blob(_CSV_SEP_RE.sub("", line), literal_texts, None, False,
+            for f in audit_text_blob(sep_re.sub("", line), literal_texts, None, False,
                                      unit=f"行{i + 1}（列の区切りを除いた文字）"):
                 f["hits"] = [h for h in f["hits"] if h not in seen]
                 if f["hits"]:
