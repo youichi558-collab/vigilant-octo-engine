@@ -3828,6 +3828,9 @@ def audit_pdf(pdf_path: Path, literal_texts: list[str] | None = None,
     for page_no, kind, text in _iter_pdf_hidden_texts(doc):
         hits = _collect_hits(text, literals, gen_pats, regex_rules)
         by_page.setdefault(page_no, []).extend(f"{kind}/{h}" for h in hits)
+    for page_no, text in _pdf_appearance_texts(doc):
+        hits = _collect_hits(text, literals, gen_pats, regex_rules)
+        by_page.setdefault(page_no, []).extend(f"注釈・入力欄・署名欄の見た目/{h}" for h in hits)
     meta_hits += by_page.pop(0, [])
     # データの入れ物（ストリーム）。どの文字コードか分からず読み違えた文字に誤一致しうるので、
     # 入力した値・選んだ候補（リテラル）だけで調べる
@@ -4281,6 +4284,31 @@ def _xmp_text(xmp: str) -> str:
     """XMP(XML)からタグを除いた文字列（検査・候補検出用）"""
     import html
     return html.unescape(re.sub(r"<[^>]+>", "\n", xmp or ""))
+
+
+def _pdf_appearance_texts(doc):
+    """（検査用）注釈・入力欄・署名欄の見た目（外観ストリーム）に描かれた文字を (ページ番号, 文字) で返す。
+    ページの本文の取り出しには入らないので、写しのPDFで見た目をページに焼き付けて読む（114周目まで、
+    署名欄の見た目に描かれた署名者の名前を見ていなかった）"""
+    import fitz
+    pages = [i for i, page in enumerate(doc)
+             if any(doc.xref_get_key(r, "Subtype")[1] not in ("/Link", "/Popup") and doc.xref_get_key(r, "AP")[0] != "null"
+                    for r in _pdf_annot_xrefs(doc, page))]
+    if not pages:
+        return []
+    try:
+        copy = fitz.open(stream=doc.tobytes(), filetype="pdf")
+        before = {i: copy[i].get_text() for i in pages}
+        copy.bake(annots=True, widgets=True)
+        out = []
+        for i in pages:
+            after = copy[i].get_text()
+            if after != before[i]:
+                out.append((i + 1, after))
+        copy.close()
+        return out
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _iter_pdf_hidden_texts(doc):
@@ -5234,6 +5262,105 @@ def _pdf_annot_xrefs(doc, page) -> list[int]:
     return [int(r) for r in _re.findall(r"(\d+) 0 R", val)]
 
 
+def _drop_pdf_widgets_with_masked_appearance(doc, rules: list[MaskRule]) -> int:
+    """見た目（外観ストリーム）に値が描かれたまま残った入力欄を取り除く（114周目）。入力値は書き換えて見た目を
+    作り直しているが、作り直せない欄（種類の分からない欄・見た目だけの欄）は絵の中に値が残っていた"""
+    import fitz
+    pages = [no for no, text in _pdf_appearance_texts(doc) if apply_rules(text, rules)[1]]
+    if not pages:
+        return 0
+    dropped = 0
+    data = doc.tobytes()
+    for no in pages:
+        page = doc[no - 1]
+        refs = _pdf_annot_xrefs(doc, page)
+        bad = []
+        for r in refs:
+            if doc.xref_get_key(r, "Subtype")[1] != "/Widget":
+                continue
+            copy = fitz.open(stream=data, filetype="pdf")
+            cp = copy[no - 1]
+            for other in _pdf_annot_xrefs(copy, cp):
+                if other != r:
+                    copy.xref_set_key(other, "AP", "null")
+            before = cp.get_text()
+            try:
+                copy.bake(annots=True, widgets=True)
+                shown = copy[no - 1].get_text()
+            except Exception:  # noqa: BLE001
+                shown = ""
+            copy.close()
+            if shown != before and apply_rules(shown, rules)[1]:
+                bad.append(r)
+        if bad:
+            keep = [f"{r} 0 R" for r in refs if r not in bad]
+            kind, val = doc.xref_get_key(page.xref, "Annots")
+            new = "[" + " ".join(keep) + "]"
+            if kind == "xref":
+                doc.update_object(int(val.split()[0]), new)
+            else:
+                doc.xref_set_key(page.xref, "Annots", new)
+            for r in bad:
+                doc.update_object(r, "null")
+            dropped += len(bad)
+    if dropped:
+        _warn(f"見た目にマスク対象の値が描かれた入力欄（{dropped}件、ページ {_page_list(pages)}）を取り除きました"
+              "（見た目を作り直せないため）。マスクではなく欠落です")
+    return dropped
+
+
+def _remove_pdf_signatures(doc) -> int:
+    """電子署名を取り除く（114周目）。署名の値には署名者の名前・連絡先・証明書（名前・会社名・メールアドレス）が
+    入り、見える署名欄の見た目にも名前が描かれる。証明書は16進の文字列で、見た目は字形の番号なので、
+    マスクも検査もできていなかった。マスクで中身が変わると署名はどのみち無効になる"""
+    import re as _re
+    removed = 0
+    for page in doc:
+        refs = _pdf_annot_xrefs(doc, page)
+        keep = []
+        for r in refs:
+            if doc.xref_get_key(r, "FT")[1] == "/Sig" or doc.xref_get_key(r, "V")[0] == "xref" and \
+                    doc.xref_get_key(int(doc.xref_get_key(r, "V")[1].split()[0]), "Type")[1] == "/Sig":
+                removed += 1
+                doc.update_object(r, "null")
+            else:
+                keep.append(f"{r} 0 R")
+        if len(keep) != len(refs):
+            kind, val = doc.xref_get_key(page.xref, "Annots")
+            new = "[" + " ".join(keep) + "]"
+            if kind == "xref":
+                doc.update_object(int(val.split()[0]), new)
+            else:
+                doc.xref_set_key(page.xref, "Annots", new)
+    cat = doc.pdf_catalog()
+    # 署名の値だけを持つ欄（ページに置かれていない署名欄）と、署名に結び付いた権限の設定
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Type")[1] == "/Sig" or doc.xref_get_key(xref, "FT")[1] == "/Sig":
+                doc.update_object(xref, "null")
+                removed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    if doc.xref_get_key(cat, "Perms")[0] != "null":
+        doc.xref_set_key(cat, "Perms", "null")
+    kind, val = doc.xref_get_key(cat, "AcroForm")
+    if kind != "null":
+        form = int(val.split()[0]) if kind == "xref" else None
+        fields = doc.xref_get_key(form, "Fields") if form else ("null", "")
+        if fields[0] == "array":
+            live = [r for r in _re.findall(r"(\d+) 0 R", fields[1]) if doc.xref_object(int(r)).strip() != "null"]
+            doc.xref_set_key(form, "Fields", "[" + " ".join(f"{r} 0 R" for r in live) + "]")
+        if form:
+            doc.xref_set_key(form, "SigFlags", "null")
+        elif "SigFlags" in val:
+            doc.xref_set_key(cat, "AcroForm/SigFlags", "null")
+    if removed:
+        _warn("電子署名（署名者の名前・証明書・署名欄の見た目）を取り除きました（名前・会社名・メールアドレスが"
+              "マスクできない形で入っているため。マスクで中身が変わると署名はどのみち無効になります）。"
+              "マスクではなく欠落です")
+    return removed
+
+
 def _remove_pdf_media(doc) -> int:
     """音声・動画・3Dモデルの注釈を取り除く（103周目）。中身（話し声・映像・3Dの部品名）はマスクできず、
     曲名等のタグや3Dの部品名に値が文字のまま残っていた。添付ファイルと同じく取り除き、欠落を知らせる"""
@@ -5823,6 +5950,8 @@ def mask_pdf(
     # 添付ファイル（マスクできないので取り除く）
     total += _remove_pdf_attachments(doc)
     total += _remove_pdf_media(doc)
+    total += _remove_pdf_signatures(doc)
+    total += _drop_pdf_widgets_with_masked_appearance(doc, hidden_rules)
 
     # JavaScript を取り除き、全オブジェクトの文字列を洗う（レイヤー名・ページ番号の表示名・
     # 名前付きの飛び先・フォーム欄の名前と説明 等。個別に扱っていない場所の最後の掃除）
