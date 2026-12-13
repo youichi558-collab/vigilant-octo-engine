@@ -119,7 +119,10 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                 text = "\n".join([data.decode("utf-8", "ignore"),
                                   data.decode("utf-16-le", "ignore"),
                                   data[1:].decode("utf-16-le", "ignore"),
+                                  data.decode("utf-16-be", "ignore"),
+                                  data[1:].decode("utf-16-be", "ignore"),
                                   data.decode("cp932", "ignore")])
+                text += "\n" + _image_profile_text(data)
             else:
                 xml = data.decode("utf-8", "replace")
                 text = html.unescape(_TAG.sub("", xml))
@@ -270,6 +273,16 @@ def _pdf_names_text(data: bytes) -> str:
 # ---------- 画像ファイル単体 ----------
 # ツールは Pillow で読み直して書き出すので、検査は Pillow を使わず
 # ファイルのバイト列とチャンク/セグメント構造を直接調べる。
+
+def _image_profile_text(data: bytes) -> str:
+    """画像の色の情報（ICC。PNG では圧縮されている）を取り出して文字として読む"""
+    try:
+        from PIL import Image
+        icc = Image.open(io.BytesIO(data)).info.get("icc_profile") or b""
+    except Exception:
+        return ""
+    return "\n".join(icc[k:].decode(enc, "ignore") for enc in ("utf-8", "utf-16-be", "utf-16-le") for k in (0, 1))
+
 
 def _base64_values_text(xml: str) -> str:
     import base64

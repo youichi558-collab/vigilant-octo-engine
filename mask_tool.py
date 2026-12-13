@@ -843,6 +843,63 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
 _PNG_META_CHUNKS = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
 
 
+# 色の情報（ICC プロファイル）は色を正しく出すために残すが、説明・著作権等の文字の項目
+# （desc・cprt・機器名等）に会社名・作成者が入りうる（88周目まで残っていた）。
+# 色の計算に使う項目はそのままにし、文字の項目と、どの項目にも属さない隙間の中身を 0 で埋める（長さは変えない）
+_ICC_TEXT_TYPES = (b"desc", b"text", b"mluc")
+
+
+def _scrub_icc(icc: bytes) -> bytes:
+    if len(icc) < 132:
+        return bytes(len(icc))
+    out = bytearray(icc)
+    n = len(icc)
+    count = int.from_bytes(icc[128:132], "big")
+    if 132 + 12 * count > n:
+        return bytes(n)
+    used = bytearray(n)  # 1 = 色の計算に使う部分（残す）
+    used[:132 + 12 * count] = b"\x01" * (132 + 12 * count)
+    for k in range(count):
+        e = 132 + 12 * k
+        off = int.from_bytes(icc[e + 4:e + 8], "big")
+        size = int.from_bytes(icc[e + 8:e + 12], "big")
+        if off >= n or size <= 0:
+            continue
+        end = min(n, off + size)
+        typ = icc[off:off + 4]
+        used[off:end] = b"\x01" * (end - off)
+        if typ in _ICC_TEXT_TYPES:
+            body = off + 8
+            if typ == b"mluc" and end - off >= 16:
+                recs = int.from_bytes(icc[off + 8:off + 12], "big")
+                rsize = int.from_bytes(icc[off + 12:off + 16], "big") or 12
+                for r in range(recs):
+                    rp = off + 16 + r * rsize
+                    if rp + 12 > end:
+                        break
+                    ln = int.from_bytes(icc[rp + 4:rp + 8], "big")
+                    so = off + int.from_bytes(icc[rp + 8:rp + 12], "big")
+                    out[so:min(end, so + ln)] = bytes(max(0, min(end, so + ln) - so))
+            elif typ == b"desc" and end - off >= 12:
+                # ASCII（数＋文字）・Unicode（言語・数＋文字）・Macintosh 用（固定長）の順。数は残し、文字だけ 0 にする
+                asc = int.from_bytes(icc[off + 8:off + 12], "big")
+                a0 = off + 12
+                out[a0:min(end, a0 + asc)] = bytes(max(0, min(end, a0 + asc) - a0))
+                u = a0 + asc
+                if u + 8 <= end:
+                    uc = int.from_bytes(icc[u + 4:u + 8], "big")
+                    out[u + 8:min(end, u + 8 + 2 * uc)] = bytes(max(0, min(end, u + 8 + 2 * uc) - (u + 8)))
+                    sc = u + 8 + 2 * uc
+                    if sc + 3 < end:
+                        out[sc + 3:end] = bytes(end - (sc + 3))
+            else:
+                out[body:end] = bytes(max(0, end - body))
+    for i in range(132, n):  # どの項目にも属さない隙間・末尾（中身は読まれないが、文字が入りうる）
+        if not used[i]:
+            out[i] = 0
+    return bytes(out)
+
+
 def _strip_jpeg_metadata(data: bytes) -> bytes | None:
     """JPEG の情報部分を取り除いたものを返す。変わらなければそのまま、読めなければ None"""
     import io
@@ -864,6 +921,9 @@ def _strip_jpeg_metadata(data: bytes) -> bytes | None:
             payload = b"Exif\x00\x00" + payload
         out += b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
     pos, n = 2, len(data)
+    icc_segs = _jpeg_icc_segments(data)
+    icc_clean = _scrub_icc(b"".join(data[a:b] for a, b in icc_segs)) if icc_segs else b""
+    icc_at = {a: (b, sum(y - x for x, y in icc_segs[:k])) for k, (a, b) in enumerate(icc_segs)}
     while pos + 2 <= n:
         if data[pos] != 0xFF:
             return None
@@ -888,6 +948,9 @@ def _strip_jpeg_metadata(data: bytes) -> bytes | None:
             keep = False  # コメント・EXIF・XMP・その他のアプリ情報
         elif marker == 0xE2 and not body.startswith(b"ICC_PROFILE\x00"):
             keep = False  # APP2 のうち色の情報（ICC）以外（MPF の別画像の一覧等）
+        if keep and marker == 0xE2 and pos + 18 in icc_at:  # 色の情報。文字の項目を消したものに差し替える
+            b_end, done = icc_at[pos + 18]
+            seg = data[pos:pos + 18] + icc_clean[done:done + (b_end - pos - 18)]
         if keep:
             out += seg
         pos += 2 + length
@@ -901,6 +964,23 @@ def _strip_jpeg_metadata(data: bytes) -> bytes | None:
     return None
 
 
+def _jpeg_icc_segments(data: bytes) -> list[tuple[int, int]]:
+    """JPEG の色の情報（APP2 ICC_PROFILE。長いと複数の区切りに分かれる）の中身の範囲を、並び順に返す"""
+    segs, pos, n = [], 2, len(data)
+    while pos + 4 <= n and data[pos] == 0xFF:
+        marker = data[pos + 1]
+        if marker == 0xFF:
+            pos += 1
+            continue
+        if marker in (0xD9, 0xDA) or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            break
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        if marker == 0xE2 and data[pos + 4:pos + 16] == b"ICC_PROFILE\x00":
+            segs.append((data[pos + 16], pos + 18, pos + 2 + length))
+        pos += 2 + length
+    return [(a, b) for _, a, b in sorted(segs, key=lambda t: t[0])]
+
+
 def _strip_png_metadata(data: bytes) -> bytes | None:
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return None
@@ -909,7 +989,16 @@ def _strip_png_metadata(data: bytes) -> bytes | None:
     while pos + 12 <= len(data):
         length = int.from_bytes(data[pos:pos + 4], "big")
         kind = data[pos + 4:pos + 8]
-        if kind not in _PNG_META_CHUNKS:
+        if kind == b"iCCP":  # 色の情報。名前（作成者が付けることがある）と文字の項目を消す
+            import zlib
+            body = data[pos + 8:pos + 8 + length]
+            try:
+                icc = zlib.decompress(body[body.index(b"\x00") + 2:])
+                body = b"ICC\x00\x00" + zlib.compress(_scrub_icc(icc))
+                out += len(body).to_bytes(4, "big") + b"iCCP" + body + zlib.crc32(b"iCCP" + body).to_bytes(4, "big")
+            except Exception:  # noqa: BLE001
+                pass  # 読めない色の情報は捨てる
+        elif kind not in _PNG_META_CHUNKS:
             out += data[pos:pos + 12 + length]
         pos += 12 + length
         if kind == b"IEND":
@@ -1020,6 +1109,9 @@ def _strip_webp_metadata(data: bytes) -> bytes | None:
         chunks.append([tag, bytearray(body)])
         pos += 8 + size + (size & 1)
     kept = [c for c in chunks if c[0] not in (b"EXIF", b"XMP ")]
+    for c in kept:
+        if c[0] == b"ICCP":
+            c[1] = bytearray(_scrub_icc(bytes(c[1])))  # 色の情報の文字の項目
     for c in kept:
         if c[0] == b"VP8X" and c[1]:
             c[1][0] &= ~0x0C & 0xFF  # EXIF・XMP ありの印を消す
@@ -1328,6 +1420,19 @@ def _strip_pdf_image_metadata(path: Path) -> int:
             doc.update_stream(xref, new, compress=False)
             doc.xref_set_key(xref, "Filter", filt)
             count += 1
+    # 色の情報（ICCBased の色空間。画像を貼ると PDF の別のデータとして入る）の文字の項目
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref) or doc.xref_get_key(xref, "N")[0] == "null":
+                continue
+            data = doc.xref_stream(xref)
+        except Exception:  # noqa: BLE001
+            continue
+        if data and data[36:40] == b"acsp":
+            clean = _scrub_icc(data)
+            if clean != data:
+                doc.update_stream(xref, clean)
+                count += 1
     if count:
         tmp = path.with_suffix(".img.pdf")
         doc.save(str(tmp), garbage=3, deflate=True)
