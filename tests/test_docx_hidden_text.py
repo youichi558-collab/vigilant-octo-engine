@@ -85,3 +85,33 @@ def test_white_text_warned(tmp_path):
     assert any("白い文字" in w for w in warnings), warnings
     src2 = _doc(tmp_path, '<w:r><w:rPr><w:color w:val="FFFFFF"/><w:shd w:val="clear" w:fill="1F4E79"/></w:rPr><w:t>見出し</w:t></w:r>')
     assert not any("白い文字" in w for w in process_file(src2, tmp_path / "o2.docx", RULES))
+
+
+def test_hidden_picture_warned(tmp_path):
+    """隠し文字にした画像（画面・印刷に出ない。画像の中の文字は自動ではマスクされない。90周目）"""
+    import re
+    import docx
+    from PIL import Image
+    png = tmp_path / "r.png"
+    Image.new("RGB", (20, 10), (200, 0, 0)).save(png)
+    d = docx.Document()
+    d.add_paragraph("本文")
+    d.add_picture(str(png))
+    src, out = tmp_path / "in.docx", tmp_path / "out.docx"
+    d.save(src)
+    rewrite_zip(src, {"word/document.xml": lambda x: re.sub(r"<w:r>(<w:drawing>)",
+                                                          r"<w:r><w:rPr><w:vanish/></w:rPr>\1", x, count=1)})
+    warnings = process_file(src, out, RULES)
+    assert any("隠し文字にした画像" in w and "1枚" in w for w in warnings), warnings
+
+
+def test_visible_picture_not_warned(tmp_path):
+    import docx
+    from PIL import Image
+    png = tmp_path / "r.png"
+    Image.new("RGB", (20, 10), (200, 0, 0)).save(png)
+    d = docx.Document()
+    d.add_picture(str(png))
+    src, out = tmp_path / "in.docx", tmp_path / "out.docx"
+    d.save(src)
+    assert not any("隠し文字にした画像" in w for w in process_file(src, out, RULES))

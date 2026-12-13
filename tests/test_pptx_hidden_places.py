@@ -41,3 +41,40 @@ def test_nothing_hidden_no_warning(tmp_path):
     src, out = tmp_path / "in.pptx", tmp_path / "out.pptx"
     pr.save(src)
     assert not any("見えない" in w for w in process_file(src, out, RULES))
+
+
+def _png():
+    import io
+    from PIL import Image
+    b = io.BytesIO()
+    Image.new("RGB", (20, 10), (200, 0, 0)).save(b, "PNG")
+    b.seek(0)
+    return b
+
+
+def test_hidden_pictures_warned(tmp_path):
+    """画像（スクリーンショット等）を隠した・スライドの外に置いた・非表示のスライドに置いた（90周目）。
+    画像の中の文字は自動ではマスクされないので、文字と別に知らせる"""
+    pr = Presentation()
+    s1 = pr.slides.add_slide(pr.slide_layouts[6])
+    s1.shapes.add_picture(_png(), Inches(1), Inches(1))
+    pic = s1.shapes.add_picture(_png(), Inches(1), Inches(3))
+    pic._element.nvPicPr.cNvPr.set("hidden", "1")
+    s1.shapes.add_picture(_png(), Emu(pr.slide_width + Inches(1)), Inches(1))
+    s2 = pr.slides.add_slide(pr.slide_layouts[6])
+    s2.shapes.add_picture(_png(), Inches(1), Inches(1))
+    s2._element.set("show", "0")
+    src, out = tmp_path / "in.pptx", tmp_path / "out.pptx"
+    pr.save(src)
+    warnings = process_file(src, out, RULES)
+    msg = " ".join(w for w in warnings if "見えない所に画像" in w)
+    assert "スライド 2" in msg and "隠した図形・画像" in msg and "スライドの外" in msg, warnings
+    assert not any("見えない所に文字" in w for w in warnings), warnings
+
+
+def test_visible_picture_not_warned(tmp_path):
+    pr = Presentation()
+    pr.slides.add_slide(pr.slide_layouts[6]).shapes.add_picture(_png(), Inches(1), Inches(1))
+    src, out = tmp_path / "in.pptx", tmp_path / "out.pptx"
+    pr.save(src)
+    assert not any("見えない所" in w for w in process_file(src, out, RULES))

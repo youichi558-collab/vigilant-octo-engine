@@ -5545,7 +5545,7 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
                     hidden_styles.add(style.get(f"{w}styleId"))
         except etree.XMLSyntaxError:
             pass
-    hidden, black, n_white = 0, 0, 0
+    hidden, black, n_white, n_pic = 0, 0, 0, 0
     doc_xml = dict((i.filename, d) for i, d in items).get("word/document.xml", b"")
     has_background = b"<w:background" in doc_xml
     for info, data in items:
@@ -5582,6 +5582,8 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
                     n_white += sum(len((t.text or "").strip()) for t in r.iter(f"{w}t"))
                 continue
             # 取り除かずに数えて知らせる（利用者の決定 2026-12-13: 見えない文字は知らせるだけ）
+            if is_hidden:  # 隠し文字にした画像（画像の中の文字は自動ではマスクされない）
+                n_pic += sum(1 for el in r.iter(f"{w}drawing", f"{w}pict", f"{w}object"))
             for t in r.iter(f"{w}t"):
                 if not t.text:
                     continue
@@ -5594,6 +5596,9 @@ def _warn_docx_hidden_text(path: Path) -> tuple[int, int]:
     if hidden:
         _warn(f"Word の隠し文字（画面・印刷に出ない文字。{hidden}文字）があります。中の文字もマスクの対象ですが、"
               "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
+    if n_pic:
+        _warn(f"Word の隠し文字にした画像（画面・印刷に出ない画像。{n_pic}枚）があります。画像の中の文字は自動では"
+              "マスクされず、見て確認もできないので、見せられない内容があればその画像を選んで塗りつぶしてください")
     if n_white:
         _warn(f"白い文字（白い紙の上で見えない文字。{n_white}文字）があります。中の文字もマスクの対象ですが、"
               "見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
@@ -6870,8 +6875,10 @@ def _xlsx_hidden_places(wb) -> list[str]:
     out = []
     for ws in wb.worksheets:
         if ws.sheet_state != "visible":
-            if any(c.value not in (None, "") for row in ws.iter_rows() for c in row):
-                out.append(f"シート「{ws.title}」（{'再表示できない' if ws.sheet_state == 'veryHidden' else ''}非表示）")
+            pics = len(getattr(ws, "_images", []) or []) + len(getattr(ws, "_charts", []) or [])
+            if pics or any(c.value not in (None, "") for row in ws.iter_rows() for c in row):
+                out.append(f"シート「{ws.title}」（{'再表示できない' if ws.sheet_state == 'veryHidden' else ''}非表示"
+                           + (f"。画像・グラフ {pics}個。画像の中の文字は自動ではマスクされません" if pics else "") + "）")
             continue
         rows = {r for r, d in ws.row_dimensions.items() if d.hidden}
         cols = set()
@@ -7311,8 +7318,9 @@ def _mask_drawingml_paragraphs(path: Path, prefix: str, rules: list[MaskRule]) -
     return total
 
 
-def _pptx_hidden_places(parts: dict) -> list[str]:
-    """文字のある見えない場所（非表示のスライド・隠した図形・スライドの外に置いた図形）"""
+def _pptx_hidden_places(parts: dict, pictures: bool = False) -> list[str]:
+    """文字のある見えない場所（非表示のスライド・隠した図形・スライドの外に置いた図形）。
+    pictures=True なら、文字ではなく画像のある見えない場所"""
     from lxml import etree
     p_ns, a_ns = _OOXML_P_NS, _A_NS
     try:
@@ -7337,12 +7345,14 @@ def _pptx_hidden_places(parts: dict) -> list[str]:
             continue
 
         def has_text(el):
+            if pictures:  # 画像（写真・スクリーンショット。中の文字は自動ではマスクされない）
+                return any(True for _ in el.iter(f"{{{a_ns}}}blip"))
             return any((t.text or "").strip() for t in el.iter(f"{{{a_ns}}}t"))
 
         if root.get("show") in ("0", "false") and has_text(root):
             hidden_slides.append(no)
             continue
-        for sp in root.iter(f"{{{p_ns}}}sp", f"{{{p_ns}}}grpSp", f"{{{p_ns}}}graphicFrame"):
+        for sp in root.iter(f"{{{p_ns}}}sp", f"{{{p_ns}}}grpSp", f"{{{p_ns}}}graphicFrame", f"{{{p_ns}}}pic"):
             nv = next((c for c in sp.iter(f"{{{p_ns}}}cNvPr")), None)
             if nv is not None and nv.get("hidden") in ("1", "true") and has_text(sp):
                 hidden_shapes.add(no)
@@ -7381,6 +7391,11 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
     if hidden_places:
         _warn("画面に見えない所に文字があります: " + "、".join(hidden_places) + "。中の文字もマスクの対象ですが、"
               "スライドショー・PDF・印刷に出ず見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください")
+    hidden_pics = _pptx_hidden_places(parts, pictures=True)
+    if hidden_pics:
+        _warn("画面に見えない所に画像があります: " + "、".join(hidden_pics).replace("図形", "図形・画像") +
+              "。画像の中の文字は自動ではマスクされず、スライドショー・PDF・印刷にも出ないので見落としやすいです。"
+              "見せられない内容があれば、その画像を選んで塗りつぶしてください")
 
     total = 0
     for name in list(parts):

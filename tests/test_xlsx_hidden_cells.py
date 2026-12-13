@@ -63,3 +63,20 @@ def test_same_color_text_warned(tmp_path):
     wb.save(src)
     msg = " ".join(w for w in process_file(src, out, RULES) if "見えない" in w)
     assert "C3" in msg and "D4" in msg and "E5" not in msg, msg
+
+
+def test_hidden_sheet_with_only_picture_warned(tmp_path):
+    """値の無い非表示のシートに画像だけがある（画像の中の文字は自動ではマスクされない。90周目）"""
+    from openpyxl.drawing.image import Image as XLImage
+    from PIL import Image
+    png = tmp_path / "r.png"
+    Image.new("RGB", (20, 10), (200, 0, 0)).save(png)
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "見える"
+    ws = wb.create_sheet("控え")
+    ws.add_image(XLImage(str(png)), "B2")
+    ws.sheet_state = "hidden"
+    src, out = tmp_path / "in.xlsx", tmp_path / "out.xlsx"
+    wb.save(src)
+    msg = " ".join(w for w in process_file(src, out, RULES) if "見えない" in w)
+    assert "控え" in msg and "画像" in msg, msg
