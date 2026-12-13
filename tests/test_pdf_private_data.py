@@ -144,3 +144,21 @@ def test_old_revision_not_kept(tmp_path):
     _mask(src, out)
     assert b"MIZUHONO" not in out.read_bytes()
     assert pdf_leaks(out, VALUES) == {}
+
+
+def test_custom_info_keys_removed(tmp_path):
+    """文書情報に作成ソフトが独自に足す項目（元ファイルの場所 /SourceFile・更新者名 等。40周目）。
+    Acrobat のプロパティの「カスタム」に出るだけで、中身が決まっていないので値に関係なく取り除く"""
+    d = fitz.open()
+    d.new_page().insert_text((72, 72), "hello", fontname="helv")
+    d.set_metadata({"title": "report", "producer": "x"})
+    ix = int(d.xref_get_key(-1, "Info")[1].split()[0])
+    d.xref_set_key(ix, "SourceFile", fitz.get_pdf_str(r"C:\Users\suzuki.ichiro\Desktop\Yamada_case\spec.docx"))
+    d.xref_set_key(ix, "LastModifiedBy", fitz.get_pdf_str("Hanako Sato"))
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    d.save(src)
+    warnings = _mask(src, out)
+    assert pdf_leaks(out, ["suzuki.ichiro", "Yamada_case", "Hanako Sato"]) == {}
+    o = fitz.open(out)
+    assert o.metadata["title"] == "report", "標準の項目は残す"
+    assert any("SourceFile" in w and "取り除きました" in w for w in warnings), warnings

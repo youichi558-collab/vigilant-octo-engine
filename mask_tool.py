@@ -2146,6 +2146,10 @@ def _iter_pdf_data_stream_texts(doc):
                 yield xref, text
 
 
+_PDF_INFO_STANDARD = {"Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+                      "CreationDate", "ModDate", "Trapped"}
+
+
 def _remove_pdf_private_data(doc) -> int:
     """ページの描画に使われない「データの入れ物」を取り除く。
 
@@ -2157,6 +2161,18 @@ def _remove_pdf_private_data(doc) -> int:
     """
     cat = doc.pdf_catalog()
     counts = {"thumb": 0, "piece": 0, "meta": 0, "xfa": 0}
+    # 文書情報の独自の項目（元ファイルの場所 /SourceFile・更新者名 等。中身が決まっていない）
+    custom_keys = []
+    kind, val = doc.xref_get_key(-1, "Info")
+    if kind == "xref":
+        ix = int(val.split()[0])
+        for key in doc.xref_get_keys(ix):
+            if key not in _PDF_INFO_STANDARD:
+                doc.xref_set_key(ix, key, "null")
+                custom_keys.append(key)
+    if custom_keys:
+        _warn(f"文書情報の独自の項目（{', '.join(custom_keys[:10])}）を取り除きました"
+              "（作成ソフトが元のファイルの場所・更新者名などを入れることがあるため）")
     for xref in range(1, doc.xref_length()):
         try:
             keys = doc.xref_get_keys(xref)
@@ -2189,7 +2205,7 @@ def _remove_pdf_private_data(doc) -> int:
     if counts["xfa"]:
         _warn("XFAフォーム（フォームの中身をXMLで持つもの）を取り除きました"
               "（中を検査・マスクしきれないため。通常のフォームとして表示されます）")
-    return sum(counts.values())
+    return sum(counts.values()) + len(custom_keys)
 
 
 _PDF_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
