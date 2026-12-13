@@ -5012,6 +5012,56 @@ def _blank_hidden_pdf_image_parts(doc) -> int:
 _PDF_MARKUP_ANNOTS = {"Highlight", "Underline", "Squiggly", "StrikeOut"}
 
 
+def _count_invisible_pdf_text(page, ocr_page: bool) -> int:
+    """画面では読めない描き方の文字を数える: 見えない描き方（描画モード 3。スキャンの文字の層＝OCR は除く）・
+    透明（不透明度 0）・白い紙の上の白い文字・極めて小さい文字（1pt 未満）。文字は残り、選択・コピーで読める。
+    取り除かずに知らせる（利用者の決定 2026-12-13: 見えない文字は知らせるだけ。101周目まで知らせていなかった）"""
+    import fitz
+    try:
+        spans = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return 0
+    fills = None
+    count = 0
+    for span in spans:
+        kind = span.get("type", 0)
+        color = tuple(span.get("color") or (0, 0, 0))
+        white = len(color) in (1, 3, 4) and (all(c > 0.97 for c in color) if len(color) in (1, 3)
+                                            else all(c < 0.03 for c in color))  # CMYK の 0,0,0,0 は白
+        invisible = ((kind == 3 and not ocr_page) or (span.get("opacity", 1.0) or 0) < 0.01
+                     or (span.get("size") or 0) * max(abs(x) for x in (span.get("dir") or (1, 0))) < 1.0)
+        if not invisible and white and kind in (0, 2):
+            if fills is None:  # 白い文字の下に色を塗った所があれば見える
+                try:
+                    fills = [(d.get("seqno", -1), fitz.Rect(d["rect"])) for d in page.get_drawings()
+                             if d.get("fill") is not None and "f" in (d.get("type") or "")
+                             and not all(c > 0.97 for c in d["fill"])]
+                except Exception:  # noqa: BLE001
+                    fills = []
+                fills += [(-1, fitz.Rect(page.get_image_bbox(img)))
+                          for img in page.get_images(full=True) if _safe_image_bbox(page, img)]
+            seq = span.get("seqno", 0)
+            under = [r for sq, r in fills if sq < seq]
+            for ch in span.get("chars", []):
+                if ch[0] in (32, 0x3000):
+                    continue
+                bb = fitz.Rect(ch[3])
+                c = fitz.Point((bb.x0 + bb.x1) / 2, (bb.y0 + bb.y1) / 2)
+                if not any(r.contains(c) for r in under):
+                    count += 1
+            continue
+        if invisible:
+            count += sum(1 for ch in span.get("chars", []) if ch[0] not in (32, 0x3000))
+    return count
+
+
+def _safe_image_bbox(page, img) -> bool:
+    try:
+        return not page.get_image_bbox(img).is_empty
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _count_text_under_opaque_shapes(page) -> int:
     """上に重ねた不透明な四角（黒塗りのつもりの黒い四角・白い四角・塗った注釈）で隠れた文字を数える。
     見た目は隠れていても文字は残り、選択・コピー・取り出しで読める。取り除かずに知らせる
@@ -5224,6 +5274,7 @@ def mask_pdf(
     unreadable_pages = []
     clipped_pages: set[int] = set()
     covered_text, covered_text_pages = 0, []
+    invisible_text, invisible_pages = 0, []
     for i, page in enumerate(doc):
         # 表示範囲の外（切り抜き範囲の外・用紙の外）の文字は画面に出ず、検索・黒塗りにも
         # かからないが、ファイルには残って取り出せる。値に関係なく先に取り除く
@@ -5242,6 +5293,10 @@ def mask_pdf(
             scan_no_text.append(i + 1)
         elif kind == "ocr":
             scan_ocr.append(i + 1)
+        n_inv = _count_invisible_pdf_text(page, kind == "ocr")
+        if n_inv:
+            invisible_text += n_inv
+            invisible_pages.append(i + 1)
         # 注釈・フォーム・リンク先（黒塗りより先に。理由は _mask_pdf_annots を参照）
         total += _mask_pdf_annots(doc, page, hidden_rules)
         total += _mask_pdf_widgets_and_links(page, hidden_rules)
@@ -5366,6 +5421,11 @@ def mask_pdf(
         _warn(f"上に重ねた四角（黒い四角・白い四角・塗った注釈）で隠れている文字（{covered_text}文字）があります。"
               "見た目だけの黒塗りは、文字が残っていて選択・コピーで読めます。マスクする値の入力し忘れが無いか"
               f"候補の一覧で確かめてください（ページ {_page_list(covered_text_pages)}）")
+    if invisible_text:
+        _warn(f"画面では読めない文字（白い紙の上の白い文字・透明な文字・見えない描き方の文字・極めて小さい文字。"
+              f"{invisible_text}文字）があります。文字は残っていて選択・コピーで読めます。中の文字もマスクの対象ですが、"
+              f"見て確認できないので、マスクする値の入力し忘れが無いか候補の一覧で確かめてください"
+              f"（ページ {_page_list(invisible_pages)}）")
     if clipped_pages:
         _warn("切り抜きの形の外に置かれて見えていなかった文字に値があったので、取り除きました"
               f"（画面には出ませんが、ファイルから取り出せるため。ページ {_page_list(sorted(clipped_pages))}）")
