@@ -158,6 +158,9 @@ def ooxml_leaks(path, secrets: list[str], _prefix: str = "") -> dict[str, list[s
                     except (LookupError, UnicodeDecodeError):
                         xml = data.decode("utf-8", "replace")
                 text = html.unescape(_TAG.sub("", xml))
+                # 文字の要素（w:t・a:t・t）だけをつないだ形も見る。図形の位置などの数字の要素が間に入ると、
+                # 2つのテキストボックスに分けた「鈴木」「一郎」がつながらない
+                text += "\n" + html.unescape("".join(re.findall(r"<(?:\w+:)?t(?:\s[^>]*)?>([^<]*)</(?:\w+:)?t>", xml)))
                 # ふりがな（Wordのルビ w:rt、Excelの読み rPh）は文字の間に挟まるので、
                 # 除いた形でも見る（「鈴木」+「すずき」+「一郎」でも「鈴木一郎」と分かる）
                 text += "\n" + html.unescape(_TAG.sub("", _READING.sub("", xml)))

@@ -2284,6 +2284,9 @@ def _sweep_ooxml_literals(path: Path, rules: list[MaskRule]) -> int:
     return total
 
 
+_OOXML_RUN_TEXT = re.compile(r"<(?:\w+:)?(?:t|delText)(?:\s[^>]*)?>([^<]*)</(?:\w+:)?(?:t|delText)>")
+
+
 def _iter_ooxml_all_part_texts(source):
     """全XMLパートの文字と属性値を (パート名, 文字列) で列挙する（マスク後検査の安全網）"""
     import html
@@ -2317,7 +2320,10 @@ def _iter_ooxml_all_part_texts(source):
                 # Base64 の形で入った値（vt:blob・o:gfxdata 等）も戻して調べる
                 texts += _xml_b64_readings(xml)
                 # タグで分割された値も見つかるよう、文字は連結しても調べる
-                yield name, "\n".join(texts) + "\n" + "".join(_OOXML_TEXT_SEGMENT.findall(xml))
+                # 文字の要素（w:t・a:t・t 等）だけをつないだ形も（図形の位置など数字の要素が間に入ると、2つの
+                # テキストボックス・図形に分けた「鈴木」「一郎」がつながらない。128周目）
+                runs = html.unescape("".join(_OOXML_RUN_TEXT.findall(xml)))
+                yield name, "\n".join(texts) + "\n" + "".join(_OOXML_TEXT_SEGMENT.findall(xml)) + "\n" + runs
     except (zipfile.BadZipFile, OSError):
         return
 
@@ -6196,6 +6202,43 @@ def _docx_textbox_paragraphs(doc):
                 yield Paragraph(p, doc)
 
 
+_MC_FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+
+def _docx_text_box_pairs(root):
+    """続けて置いた2つのテキストボックス（w:txbxContent）の組。互換用の写し（mc:Fallback の中の VML）は
+    写しどうしで組にする（本物と写しを組にすると、本物どうしが組にならない）。並べ方は分からないので
+    両方の向きで"""
+    tag = f"{{{_W_NS}}}txbxContent"
+    groups: dict[bool, list] = {True: [], False: []}
+    for box in root.iter(tag):
+        in_fallback = any(a.tag == _MC_FALLBACK_TAG for a in box.iterancestors())
+        if any(a.tag == tag for a in box.iterancestors()):
+            continue  # テキストボックスの中のテキストボックス
+        groups[in_fallback].append(box)
+    for boxes in groups.values():
+        for a, b in zip(boxes, boxes[1:]):
+            yield a, b
+            yield b, a
+
+
+def _text_box_nodes(box) -> list:
+    return [n for p in box.iter(f"{{{_W_NS}}}p") for n in _paragraph_text_nodes(p)]
+
+
+def _replace_across_text_boxes(root, rules: list[MaskRule]) -> int:
+    """2つのテキストボックスに分けて入れた値（「鈴木」「一郎」。128周目: マスクもマスク後検査も素通りしていた）"""
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    total = 0
+    for a, b in list(_docx_text_box_pairs(root)):
+        na, nb = _text_box_nodes(a), _text_box_nodes(b)
+        if na and nb:
+            total += _replace_in_text_nodes(na + nb, literal_rules)
+    return total
+
+
 def _iter_docx_texts(source):
     """DOCXの全テキストを (場所の説明, 文字列) で列挙する。
 
@@ -6239,6 +6282,10 @@ def _iter_docx_texts(source):
             yield from paragraphs_of(f"セクション{i} {name}", part.paragraphs)
 
     yield from paragraphs_of("テキストボックス", _docx_textbox_paragraphs(doc))
+    for a, b in _docx_text_box_pairs(doc.element):  # 2つのテキストボックスに分けて入れた値
+        text = "".join(n.text or "" for n in _text_box_nodes(a) + _text_box_nodes(b))
+        if text.strip():
+            yield "並んだテキストボックス", text
 
     yield from _iter_docx_part_texts(source)
 
@@ -6537,6 +6584,7 @@ def _mask_docx_parts(path: Path, rules: list[MaskRule]) -> int:
                     n += _replace_in_text_nodes(nodes, rules)
             n += _replace_across_paragraphs(root, f"{{{_W_NS}}}p", _paragraph_text_nodes, rules)
             n += _replace_across_table_cells(root, _W_NS, ("p",), _paragraph_text_nodes, rules)
+            n += _replace_across_text_boxes(root, rules)
             for el in root.iter():
                 for key, val in list(el.attrib.items()):
                     if _local_name(key) in _DOCX_PERSON_ATTRS and val:
@@ -8337,6 +8385,53 @@ _P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
+def _replace_across_shapes(root, rules: list[MaskRule]) -> int:
+    """並べた2つのテキストボックス・図形に分けて入れた値（「鈴木」「一郎」。128周目）を置き換える。
+    同じ入れ物の中の図形を、ファイルの中の順と、画面の並び（上→下・左→右）の順の両方で見て、
+    続く2つの図形の文字をつないで値そのもののルールだけを照合する（表のセル・段落をまたぐ場合と同じ）"""
+    literal_rules = [r for r in rules if r.literal]
+    if not literal_rules:
+        return 0
+    p_tag, off_tag = f"{{{_A_NS}}}p", f"{{{_A_NS}}}off"
+
+    def nodes(sp):
+        out = []
+        for body in sp:
+            if _local_name(body.tag) == "txBody":
+                for para in body.iter(p_tag):
+                    out += _drawingml_paragraph_nodes(para)
+        return out
+
+    def pos(sp):
+        for off in sp.iter(off_tag):
+            try:
+                return int(off.get("y", "0")), int(off.get("x", "0"))
+            except ValueError:
+                break
+        return 0, 0
+
+    total = 0
+    for tree in root.iter():
+        if not isinstance(tree.tag, str) or _local_name(tree.tag) not in ("spTree", "grpSp", "wsDr"):
+            continue
+        # Excel の図形（xdr:wsDr）は、置き場所（xdr:twoCellAnchor 等）の中に図形がある
+        kids = [k for c in tree for k in c] if _local_name(tree.tag) == "wsDr" else list(tree)
+        shapes = [c for c in kids if isinstance(c.tag, str) and _local_name(c.tag) == "sp" and nodes(c)]
+        if len(shapes) < 2:
+            continue
+        orders = [shapes, sorted(shapes, key=pos)]
+        done = set()
+        for order in orders:
+            for a, b in zip(order, order[1:]):
+                if (id(a), id(b)) in done:
+                    continue
+                done.add((id(a), id(b)))
+                na, nb = nodes(a), nodes(b)
+                if na and nb:
+                    total += _replace_in_text_nodes(na + nb, literal_rules, preserve_space=False)
+    return total
+
+
 def _drawingml_paragraph_nodes(p_element) -> list:
     """DrawingML段落の文字要素(a:t)。a:r と a:fld（日付・スライド番号等）の中にある。
     数式（a14:m の中の m:t）の文字も並べて照合する"""
@@ -8516,6 +8611,7 @@ def _mask_drawingml_paragraphs(path: Path, prefix: str, rules: list[MaskRule]) -
                         n += _replace_in_text_nodes(nodes, rules, preserve_space=False)
                 n += _replace_across_paragraphs(root, marker.decode(), _drawingml_paragraph_nodes, rules,
                                                 preserve_space=False)
+                n += _replace_across_shapes(root, rules)
                 if n:
                     data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
                     total += n
@@ -8637,6 +8733,7 @@ def mask_pptx(input_path: Path, output_path: Path, rules: list[MaskRule],
                                         preserve_space=False)
         n += _replace_across_table_cells(root, _A_NS, ("txBody", "p"), _drawingml_paragraph_nodes, rules,
                                          preserve_space=False)
+        n += _replace_across_shapes(root, rules)
         if n:
             parts[name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             total += n
