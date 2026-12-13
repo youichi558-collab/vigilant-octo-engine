@@ -1532,6 +1532,11 @@ def mask_pdf(
             sx = pw / src_w if src_w else 1.0
             sy = ph / src_h if src_h else 1.0
             rect = fitz.Rect(r["x0"] * sx, r["y0"] * sy, r["x1"] * sx, r["y1"] * sy)
+            if src_w:
+                # プレビューで囲んだ範囲は、見えている向き（回転後）の座標。黒塗りは回転前の
+                # 座標で置くので戻す（戻さないと、回転したページでは別の場所が塗られ、
+                # 囲んだ文字が残っていた）。テキスト一覧の行（pdfW なし）は元から回転前の座標
+                rect = (rect * doc[pg].derotation_matrix).normalize()
             region_map.setdefault(pg, []).append(rect)
 
     hidden_rules = _pdf_metadata_rules(rules, line_texts)

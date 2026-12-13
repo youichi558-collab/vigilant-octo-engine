@@ -223,3 +223,136 @@ def test_reselect_same_file_reloads(page):
     page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
     _wait_loaded(page)
     assert sent, "同じファイルを選び直しても読み込まれない"
+
+
+# ---------- 7周目: ページの向き・大きさ・画像の形式 ----------
+
+def _visible_dark_ratio(pdf_path, page_index, rect):
+    """見えている向き（回転後）の座標 rect の、真っ黒に近い画素の割合"""
+    import io
+    import fitz
+    from PIL import Image
+    doc = fitz.open(str(pdf_path))
+    pix = doc[page_index].get_pixmap(dpi=72)  # 回転を反映した、見たままの画像
+    im = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+    mx, my = (rect[2] - rect[0]) * 0.1, (rect[3] - rect[1]) * 0.1
+    hist = im.crop((int(rect[0] + mx), int(rect[1] + my), int(rect[2] - mx), int(rect[3] - my))).histogram()
+    return sum(hist[:12]) / max(1, sum(hist))
+
+
+def _pdf_pages(tmp_path, specs):
+    """specs: [(幅, 高さ, 回転, 文字, cropbox or None)]。文字の見えている位置（回転後）を返す"""
+    import fitz
+    doc = fitz.open()
+    for w, h, rot, text, crop in specs:
+        p = doc.new_page(width=w, height=h)
+        p.insert_text((120, 220), text, fontsize=22)
+        if crop:
+            p.set_cropbox(fitz.Rect(*crop))
+        p.set_rotation(rot)
+    path = tmp_path / "mixed.pdf"
+    doc.save(str(path))
+    doc = fitz.open(str(path))
+    where = []
+    for i, (_w, _h, _rot, text, _c) in enumerate(specs):
+        p = doc[i]
+        r = p.search_for(text)[0] * p.rotation_matrix
+        where.append({"page": i, "x0": r.x0 - 6, "y0": r.y0 - 6, "x1": r.x1 + 6, "y1": r.y1 + 6})
+    return path, where
+
+
+@pytest.mark.parametrize("rot", [90, 180, 270])
+def test_region_on_rotated_page(page, tmp_path, rot):
+    """回転したページ（横向きにスキャンして回した図面等）で囲んだ所が、見えている同じ場所で塗られる"""
+    import fitz
+    path, where = _pdf_pages(tmp_path, [(595, 842, 0, "PLAIN-0001", None),
+                                        (595, 842, rot, "ROTATED-0425", None)])
+    page.set_input_files("#fileInput", _payload(path))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    from test_ui_browser import _drag_region
+    _drag_region(page, where[1])
+    out = _run(page, tmp_path)
+    doc = fitz.open(str(out))
+    assert "ROTATED-0425" not in doc[1].get_text(), "回転したページで囲んだ文字が残った"
+    r = where[1]
+    assert _visible_dark_ratio(out, 1, (r["x0"], r["y0"], r["x1"], r["y1"])) > 0.9
+
+
+def test_region_on_cropped_page(page, tmp_path):
+    """表示範囲（CropBox）がずれたページでも、囲んだ所が塗られる"""
+    import fitz
+    path, where = _pdf_pages(tmp_path, [(595, 842, 0, "CROPPED-0425", (40, 90, 560, 760))])
+    page.set_input_files("#fileInput", _payload(path))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    from test_ui_browser import _drag_region
+    _drag_region(page, where[0])
+    out = _run(page, tmp_path)
+    assert "CROPPED-0425" not in fitz.open(str(out))[0].get_text()
+
+
+def test_region_on_different_size_page(page, tmp_path):
+    """A4縦とA3横が混ざったPDFで、2ページ目（A3横）で囲んだ所が塗られる"""
+    import fitz
+    path, where = _pdf_pages(tmp_path, [(595, 842, 0, "PAGE-A4", None), (1191, 842, 0, "PAGE-A3-0425", None)])
+    page.set_input_files("#fileInput", _payload(path))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    from test_ui_browser import _drag_region
+    _drag_region(page, where[1])
+    out = _run(page, tmp_path)
+    assert "PAGE-A3-0425" not in fitz.open(str(out))[1].get_text()
+
+
+@pytest.mark.parametrize("fmt", ["BMP", "TIFF", "WEBP", "GIF"])
+def test_region_on_other_image_formats(page, tmp_path, fmt):
+    """BMP・TIFF・WEBP・GIF（静止画）でも、囲んだ所が塗られる"""
+    from PIL import Image
+    im = Image.new("RGB", (640, 400), (230, 230, 230))
+    src = tmp_path / f"img.{fmt.lower()}"
+    im.save(src, fmt)
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    region = {"page": 0, "x0": 100, "y0": 100, "x1": 400, "y1": 250}
+    from test_ui_browser import _drag_region
+    _drag_region(page, region)
+    out = _run(page, tmp_path)
+    assert _dark_ratio(out, region) > 0.9
+
+
+def test_large_image_region_position(page, tmp_path):
+    """大きな写真（4000×3000）でも、囲んだ所が同じ場所で塗られる"""
+    from PIL import Image
+    src = tmp_path / "big.jpg"
+    Image.new("RGB", (4000, 3000), (200, 210, 220)).save(src, quality=80)
+    page.set_input_files("#fileInput", _payload(src))
+    _wait_loaded(page)
+    region = {"page": 0, "x0": 2600, "y0": 1900, "x1": 3700, "y1": 2700}
+    from test_ui_browser import _drag_region
+    _drag_region(page, region)
+    out = _run(page, tmp_path)
+    assert _dark_ratio(out, region) > 0.9
+
+
+def test_animated_gif_is_refused_clearly(page, tmp_path):
+    """動くGIFは塗れない（コマごとに違う）。黙って1コマ目だけ塗らず、理由を出す"""
+    from PIL import Image
+    frames = [Image.new("RGB", (200, 100), c) for c in [(255, 0, 0), (0, 255, 0)]]
+    src = tmp_path / "anim.gif"
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=200, loop=0)
+    page.set_input_files("#fileInput", _payload(src))
+    page.wait_for_function("() => document.getElementById('errorBox').classList.contains('visible')", timeout=20_000)
+    assert page.text_content("#errorBox").strip()
+
+
+def test_text_line_check_on_rotated_page(page, tmp_path):
+    """回転したページでも、テキスト一覧でチェックした行が塗られる"""
+    import fitz
+    path, _ = _pdf_pages(tmp_path, [(595, 842, 90, "ROTLINE-0425", None)])
+    page.set_input_files("#fileInput", _payload(path))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    page.locator("#candidateList .candidate-item", has_text="ROTLINE-0425").locator("input").check()
+    out = _run(page, tmp_path)
+    assert "ROTLINE-0425" not in fitz.open(str(out))[0].get_text()
