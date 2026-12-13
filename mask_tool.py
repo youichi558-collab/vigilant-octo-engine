@@ -482,8 +482,8 @@ def _opaque_part_kind(name: str, data: bytes) -> str | None:
         return None
     if data.lstrip()[:1] == b"<":
         return None  # XML・SVG・HTML（全パートの掃除にかかる）
-    if "/embeddings/" in low or low.startswith("docprops/thumbnail"):
-        return None  # 埋め込みオブジェクト・プレビュー画像は別に扱う
+    if "/embeddings/" in low or low.startswith("docprops/thumbnail") or _ooxml_import_suffix(name):
+        return None  # 埋め込みオブジェクト・プレビュー画像・Word の取り込み部分（altChunk）は別に扱う
     if data.startswith(_IMAGE_MAGIC) or data[40:44] == b" EMF" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
         return None
     if low.endswith(_FONT_SUFFIXES):
