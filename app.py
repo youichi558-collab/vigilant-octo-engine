@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, person_name_parts
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -108,7 +108,42 @@ def build_pattern_rules(form: dict, pattern_rules: list) -> list[MaskRule]:
     return rules
 
 
-def build_literal_rules(entries: list[tuple[str, str]]) -> list[MaskRule]:
+# 氏名・住所を入れる欄（mask_config.yaml の key）と、検出候補の種類
+PERSON_KEYS = ("customer_person", "own_person")
+ADDRESS_KEYS = ("customer_address",)
+PERSON_LABELS = ("個人名", "担当者名", "会社名/個人名")
+ADDRESS_LABELS = ("住所",)
+
+
+def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+    """(値, ラベル, 種類) から、別の書き方も消すための値と正規表現を作る。
+
+    氏名は文書中で姓だけ・名だけで書かれることが多い（「鈴木様」「一郎さん」）。
+    住所は丁目番地とハイフン、都道府県・市の省略、ビル名の有無で書き方が変わる。
+    入れた書き方1つだけでは、残りの書き方がそのまま社外に出る。
+    戻り値は (追加の値, 住所の正規表現 (値, ラベル, 正規表現))。"""
+    extra, regexes = [], []
+    for val, label, kind in entries:
+        if kind == "person":
+            extra += [(p, label) for p in person_name_parts(val)]
+        elif kind == "address":
+            pat = address_pattern(val)
+            if pat:
+                regexes.append((val, label, pat))
+            extra += [(p, label) for p in address_extra_values(val)]
+    return extra, regexes
+
+
+def entry_kind(key: str = "", label: str = "") -> str:
+    if key.startswith(PERSON_KEYS) or label in PERSON_LABELS:
+        return "person"
+    if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:
+        return "address"
+    return ""
+
+
+def build_literal_rules(entries: list[tuple[str, str]],
+                        regexes: list[tuple[str, str, str]] = ()) -> list[MaskRule]:
     """値そのものを消すルールを、長い値から順に適用されるよう並べて返す。
 
     ルールは上から順に置換されるため、短い値が先だと長い値の一部しか消えない
@@ -117,11 +152,14 @@ def build_literal_rules(entries: list[tuple[str, str]]) -> list[MaskRule]:
     """
     rules = []
     seen = set()
-    for val, label in sorted(entries, key=lambda x: len(x[0]), reverse=True):
-        if val in seen:
+    # 住所の正規表現は、同じ住所の値そのものより先に（より広く一致するので）当てる
+    items = [(val, label, pat, 1) for val, label, pat in regexes] + \
+            [(val, label, None, 0) for val, label in entries]
+    for val, label, pat, is_re in sorted(items, key=lambda x: (len(x[0]), x[3]), reverse=True):
+        if pat is None and val in seen:
             continue
         seen.add(val)
-        rules.append(MaskRule(pattern=re.compile(tolerant_pattern(val)), label=label, literal=True))
+        rules.append(MaskRule(pattern=re.compile(pat or tolerant_pattern(val)), label=label, literal=True))
     return rules
 
 
@@ -226,6 +264,10 @@ def process():
 
     auto_scan_vals = []
     literal_entries = collect_entered_values(request.form, config["value_rules"])
+    kinded = [(part.strip(), r["label"], entry_kind(key=r["key"]))
+              for i, r in enumerate(config["value_rules"])
+              for part in {request.form.get(f"val_{i}", ""),
+                           *VALUE_SEPARATORS.split(request.form.get(f"val_{i}", ""))}]
     for item in auto_scan_candidates:
         val = str(item.get("value", "")).strip()
         if not val:
@@ -236,9 +278,14 @@ def process():
         base_label = {"姓のみ": "個人名"}.get(base_label, base_label)
         auto_scan_vals.append(val)
         literal_entries.append((val, f"《{base_label}》"))
+        kinded.append((val, f"《{base_label}》", entry_kind(label=base_label)))
+
+    # 氏名の姓だけ・名だけ、住所の別の書き方も消す
+    extra, address_regexes = expand_name_address([k for k in kinded if k[0] and k[2]])
+    literal_entries += extra
 
     # 値そのものを消すルールを先に（長い値から）、書式パターンは設定順で後に適用する
-    rules = build_literal_rules(literal_entries) + build_pattern_rules(
+    rules = build_literal_rules(literal_entries, address_regexes) + build_pattern_rules(
         request.form, config["pattern_rules"])
 
     image_xrefs = [int(x) for x in request.form.getlist("img_xref") if x.isdigit()]

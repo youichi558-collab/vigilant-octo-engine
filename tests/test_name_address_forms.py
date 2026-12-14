@@ -1,0 +1,134 @@
+"""氏名・住所が、入れた値と違う書き方で文書にあっても消えること（普段の使い方での素通り）
+
+- 氏名: 「鈴木一郎」を入れても、文書には「鈴木様」「一郎さん」のように姓だけ・名だけで書かれる
+- 住所: 「1丁目2番3号」と「1-2-3」、都道府県・市の省略、全角・漢数字、ビル名だけの記載
+- 検出候補: 都道府県を書かない住所、前に語が付いた「先日鈴木様」の姓
+画面と同じ /process に送り、マスク後のファイルを独立した方法（leak_check）で調べる。
+"""
+import io
+import json
+
+import pytest
+from docx import Document
+from openpyxl import Workbook
+
+from leak_check import ooxml_leaks, pdf_leaks
+
+LINES = [
+    "瑞穂野ケミカル株式会社 御中",
+    "生産技術部 鈴木一郎様",
+    "〒100-0005 東京都千代田区丸の内1丁目2番3号 丸の内ビル5F",
+    "先日鈴木様よりご依頼の件、一郎さんにも確認済みです。",
+    "担当: 鈴木 一郎",
+    "納入場所: 千代田区丸の内1-2-3",
+    "送付先: 丸の内一丁目2番3号",
+    "別紙: 丸の内１－２－３",
+    "会議室: 丸の内ビル5F",
+]
+
+# 候補だけで使う文書（入力欄を使わない）
+CAND_LINES = [
+    "工場: 神奈川県横浜市港北区新横浜2-5-10",
+    "倉庫: 川崎市中原区小杉町3丁目264番地",
+    "大阪支店: 大阪市北区梅田3-1-1 グランフロント",
+    "本社: 架空県みずほ野市北町3丁目7番地",
+    "打合せ: 先日佐藤様より連絡あり。佐藤課長、山本部長が出席。",
+]
+
+
+@pytest.fixture
+def client():
+    from app import app
+    app.config["TESTING"] = True
+    return app.test_client()
+
+
+def field_index(key):
+    import app
+    keys = [r["key"] for r in app.parse_config(app.CONFIG_PATH)["value_rules"]]
+    return keys.index(key)
+
+
+def make(path, lines):
+    if path.suffix == ".docx":
+        d = Document()
+        for t in lines:
+            d.add_paragraph(t)
+        d.save(path)
+    elif path.suffix == ".xlsx":
+        wb = Workbook()
+        for i, t in enumerate(lines, 1):
+            wb.active.cell(i, 1, t)
+        wb.save(path)
+    elif path.suffix == ".pdf":
+        import fitz
+        doc = fitz.open()
+        page = doc.new_page()
+        for i, t in enumerate(lines):
+            page.insert_text((40, 60 + 24 * i), t, fontname="japan", fontsize=11)
+        doc.save(path)
+    else:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def leaks(path, secrets):
+    if path.suffix == ".pdf":
+        return pdf_leaks(path, secrets)
+    if path.suffix == ".txt":
+        text = path.read_text(encoding="utf-8")
+        return [s for s in secrets if s in text]
+    return ooxml_leaks(path, secrets)
+
+
+def run(client, tmp_path, name, lines, form):
+    src = make(tmp_path / name, lines)
+    data = dict(form)
+    data["file"] = (io.BytesIO(src.read_bytes()), name)
+    resp = client.post("/process", data=data, content_type="multipart/form-data")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    out = tmp_path / ("out_" + name)
+    out.write_bytes(resp.data)
+    return out
+
+
+SUFFIXES = ["in.docx", "in.xlsx", "in.pdf", "in.txt"]
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_entered_name_and_address_other_forms(client, tmp_path, name):
+    form = {f"val_{field_index('customer_person1')}": "鈴木一郎",
+            f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"}
+    out = run(client, tmp_path, name, LINES, form)
+    found = leaks(out, ["鈴木", "一郎", "丸の内", "千代田区"])
+    assert not found, found
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_candidates_cover_addresses_and_surnames(client, tmp_path, name):
+    from mask_tool import scan_text_candidates
+    cands = scan_text_candidates("\n".join(LINES + CAND_LINES))
+    out = run(client, tmp_path, name, LINES + CAND_LINES,
+              {"auto_scan_candidates": json.dumps(cands, ensure_ascii=False)})
+    found = leaks(out, ["鈴木", "一郎", "丸の内", "千代田区", "港北区", "新横浜", "中原区", "小杉町",
+                        "梅田", "グランフロント", "みずほ野市", "北町", "佐藤", "山本"])
+    assert not found, found
+
+
+def test_company_name_after_surname_is_not_split():
+    """「山田工業」の『工業』を名とみなして、文書中の『工業』を全部消さない"""
+    from mask_tool import person_name_parts
+    assert person_name_parts("山田工業") == []
+    assert person_name_parts("鈴木建設") == []
+    assert person_name_parts("鈴木一郎") == ["鈴木", "一郎"]
+    assert person_name_parts("中村 さくら") == ["中村", "さくら"]
+
+
+def test_address_numbers_do_not_match_longer_numbers():
+    """番地 1-2-3 が 11-2-3 や 1-2-35 の一部にだけ一致して、違う住所を消さない"""
+    import re
+    from mask_tool import address_pattern
+    p = address_pattern("東京都千代田区丸の内1丁目2番3号")
+    assert re.search(p, "丸の内1-2-3")
+    assert not re.search(p, "丸の内11-2-3")
+    assert not re.search(p, "丸の内1-2-35")

@@ -3570,6 +3570,11 @@ _TITLE_SUFFIXES = [
 ]
 _TITLE_ALT = "|".join(sorted(_TITLE_SUFFIXES, key=len, reverse=True))
 
+# 住所の後ろに空白を挟んで続くビル名（「… 1-2-3 丸の内ビル5F」）。住所と同じく所在地を示す。
+# ひらがな・数字で始まるもの（文の続き・電話番号）や TEL/FAX の見出しは取り込まない
+_ADDR_BUILDING_TAIL = (r"(?:[ 　]+(?!TEL|FAX|ＴＥＬ|ＦＡＸ|Tel|電話|〒)"
+                       r"[^\s、。,，ぁ-ん0-9０-９:：][^\s、。,，:：]{1,29})?")
+
 # スキャン用パターン（会社名・住所は新規、その他は既存パターンから値を拾う）
 # 末尾に (?P<v>...) のような明示グループがある場合はその部分のみ、なければ全体一致を候補値とする
 SCAN_PATTERNS = [
@@ -3593,7 +3598,12 @@ SCAN_PATTERNS = [
                r"|三重県|熊本県|鹿児島県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県"
                r"|石川県|山形県|富山県|秋田県|香川県|和歌山県|山梨県|福島県|徳島県|高知県"
                r"|島根県|宮崎県|鳥取県|福井県|佐賀県|沖縄県)"
-               r"[\S]{1,60}(?:市|区|町|村)[\S]{1,40}"),
+               r"[\S]{1,60}(?:市|区|町|村)[\S]{1,40}" + _ADDR_BUILDING_TAIL),
+    # 都道府県を書かない住所（「千代田区丸の内1-2-3」「横浜市港北区新横浜2-5-10」）。
+    # 番地は「1-2」「1丁目」「264番地」のように区切りまで要ることにする（「都市計画2号機」等を拾わない）
+    ("住所",   r"(?<![一-龥ァ-ヶー])(?:[一-龥]{2,3}[都道府県][一-龥ぁ-んァ-ヶー]{1,6}|[一-龥]{1,5})(?:市|区|郡)(?:[一-龥]{1,5}(?:区|町|村))?[一-龥ァ-ヶーの]{1,10}?"
+               r"[0-9０-９一二三四五六七八九十]+[ 　]*(?:丁目|番地|番|[\-－‐−])"
+               r"(?:[ 　]*[0-9０-９一二三四五六七八九十]+(?:[ 　]*(?:丁目|番地|番|号|[\-－‐−]))?)*" + _ADDR_BUILDING_TAIL),
     # 数字の形の候補は、前後が英数字・ハイフンに続く場合は拾わない（注文番号・図番の一部を
     # 切り出さない。例: PO-2025-08812 の「025-0881」）。候補は最初からチェックされるため
     ("電話番号", r"(?<![0-9A-Za-z\-－])0\d{1,4}[\-－]\d{1,4}[\-－]\d{4}(?![0-9\-－])"),
@@ -3639,7 +3649,141 @@ SCAN_PATTERNS = [
     # 1文字姓（森・林・東・南・谷 等）は普通名詞と紛れて誤検出が多すぎるため対象外。
     ("姓のみ(推定)",
      rf"(?<![一-龥々])(?:{_SURNAME_MULTICHAR_ALT})(?:(?=[ 　]?(?:{_TITLE_ALT}))|(?![ 　]?[一-龥ァ-ヶー]))"),
+    # 「先日鈴木様」「本日佐藤さん」のように前に語が付いていても、敬称・役職が続く姓は拾う
+    # （上の「様」のパターンは「先日鈴木」までを1つとして拾い、姓だけで書かれた所が残る）
+    ("姓のみ(推定)",
+     rf"(?<=[一-龥々])(?:{_SURNAME_MULTICHAR_ALT})(?=[ 　]?(?:様|さん|殿|氏|課長|部長|係長|主任|社長|専務|常務|所長|工場長))"),
 ]
+
+
+
+# ---- 入力・選択された氏名と住所から、文書中の別の書き方も消すための補助 ----
+# 氏名は文書の中で「鈴木様」「一郎さん」のように姓だけ・名だけで書かれることが多い。
+# 住所は「1丁目2番3号」「1-2-3」、都道府県・市の省略、ビル名の有無で書き方が変わる。
+# 入力された1つの書き方だけを消すと、残りの書き方がそのまま社外に出てしまう。
+
+_PREFECTURE_RE = (r"(?:北海道|東京都|大阪府|京都府|神奈川県|埼玉県|千葉県|愛知県|福岡県|兵庫県"
+                  r"|静岡県|茨城県|広島県|宮城県|新潟県|長野県|岐阜県|栃木県|群馬県|岡山県"
+                  r"|三重県|熊本県|鹿児島県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県"
+                  r"|石川県|山形県|富山県|秋田県|香川県|和歌山県|山梨県|福島県|徳島県|高知県"
+                  r"|島根県|宮崎県|鳥取県|福井県|佐賀県|沖縄県)")
+_KANJI_DIGITS = "〇一二三四五六七八九"
+_ADDR_NUM_CHARS = r"0-9０-９〇一二三四五六七八九十百"
+_ADDR_SEP = r"(?:丁目|番地|番|号|の|[\-－‐‑‒–—―−ー])"
+
+
+def _kanji_number(n: int) -> list[str]:
+    """数を漢数字の書き方にする（12 → 十二・一二）"""
+    if n <= 0 or n >= 1000:
+        return []
+    forms = ["".join(_KANJI_DIGITS[int(d)] for d in str(n))]
+    h, t, o = n // 100, n // 10 % 10, n % 10
+    w = (("" if h == 1 else _KANJI_DIGITS[h]) + "百" if h else "") \
+        + (("" if t == 1 else _KANJI_DIGITS[t]) + "十" if t else "") \
+        + (_KANJI_DIGITS[o] if o else "")
+    if w not in forms:
+        forms.append(w)
+    return forms
+
+
+def _kanji_to_int(s: str) -> int | None:
+    s = unicodedata.normalize("NFKC", s)
+    if s.isdigit():
+        return int(s)
+    if all(c in _KANJI_DIGITS for c in s):
+        return int("".join(str(_KANJI_DIGITS.index(c)) for c in s))
+    total, cur = 0, 0
+    for c in s:
+        if c in _KANJI_DIGITS:
+            cur = _KANJI_DIGITS.index(c)
+        elif c in "十百":
+            total += (cur or 1) * (10 if c == "十" else 100)
+            cur = 0
+        else:
+            return None
+    return total + cur
+
+
+def _addr_number_regex(n: int) -> str:
+    """番地の数を、半角・全角・漢数字のどの書き方でも一致させる"""
+    forms = [str(n), str(n).translate(str.maketrans("0123456789", "０１２３４５６７８９"))]
+    forms += _kanji_number(n)
+    # 前後に数字が続く所（12 の中の 1 等）には一致させない
+    return rf"(?<![{_ADDR_NUM_CHARS}])(?:{'|'.join(map(re.escape, forms))})(?![{_ADDR_NUM_CHARS}])"
+
+
+def address_pattern(value: str) -> str | None:
+    """住所の値から、書き方の違い（都道府県・市区郡の省略、丁目番地号⇔ハイフン、
+    全角・漢数字、ビル名の有無）にも一致する正規表現を作る。住所らしくなければ None"""
+    v = _compose_marks(value.strip())
+    m = re.search(rf"[{_ADDR_NUM_CHARS}]", v)
+    if not m or m.start() == 0:
+        return None
+    head, tail = v[:m.start()], v[m.start():]
+    head = head.strip(" 　")
+    # 都道府県・市区郡の区切りごとに省略できるようにする（町名は必ず要る）
+    pref = re.match(_PREFECTURE_RE, head) or re.match(r"[一-龥]{2,3}[都道府県](?=.)", head)
+    pref_part = ""
+    if pref:
+        pref_part = tolerant_pattern(pref.group(0))
+        head = head[pref.end():]
+    units = re.findall(r".+?(?:市|区|郡)(?=.)", head)
+    town = head[sum(map(len, units)):]
+    if not town or not (pref or units or re.search(r"[町村]", town)):
+        return None
+    # 番地部分: 数と区切りに分け、区切りはどの書き方でもよいことにする
+    num_m = re.match(rf"(?:[{_ADDR_NUM_CHARS}]+[ 　]*{_ADDR_SEP}*[ 　]*)+", tail)
+    nums_text = num_m.group(0) if num_m else ""
+    rest = tail[len(nums_text):].strip(" 　")
+    nums = [_kanji_to_int(x) for x in re.findall(rf"[{_ADDR_NUM_CHARS}]+", nums_text)]
+    if not nums or None in nums:
+        return None
+    sep = rf"[ 　]*{_ADDR_SEP}+[ 　]*"
+    num_re = sep.join(_addr_number_regex(n) for n in nums) + rf"(?:[ 　]*(?:号|番地?))?"
+    out = (f"(?:{pref_part}[ 　]*)?" if pref_part else "")
+    out += "".join(f"(?:{tolerant_pattern(u)}[ 　]*)?" for u in units)
+    out += tolerant_pattern(town) + r"[ 　]*" + num_re
+    if rest:
+        out += rf"(?:[ 　]*{tolerant_pattern(rest)})?"
+    return out
+
+
+def address_extra_values(value: str) -> list[str]:
+    """住所の後ろに付いたビル名等は、住所と離れて単独で書かれることもある"""
+    v = value.strip()
+    m = re.search(rf"[{_ADDR_NUM_CHARS}]+(?:[ 　]*{_ADDR_SEP}*[ 　]*[{_ADDR_NUM_CHARS}]*)*{_ADDR_SEP}?", v)
+    if not m:
+        return []
+    rest = v[m.end():].strip(" 　")
+    return [rest] if len(rest) >= 3 and not re.fullmatch(r"[\d\W_A-Za-z]+", rest) else []
+
+
+_PERSON_PART = r"[一-龥々ァ-ヶーぁ-ん]"
+# 姓の後ろに続いても名ではない語（「山田工業」「鈴木建設」は社名）
+_NOT_GIVEN_NAME = ("工業|電機|電気|製作|工作|鉄工|精機|機械|産業|技研|工機|製鋼|化成|化学|商会|商事|樹脂|金属"
+                   "|建設|工務|設計|設備|興業|組|店|社|屋|園|堂|会|館|局|課|部|係|室|所|科|班|工場|事務")
+
+
+def person_name_parts(value: str) -> list[str]:
+    """氏名の値から、姓だけ・名だけで書かれた所も消すための部分を返す。
+
+    姓と名の間に空白があればそこで、無ければ姓の辞書で区切る。
+    1文字の部分（「林」「誠」等）は一般の語に紛れて関係ない所まで消えるので返さない。"""
+    v = _compose_marks(value.strip())
+    v = re.sub(rf"(?:{_TITLE_ALT})$", "", v).strip(" 　")
+    parts = re.split(r"[ 　 ]+", v)
+    if len(parts) == 2 and all(re.fullmatch(rf"{_PERSON_PART}{{1,5}}", p) for p in parts):
+        pass
+    elif len(parts) == 1 and re.fullmatch(rf"{_PERSON_PART}{{3,7}}", v):
+        m = re.match(rf"(?:{_SURNAME_ALT})", v)
+        given = v[m.end():] if m else ""
+        if not m or not re.fullmatch(r"[一-龥々ァ-ヶーぁ-ん]{1,4}", given) \
+                or re.match(rf"(?:{_TITLE_ALT})", given) or re.search(_NOT_GIVEN_NAME, given):
+            return []
+        parts = [m.group(0), given]
+    else:
+        return []
+    return [p for p in parts if len(p) >= 2]
 
 
 def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) -> list[dict]:
