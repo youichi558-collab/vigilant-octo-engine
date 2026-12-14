@@ -4759,6 +4759,10 @@ def _mask_pdf_marked_content(doc, rules: list[MaskRule]) -> int:
     return total
 
 
+_PDF_AA_EVENTS = ("O", "C", "K", "F", "V", "Fo", "Bl", "PO", "PC", "PV", "PI", "E", "X", "D", "U",
+                  "WC", "WS", "DS", "WP", "DP")
+
+
 def _remove_pdf_javascript(doc) -> int:
     """JavaScript（開いたとき・欄の計算・ボタン等）を取り除く。中で文字を組み立てられるので
     検査しきれず、値を隠しても表示のときに作り直されることがあるため"""
@@ -4785,6 +4789,18 @@ def _remove_pdf_javascript(doc) -> int:
             doc.xref_set_key(xref, "S", "/Named")
             doc.xref_set_key(xref, "N", "/NoOp")
             removed += 1
+        # 辞書の中にじかに書いた動作（/OpenAction <</S /JavaScript /JS 7 0 R>>・注釈の /A・/AA の各場面）。
+        # 別のオブジェクトにした動作しか見ていなかったため、中の文字ごと残っていた（129周目）
+        # 別のオブジェクトを指しているもの（7 0 R）は、そのオブジェクトを上で扱う
+        paths = [k for k in ("OpenAction", "A", "Next") if k in keys and doc.xref_get_key(xref, k)[0] == "dict"]
+        if "AA" in keys and doc.xref_get_key(xref, "AA")[0] == "dict":
+            paths += [f"AA/{k}" for k in _PDF_AA_EVENTS if doc.xref_get_key(xref, f"AA/{k}")[0] == "dict"]
+        for path in paths:
+            if doc.xref_get_key(xref, f"{path}/S") == ("name", "/JavaScript"):
+                doc.xref_set_key(xref, f"{path}/JS", "null")
+                doc.xref_set_key(xref, f"{path}/S", "/Named")
+                doc.xref_set_key(xref, f"{path}/N", "/NoOp")
+                removed += 1
     if removed:
         _warn(f"JavaScript（{removed}件）を取り除きました（中の文字を検査・マスクしきれないため。"
               "開いたときの動作・入力欄の自動計算などは動かなくなります）")
