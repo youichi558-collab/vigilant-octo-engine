@@ -5389,6 +5389,42 @@ def _remove_pdf_attachments(doc) -> int:
         for annot in list(page.annots(types=[fitz.PDF_ANNOT_FILE_ATTACHMENT]) or []):
             page.delete_annot(annot)
             removed += 1
+    # 添付の一覧・添付の注釈の外から指したファイルの中身（PDF/A-3・電子帳票の関連ファイル /AF、
+    # 別の文書を開く動作 /GoToE の中にじかに書いたもの 等。130周目: 中身がそのまま残っていた）
+    # 上で消した添付の中身は、どこからも指されない残りかすとして保存のときに落ちる。数えないよう、
+    # どこかから指されているもの（とカタログ・ページ）が指すものだけを数える
+    sources = {}
+    for xref in range(1, doc.xref_length()):
+        try:
+            sources[xref] = doc.xref_object(xref, compressed=True)
+        except Exception:  # noqa: BLE001
+            continue
+    live, todo = set(), [doc.pdf_catalog()]
+    while todo:  # カタログからたどれるもの
+        x = todo.pop()
+        if x in live or x not in sources:
+            continue
+        live.add(x)
+        todo += [int(r) for r in re.findall(r"(\d+) 0 R", sources[x])]
+    referenced = live
+    contents: dict[int, bool] = {}
+    for xref, src in sources.items():
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Type") == ("name", "/EmbeddedFile"):
+                contents.setdefault(xref, xref in referenced)
+        except Exception:  # noqa: BLE001
+            continue
+        if "/EF" in src:
+            for m in re.finditer(r"/EF\s*<<(.*?)>>", src, re.S):
+                for r in re.findall(r"(\d+) 0 R", m.group(1)):
+                    contents[int(r)] = contents.get(int(r), False) or xref in live
+    for xref, counted in sorted(contents.items()):
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_stream_raw(xref):
+                doc.update_stream(xref, b"")
+                removed += int(counted)
+        except Exception:  # noqa: BLE001
+            continue
     if removed:
         _warn(f"添付ファイル {removed} 件を取り除きました（中身をマスクできないため）。"
               "必要なら元の添付ファイルを別途マスクしてください")
