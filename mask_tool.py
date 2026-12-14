@@ -2459,11 +2459,13 @@ _HUMAN_OWNER_ATTRS = {"alias": {"val"}, "tag": {"val"}, "docVar": {"val"}, "list
                       "section": {"name"}, "custShow": {"name"},
                       # 123周目: スライド・レイアウトの名前、テーマの名前、ユーザー設定の文書プロパティの名前・
                       # アドインの設定値、段落番号の書式（「第%1条」等）
-                      "cSld": {"name"}, "theme": {"name"}, "property": {"name", "value"}, "lvlText": {"val"}}
+                      "cSld": {"name"}, "theme": {"name"}, "property": {"name", "value"}, "lvlText": {"val"},
+                      # 132周目: Excel の表の列名（見出しのセルと同じ文字でないと Excel が修復する）・表示形式に書いた文字
+                      "tableColumn": {"name"}, "numFmt": {"formatCode"}}
 _HUMAN_ATTR_HINT = re.compile(rb'\s(?:\w+:)?(?:descr|tooltip|prompt|error|promptTitle|errorTitle|title|name)="'
                               rb'|<(?:\w+:)?(?:alias|tag|docVar|listItem|default|helpText|statusText|cfRule|attr'
                               rb'|connectString|query|udl|table|mailSubject|name|permStart|scenario|inputCells'
-                              rb'|section|custShow|cSld|theme|property|lvlText)\b')
+                              rb'|section|custShow|cSld|theme|property|lvlText|tableColumn|numFmt)\b')
 
 
 # ピボットテーブル・スライサー・タイムラインは、元の表の値を属性に写して持つ（元データの s v="…"・項目名 n・
@@ -9023,7 +9025,10 @@ def as_modern(filename: str, raw: bytes) -> tuple[str, bytes]:
 _GENERIC_AUTHORS = {"user", "users", "admin", "administrator", "owner", "author", "unknown", "guest",
                     "windows user", "microsoft office user", "office user", "作成者", "ユーザー", "pc",
                     "windows ユーザー"}
-_AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|displayName|userName)="([^"]+)"')
+_AUTHOR_ATTR = re.compile(r'\s(?:\w+:)?(?:author|userName)="([^"]+)"')
+# displayName は Excel の人（xl/persons/）のものだけ。表（xl/tables/）の displayName は表の名前で、
+# 人の名前として集めると「T1」等がファイル全体で《作成者》に置き換わっていた（132周目）
+_AUTHOR_DISPLAY_ATTR = re.compile(r'<(?:\w+:)?person\b[^>]*?\sdisplayName="([^"]+)"')
 # 名前を name 属性に持つ要素。chgData は PowerPoint の共同編集の変更履歴（ppt/changesInfos/）、
 # userInfo は Excel の共有ブックの利用者一覧
 _AUTHOR_NAME_ATTR = re.compile(r'<(?:\w+:)?(?:cmAuthor|author|person|chgData|userInfo)\b[^>]*?\sname="([^"]+)"')
@@ -9077,7 +9082,7 @@ def _collect_author_names(path: Path) -> list[str]:
                     xml = z.read(name).decode("utf-8", "ignore")
                     if name == "docProps/core.xml" or any(k in xml for k in (
                             "author", "displayName", "chgData", "userName", "userInfo", "Author")):
-                        for pat in (_AUTHOR_ATTR, _AUTHOR_NAME_ATTR, _AUTHOR_ELEM):
+                        for pat in (_AUTHOR_ATTR, _AUTHOR_NAME_ATTR, _AUTHOR_ELEM, _AUTHOR_DISPLAY_ATTR):
                             names.update(_html.unescape(m) for m in pat.findall(xml))
                     for uid in _USER_ID_ATTR.findall(xml):
                         names.update(_EMAIL.findall(_html.unescape(uid)))
