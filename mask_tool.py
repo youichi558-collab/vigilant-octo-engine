@@ -2381,10 +2381,11 @@ def _audit_xlsx_formula_texts(source, regex_rules) -> list[dict]:
     try:
         with zipfile.ZipFile(source) as z:
             for name in z.namelist():
-                if not (name.endswith(".xml") and (name.startswith("xl/worksheets/") or "/charts/" in name)):
+                if not (name.endswith(".xml") and (name.startswith("xl/worksheets/") or "/charts/" in name
+                                                   or name == "xl/workbook.xml")):
                     continue
                 xml = z.read(name).decode("utf-8", "replace")
-                elem = _XLSX_RULE_FORMULA_ELEM if name.startswith("xl/worksheets/") else _XLSX_FORMULA_ELEM
+                elem = _XLSX_RULE_FORMULA_ELEM if name.startswith("xl/w") else _XLSX_FORMULA_ELEM
                 hits = set()
                 for m in elem.finditer(xml):
                     hits.update(_collect_hits(_html.unescape(m.group(2)), [], [], regex_rules))
@@ -7822,7 +7823,8 @@ def _rename_xlsx_sheet_refs(path: Path, renamed: dict[str, str]) -> int:
 
 
 _XLSX_RULE_FORMULA_ELEM = re.compile(
-    r"(<(?:\w+:)?(?:formula|formula1|formula2)\b[^>]*>)([^<]*)(</(?:\w+:)?(?:formula|formula1|formula2)>)")
+    r"(<(?:\w+:)?(?:formula|formula1|formula2|definedName)\b[^>]*>)([^<]*)"
+    r"(</(?:\w+:)?(?:formula|formula1|formula2|definedName)>)")  # 名前の定義の中の文字列も（131周目）
 
 
 def _mask_xlsx_rule_formula_strings(path: Path, rules: list[MaskRule]) -> int:
@@ -7844,7 +7846,7 @@ def _mask_xlsx_rule_formula_strings(path: Path, rules: list[MaskRule]) -> int:
             lambda m: m.group(1) + _html.escape(re.sub(r'"((?:[^"]|"")*)"', fix_str, _html.unescape(m.group(2))),
                                                 quote=False) + m.group(3), xml)
     if rules:
-        _rewrite_zip_xml(path, fix, lambda n: n.startswith("xl/worksheets/"))
+        _rewrite_zip_xml(path, fix, lambda n: n.startswith("xl/worksheets/") or n == "xl/workbook.xml")
     return count[0]
 
 
