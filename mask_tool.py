@@ -3566,7 +3566,7 @@ _TITLE_SUFFIXES = [
     "課長代理", "部長代理", "工場長", "取締役", "代表", "社長", "専務", "常務",
     "本部長", "事業部長", "部長", "次長", "課長", "係長", "室長", "所長", "店長",
     "主任", "主査", "主幹", "班長", "組長", "監督", "技師", "技士", "博士",
-    "先生", "殿", "様", "氏", "君", "さん", "担当", "御中",
+    "先生", "殿", "様", "氏", "君", "さん", "担当", "御中", "宛て", "宛",
 ]
 _TITLE_ALT = "|".join(sorted(_TITLE_SUFFIXES, key=len, reverse=True))
 
@@ -3649,6 +3649,11 @@ SCAN_PATTERNS = [
     # 1文字姓（森・林・東・南・谷 等）は普通名詞と紛れて誤検出が多すぎるため対象外。
     ("姓のみ(推定)",
      rf"(?<![一-龥々])(?:{_SURNAME_MULTICHAR_ALT})(?:(?=[ 　]?(?:{_TITLE_ALT}))|(?![ 　]?[一-龥ァ-ヶー]))"),
+    # 氏名の後ろのかっこに書いたふりがな（「鈴木一郎（スズキ イチロウ）」）。申込書・名簿でよく書く。
+    # 漢字の名前と同じ人を指すので、読みも候補にする
+    ("個人名(ふりがな)",
+     rf"(?:{_SURNAME_ALT})[ 　]?[一-龥々]{{0,3}}[ 　]*[（(][ 　]*([ァ-ヶー]{{2,8}}(?:[ 　・][ァ-ヶー]{{1,8}})?"
+     rf"|[ぁ-ゖー]{{2,8}}(?:[ 　・][ぁ-ゖー]{{1,8}})?|[ｦ-ﾟ]{{2,10}}(?:[ 　・][ｦ-ﾟ]{{1,10}})?)[ 　]*[）)]"),
     # 「先日鈴木様」「本日佐藤さん」のように前に語が付いていても、敬称・役職が続く姓は拾う
     # （上の「様」のパターンは「先日鈴木」までを1つとして拾い、姓だけで書かれた所が残る）
     ("姓のみ(推定)",
@@ -3738,14 +3743,31 @@ def address_pattern(value: str) -> str | None:
     nums = [_kanji_to_int(x) for x in re.findall(rf"[{_ADDR_NUM_CHARS}]+", nums_text)]
     if not nums or None in nums:
         return None
-    sep = rf"[ 　]*{_ADDR_SEP}+[ 　]*"
-    num_re = sep.join(_addr_number_regex(n) for n in nums) + rf"(?:[ 　]*(?:号|番地?))?"
-    out = (f"(?:{pref_part}[ 　]*)?" if pref_part else "")
-    out += "".join(f"(?:{tolerant_pattern(u)}[ 　]*)?" for u in units)
-    out += tolerant_pattern(town) + r"[ 　]*" + num_re
+    # 区切り・町名と番地の間は改行も許す（PDF・表の折り返しで「丸の内」と「1-2-3」が別の行になる）
+    sep = rf"\s*{_ADDR_SEP}+\s*"
+    # 途中までの書き方（「丸の内一丁目」「丸の内1-2」）にも一致させる。最初の数の後に
+    # 区切りが要る（「丸の内1」だけでは住所と限らない）。2つ目以降は無くてもよい
+    num_re = ""
+    for n in reversed(nums[1:]):
+        num_re = f"(?:{_addr_number_regex(n)}(?:{sep}{num_re})?)" if num_re else _addr_number_regex(n)
+    num_re = _addr_number_regex(nums[0]) + (rf"\s*{_ADDR_SEP}+" + (rf"(?:\s*{num_re})?" if num_re else ""))
+    num_re += rf"(?:\s*(?:号|番地?))?"
+    out = (f"(?:{pref_part}\\s*)?" if pref_part else "")
+    out += "".join(f"(?:{tolerant_pattern(u)}\\s*)?" for u in units)
+    out += tolerant_pattern(town) + r"\s*" + num_re
     if rest:
-        out += rf"(?:[ 　]*{tolerant_pattern(rest)})?"
+        out += rf"(?:\s*{_building_regex(rest)})?"
     return out
+
+
+def _building_regex(rest: str) -> str:
+    """ビル名の階の書き方（5F・５Ｆ・5階）を同じに扱う"""
+    m = re.fullmatch(r"(.*?)[ 　]*([0-9０-９]+)[ 　]*(?:F|Ｆ|f|階)", rest)
+    if not m:
+        return tolerant_pattern(rest)
+    n = int(unicodedata.normalize("NFKC", m.group(2)))
+    floor = rf"[ 　]*{_addr_number_regex(n)}[ 　]*(?:F|Ｆ|f|階)"
+    return (tolerant_pattern(m.group(1)) if m.group(1) else "") + f"(?:{floor})?"
 
 
 def address_extra_values(value: str) -> list[str]:
@@ -3755,7 +3777,11 @@ def address_extra_values(value: str) -> list[str]:
     if not m:
         return []
     rest = v[m.end():].strip(" 　")
-    return [rest] if len(rest) >= 3 and not re.fullmatch(r"[\d\W_A-Za-z]+", rest) else []
+    if len(rest) < 3 or re.fullmatch(r"[\d\W_A-Za-z]+", rest):
+        return []
+    # 階を省いたビル名だけの書き方（「丸の内ビル5階」「丸の内ビル」）も消す
+    name = re.sub(r"[ 　]*[0-9０-９]+[ 　]*(?:F|Ｆ|f|階)$", "", rest)
+    return [rest] + ([name] if name != rest and len(name) >= 3 else [])
 
 
 _PERSON_PART = r"[一-龥々ァ-ヶーぁ-ん]"

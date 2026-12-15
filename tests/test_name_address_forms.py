@@ -131,7 +131,8 @@ def test_address_numbers_do_not_match_longer_numbers():
     p = address_pattern("東京都千代田区丸の内1丁目2番3号")
     assert re.search(p, "丸の内1-2-3")
     assert not re.search(p, "丸の内11-2-3")
-    assert not re.search(p, "丸の内1-2-35")
+    # 1-2-35 は別の住所。同じ「1-2」までは消えてよいが、35 まで消さない
+    assert re.search(p, "丸の内1-2-35").group(0) == "丸の内1-2"
 
 
 # 姓・名の両方が、それぞれ単独で書かれた所でも消えること（1文字の姓・名、辞書に無い姓も）
@@ -171,3 +172,42 @@ def test_name_that_cannot_be_split_is_reported(client, tmp_path):
     resp = client.post("/process", data=data, content_type="multipart/form-data")
     warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
     assert any("姓と名に分けられませんでした" in w for w in warnings), warnings
+
+
+MORE_LINES = [
+    "東京都千代田区丸の内",
+    "1-2-3",
+    "最寄り: 丸の内一丁目",
+    "会場: 丸の内1-2-3丸の内ビル5階",
+    "受付: 丸の内ビル",
+]
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_address_split_over_lines_partial_and_floor(client, tmp_path, name):
+    """改行で分かれた番地、途中までの住所（〇丁目）、階の書き方の違い（5F⇔5階）"""
+    form = {f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"}
+    out = run(client, tmp_path, name, MORE_LINES, form)
+    found = leaks(out, ["丸の内", "1-2-3", "千代田区"])
+    assert not found, found
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_furigana_and_split_from_other_candidates(client, tmp_path, name):
+    """かっこのふりがな、辞書に無い姓（文書に「霧島様」があればそれで分ける）"""
+    from mask_tool import scan_text_candidates
+    lines = ["申込者: 鈴木 一郎 (スズキ イチロウ)", "イチロウさんへ", "霧島遥人様", "霧島様へ送付。", "遥人さんに確認。"]
+    cands = scan_text_candidates("\n".join(lines))
+    out = run(client, tmp_path, name, lines, {"auto_scan_candidates": json.dumps(cands, ensure_ascii=False)})
+    found = leaks(out, ["鈴木", "一郎", "スズキ", "イチロウ", "霧島", "遥人"])
+    assert not found, found
+
+
+def test_ate_is_not_part_of_name(client, tmp_path):
+    """「鈴木宛て」の『宛』まで名前として消さない"""
+    from mask_tool import scan_text_candidates
+    lines = ["鈴木宛て", "鈴木宛"]
+    cands = scan_text_candidates("\n".join(lines))
+    out = run(client, tmp_path, "in.txt", lines, {"auto_scan_candidates": json.dumps(cands, ensure_ascii=False)})
+    text = out.read_text(encoding="utf-8")
+    assert "鈴木" not in text and "宛て" in text, text

@@ -124,10 +124,15 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
     戻り値は (追加の値, 正規表現 (値, ラベル, 正規表現), 画面に出す警告)。
     1文字の姓・名は名前として書かれた所だけに一致する正規表現にする。"""
     extra, regexes, warnings = [], [], []
+    person_values = [v for v, _, k in entries if k in ("person", "person_candidate")]
     for val, label, kind in entries:
         if kind in ("person", "person_candidate"):
             # 入力欄の氏名は分けられなければ知らせる。候補は氏名とは限らないので推測しない
             parts = person_name_split(val, guess=(kind == "person"))
+            if parts == [] and kind == "person_candidate":
+                # 辞書に無い姓でも、文書に姓だけの書き方（「霧島様」）が別の候補として
+                # あれば、それで区切れる（「霧島遥人」→ 霧島・遥人）
+                parts = _split_by_other(val, person_values)
             if parts is None:
                 # 分けられないまま通すと、姓だけ・名だけで書かれた所が黙って残る
                 warnings.append(f"「{val}」を姓と名に分けられませんでした。姓だけ・名だけで書かれた所は"
@@ -144,6 +149,18 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
                 regexes.append((val, label, pat))
             extra += [(p, label) for p in address_extra_values(val)]
     return extra, regexes, warnings
+
+
+def _split_by_other(val: str, others: list[str]) -> list[str]:
+    """他の候補が val の先頭（姓）か末尾（名）なら、そこで分ける"""
+    for o in sorted(others, key=len, reverse=True):
+        if o == val or not (1 <= len(o) < len(val)):
+            continue
+        rest = val[len(o):] if val.startswith(o) else val[:-len(o)] if val.endswith(o) else ""
+        rest = rest.strip(" 　")
+        if 1 <= len(rest) <= 4 and re.fullmatch(r"[一-龥々ァ-ヶーぁ-ん]+", rest):
+            return [o, rest] if val.startswith(o) else [rest, o]
+    return []
 
 
 def entry_kind(key: str = "", label: str = "") -> str:
