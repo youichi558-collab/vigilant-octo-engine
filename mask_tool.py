@@ -4835,6 +4835,35 @@ def _redact_text_occurrences(page, targets: list[str], generalize: bool = False)
     return count
 
 
+def _page_char_rects(page) -> list:
+    import fitz
+    return [fitz.Rect(ch["bbox"]) for b in page.get_text("rawdict").get("blocks", []) if b.get("type") == 0
+            for ln in b.get("lines", []) for sp in ln.get("spans", []) for ch in sp.get("chars", [])
+            if ch.get("c", "").strip()]
+
+
+def _fit_redact_rect(rect, char_rects, margin: float = 0):
+    """黒塗りの範囲（文字の枠＋余白）を、上下の行の文字の枠に重ならない高さに縮めて返す。
+    行間が詰まった PDF（ブラウザで印刷した領収書等）は文字の枠が上下の行と重なり、範囲に入った隣の行の
+    文字まで取り除かれて「パーソナライズド広告規約」が「パ　　約」のように欠ける（黒い四角は出ないので気づきにくい）。
+    縮めるのは上下それぞれ文字の高さの2割まで（消す文字そのものが残らないようにする）"""
+    out = rect + (-margin, -margin, margin, margin)
+    limit = rect.height * 0.2
+    y0, y1 = out.y0, out.y1
+    for r in char_rects:
+        if r.x1 <= out.x0 or r.x0 >= out.x1 or r.y1 <= out.y0 or r.y0 >= out.y1:
+            continue
+        if min(r.y1, rect.y1) - max(r.y0, rect.y0) > 0.5 * min(r.height, rect.height):
+            continue  # 同じ段の文字（消す文字そのもの・横に並んだ別のまとまり）
+        if (r.y0 + r.y1) < (rect.y0 + rect.y1):
+            y0 = max(y0, r.y1)
+        else:
+            y1 = min(y1, r.y0)
+    out.y0 = min(y0, rect.y0 + limit)
+    out.y1 = max(y1, rect.y1 - limit)
+    return out
+
+
 def _redact_in_line_order(page, lines, patterns) -> int:
     import fitz
     items: list[tuple[str, "fitz.Rect | None", int]] = []  # (char, rect, line_id)
@@ -4874,6 +4903,11 @@ def _redact_in_line_order(page, lines, patterns) -> int:
         gap = b.x0 - a.x1
         return same_row and -h * 0.5 < gap < h * 0.35
 
+    char_rects = [r for _, r, _ in items if r is not None]
+
+    def _fit(rect, own_lines):
+        return _fit_redact_rect(rect, char_rects, margin=1)
+
     count = 0
     for pat in patterns:
         for m in pat.finditer(stream):
@@ -4909,7 +4943,7 @@ def _redact_in_line_order(page, lines, patterns) -> int:
                                       if items[i][1] is not None and items[i][2] == line_id)
 
             for line_id in covered_lines:
-                page.add_redact_annot(line_bboxes[line_id] + (-1, -1, 1, 1), fill=(0, 0, 0))
+                page.add_redact_annot(_fit(line_bboxes[line_id], {line_id}), fill=(0, 0, 0))
                 count += 1
 
             if char_rects:
@@ -4919,10 +4953,10 @@ def _redact_in_line_order(page, lines, patterns) -> int:
                     if same_row:
                         cur |= r
                     else:
-                        page.add_redact_annot(cur + (-1, -1, 1, 1), fill=(0, 0, 0))
+                        page.add_redact_annot(_fit(cur, set(matched_per_line)), fill=(0, 0, 0))
                         count += 1
                         cur = fitz.Rect(r)
-                page.add_redact_annot(cur + (-1, -1, 1, 1), fill=(0, 0, 0))
+                page.add_redact_annot(_fit(cur, set(matched_per_line)), fill=(0, 0, 0))
                 count += 1
 
     return count
@@ -6742,9 +6776,11 @@ def mask_pdf(
                 matched_strings.add(m.group())
         # エンコードして書いた値（印刷したログ・URL の %E9%88…・\u9234・Base64・16進ダンプ等）は、その並びごと塗る
         matched_strings.update(_encoded_tokens_matching(page_text, rules))
+        page_chars = _page_char_rects(page) if matched_strings else []
         for s in matched_strings:
             for rect in page.search_for(s):
-                page.add_redact_annot(rect, fill=(0, 0, 0))
+                # 行間が詰まっていると、文字の枠どおりの範囲では上下の行の文字まで取り除く
+                page.add_redact_annot(_fit_redact_rect(rect, page_chars), fill=(0, 0, 0))
                 total += 1
         # 画面の並び（上→下・左→右）でつながる値。描いた順が逆（「一郎」を先に、左に「鈴木」を後から）だと、
         # 取り出した文字も検索もつながらない（127周目）
