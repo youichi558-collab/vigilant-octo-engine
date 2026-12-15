@@ -255,3 +255,33 @@ def test_short_ward_and_town_names_are_not_erased_everywhere(client, tmp_path):
     form = {f"val_{field_index('customer_address')}": "大阪府大阪市北区本町1-2-3"}
     out = run(client, tmp_path, "in.txt", ["東北区域の本町通り"], form)
     assert out.read_text(encoding="utf-8") == "東北区域の本町通り"
+
+
+READING_LINES = ["すずき様へ", "SUZUKI Ichiro", "Ichiro Suzuki", "スズキ イチロウ", "すずきいちろう",
+                 "マコトさん", "Makoto Hasegawa", "瑞穂野の設備", "ミズホノケミカル", "mizuhono-chem.co.jp"]
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_readings_and_company_short_forms_are_guessed(client, tmp_path, name):
+    """入れた漢字の氏名・会社名から、読み（かな・ローマ字）と略し方を推測して消す"""
+    form = {f"val_{field_index('customer_person1')}": "鈴木一郎",
+            f"val_{field_index('customer_person2')}": "長谷川 誠",
+            f"val_{field_index('customer_full')}": "瑞穂野ケミカル株式会社"}
+    out = run(client, tmp_path, name, READING_LINES, form)
+    found = leaks(out, ["すずき", "スズキ", "SUZUKI", "Ichiro", "イチロウ", "いちろう", "マコト", "Makoto",
+                        "Hasegawa", "瑞穂野", "ミズホノ", "mizuhono"])
+    assert not found, found
+
+
+def test_guessed_forms_are_shown_and_common_words_kept(client, tmp_path):
+    """推測した書き方は画面に出す。読みが一般の語（まことに）や、地名・大きな企業名の頭（日本・三菱）は消さない"""
+    import base64
+    form = {f"val_{field_index('customer_person1')}": "長谷川 誠",
+            f"val_{field_index('customer_full')}": "日本ケミカル株式会社",
+            f"val_{field_index('customer_short')}": "三菱ケミカル"}
+    src = make(tmp_path / "in.txt", ["まことにありがとうございます。日本の工場で三菱電機の盤を使用。"])
+    resp = client.post("/process", data={**form, "file": (io.BytesIO(src.read_bytes()), "in.txt")},
+                       content_type="multipart/form-data")
+    assert resp.data.decode() == "まことにありがとうございます。日本の工場で三菱電機の盤を使用。"
+    warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
+    assert any("推測した読み" in w and "マコト" in w for w in warnings), warnings

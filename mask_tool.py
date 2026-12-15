@@ -3867,6 +3867,139 @@ def single_char_name_pattern(ch: str) -> str:
     return (rf"(?<![一-龥々])(?:{c})(?=[ 　]*(?:{_TITLE_ALT}))"
             rf"|(?<![一-龥々ァ-ヶーぁ-んA-Za-z0-9])(?:{c})(?=[ 　]*(?:$|{sep}))")
 
+
+# ---- 読み・略し方の推測 ----
+# 氏名は「すずき様」「SUZUKI」、会社名は「瑞穂野」「ミズホノケミカル」のように、入れた漢字と違う
+# 書き方で文書に出てくる。読みは辞書（pykakasi）で推測する。名前の読みは外れることがあるので、
+# 推測した書き方は画面に出して確かめられるようにする（app.py）。
+_KAKASI = []
+
+
+def _kakasi():
+    if not _KAKASI:
+        try:
+            import pykakasi
+            _KAKASI.append(pykakasi.kakasi())
+        except Exception:  # 入っていなければ読みの推測はしない（画面で知らせる）
+            _KAKASI.append(None)
+    return _KAKASI[0]
+
+
+def reading_available() -> bool:
+    return _kakasi() is not None
+
+
+def kanji_reading(word: str) -> str | None:
+    """漢字（かな混じり可）の読みをひらがなで返す。読めない字があれば None"""
+    k = _kakasi()
+    if k is None or not word:
+        return None
+    w = _norm_variant_kanji(word)
+    items = k.convert(w)
+    hira = "".join(x["hira"] for x in items)
+    if not hira or not re.fullmatch(r"[ぁ-ゖー]+", hira):
+        return None
+    return hira
+
+
+def _norm_variant_kanji(word: str) -> str:
+    # 辞書に無い異体字（髙・﨑 等）は普通の字にしてから読む
+    return word.translate(str.maketrans("髙﨑德濵邊邉齋齊嶋", "高崎徳浜辺辺斎斉島"))
+
+
+def _hira_to_kata(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "ぁ" <= c <= "ゖ" else c for c in s)
+
+
+_ROMA = {}
+
+
+def _romaji_forms(hira: str) -> list[str]:
+    """ひらがなの読みのローマ字の書き方（ichirou / ichiro / ichiroh、shi/si 等）"""
+    k = _kakasi()
+    if k is None:
+        return []
+    base = "".join(x["hepburn"] for x in k.convert(hira))
+    if not re.fullmatch(r"[a-z]+", base or ""):
+        return []
+    forms = {base}
+    for a, b in (("ou", "o"), ("ou", "oh"), ("oo", "o"), ("uu", "u"), ("ei", "e")):
+        forms |= {f.replace(a, b) for f in forms}
+    forms |= {f.replace("shi", "si").replace("chi", "ti").replace("tsu", "tu").replace("fu", "hu")
+              .replace("ji", "zi") for f in forms}
+    return sorted(f for f in forms if len(f) >= 3)
+
+
+def _kana_word_pattern(kana: str) -> str:
+    """読みのかなは一般の語にも出る（「まこと」→「まことに」）ので、前後に同じ種類のかなが
+    続かない所と、敬称・役職が続く所だけに一致させる"""
+    kind = r"ぁ-ゖ" if re.match(r"[ぁ-ゖ]", kana) else r"ァ-ヶーｦ-ﾟ"
+    t = tolerant_pattern(kana)
+    return rf"(?<![{kind}])(?:{t})(?:(?=[ 　]*(?:{_TITLE_ALT}))|(?![{kind}]))"
+
+
+def _romaji_pattern(forms: list[str]) -> str:
+    alt = "|".join(sorted(map(re.escape, forms), key=len, reverse=True))
+    return rf"(?i)(?<![A-Za-z])(?:{alt})(?![A-Za-z])"
+
+
+def reading_patterns(word: str) -> list[tuple[str, str]]:
+    """漢字の語から、読みのかな（ひらがな・カタカナ）とローマ字に一致する (見せる値, 正規表現)"""
+    if not re.search(r"[一-龥々]", word):
+        return []
+    hira = kanji_reading(word)
+    if not hira or len(hira) < 2:
+        return []
+    out = [(hira, _kana_word_pattern(hira)), (_hira_to_kata(hira), _kana_word_pattern(_hira_to_kata(hira)))]
+    roma = _romaji_forms(hira)
+    if roma:
+        out.append((roma[0].upper(), _romaji_pattern(roma)))
+    return out
+
+
+# 会社名の頭の語として、それだけで消すと一般の語・別の会社まで消えるもの
+_COMPANY_PREFIX_STOP = set("""日本 東洋 中央 国際 総合 第一 第二 東京 大阪 名古屋 京都 横浜 神戸 福岡 札幌 仙台 広島
+関東 関西 東海 北陸 九州 四国 中部 東北 中国 北海道 東日本 西日本 全国 共同 協和 富士 三菱 三井 住友 日立 東芝
+日産 本田 新日本 大日本 太平洋 昭和 大正 明治 平成 令和 帝国 朝日 日東 日新 日興 大和 光 新 大 東 西 南 北
+""".split())
+_JP_PREFS = re.compile(r"(?:北海道|東京|大阪|京都|神奈川|埼玉|千葉|愛知|福岡|兵庫|静岡|茨城|広島|宮城|新潟|長野"
+                       r"|岐阜|栃木|群馬|岡山|三重|熊本|鹿児島|山口|愛媛|長崎|奈良|青森|岩手|大分|石川|山形|富山"
+                       r"|秋田|香川|和歌山|山梨|福島|徳島|高知|島根|宮崎|鳥取|福井|佐賀|沖縄)$")
+_INDUSTRY_TAIL = ("工業|電機|電気|製作所|工作所|鉄工所|精機|機械|産業|技研|工機|製鋼|化成|化学|商会|商事|樹脂|金属"
+                  "|建設|工務店|設計|設備|興業|製薬|薬品|食品|物産|通商|電子|電工|製紙|運輸|物流|開発|工業所")
+
+
+def company_short_forms(value: str) -> list[str]:
+    """会社名から、略した書き方を推測する（「瑞穂野ケミカル株式会社」→「瑞穂野」、
+    「瑞穂野化学工業」→「瑞穂野」）。頭の語が地名・一般の語・大きな企業グループ名なら推測しない"""
+    core = _CORP_TOKEN.sub("", _compose_marks(value)).strip(" 　")
+    forms = []
+    m = re.match(r"([一-龥々]{2,})([ァ-ヶー]{2,}.*)$", core) or re.match(r"([ァ-ヶー]{2,})([一-龥々]{2,}.*)$", core)
+    if not m:
+        m = re.match(rf"([一-龥々ァ-ヶー]{{2,}}?)(?:{_INDUSTRY_TAIL})+$", core)
+    if m:
+        head = m.group(1)
+        if head != core and head not in _COMPANY_PREFIX_STOP and not _JP_PREFS.match(head):
+            forms.append(head)
+    return forms
+
+
+def company_reading_patterns(value: str) -> list[tuple[str, str]]:
+    """会社名の漢字の部分を読みにした書き方（「瑞穂野ケミカル」→「ミズホノケミカル」、「瑞穂野」→ MIZUHONO）"""
+    core = _CORP_TOKEN.sub("", _compose_marks(value)).strip(" 　")
+    out = []
+    m = re.match(r"([一-龥々]{2,})([ァ-ヶー]{2,})$", core)
+    if m:
+        hira = kanji_reading(m.group(1))
+        if hira:
+            kata = _hira_to_kata(hira) + m.group(2)
+            out.append((kata, tolerant_pattern(kata)))
+    for head in company_short_forms(value):
+        if re.fullmatch(r"[一-龥々]+", head):
+            out += [p for p in reading_patterns(head) if len(p[0]) >= 3]
+    return out
+
+
 def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) -> list[dict]:
     """任意のテキストからマスク候補を検出して返す（PDF/DOCX/テキスト共通）
 

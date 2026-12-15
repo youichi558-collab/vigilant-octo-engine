@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -113,6 +113,8 @@ PERSON_KEYS = ("customer_person", "own_person")
 ADDRESS_KEYS = ("customer_address",)
 PERSON_LABELS = ("個人名", "担当者名", "会社名/個人名")
 ADDRESS_LABELS = ("住所",)
+COMPANY_KEYS = ("customer_full", "customer_short", "customer_abbrev", "own_company", "vendor")
+COMPANY_LABELS = ("会社名",)
 
 
 def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[str]]:
@@ -123,7 +125,7 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
     入れた書き方1つだけでは、残りの書き方がそのまま社外に出る。
     戻り値は (追加の値, 正規表現 (値, ラベル, 正規表現), 画面に出す警告)。
     1文字の姓・名は名前として書かれた所だけに一致する正規表現にする。"""
-    extra, regexes, warnings = [], [], []
+    extra, regexes, warnings, guessed = [], [], [], []
     person_values = [v for v, _, k in entries if k in ("person", "person_candidate")]
     for val, label, kind in entries:
         if kind in ("person", "person_candidate"):
@@ -143,6 +145,26 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
                     extra.append((p, label))
                 else:
                     regexes.append((p, label, single_char_name_pattern(p)))
+            # 読み（すずき・スズキ・SUZUKI）も推測して消す。姓と名を続けた読み（スズキイチロウ）も
+            words = parts or ([val] if re.fullmatch(r"[一-龥々]{2,4}", val) else [])
+            readings = [r for w in words for r in reading_patterns(w)]
+            if len(parts or []) == 2:
+                readings += [r for r in reading_patterns("".join(parts))[:2] if len(r[0]) >= 4]
+                both = [reading_patterns(w) for w in parts]
+                if all(both):
+                    for i in (0, 1):  # ひらがな・カタカナ
+                        kana = both[0][i][0] + both[1][i][0]
+                        readings.append((kana, tolerant_pattern(kana)))
+            for shown, pat in readings:
+                regexes.append((shown, label, pat))
+                guessed.append(shown)
+        elif kind == "company":
+            for f in company_short_forms(val):
+                extra.append((f, label))
+                guessed.append(f)
+            for shown, pat in company_reading_patterns(val):
+                regexes.append((shown, label, pat))
+                guessed.append(shown)
         elif kind == "address":
             pat = address_pattern(val)
             if pat:
@@ -152,6 +174,15 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
                 # 値の長さを短くして、住所そのもののルールより後に当てる
                 regexes.append(("", label, after))
             extra += [(p, label) for p in address_extra_values(val)]
+    guessed = list(dict.fromkeys(guessed))
+    if guessed:
+        # 読みや略し方は推測なので外れることがある。何を消したかを見せて、違えば入力欄に正しい書き方を入れてもらう
+        shown = "、".join(guessed[:30]) + (f" ほか{len(guessed) - 30}件" if len(guessed) > 30 else "")
+        warnings.append(f"入れた・選んだ氏名・会社名から推測した読み・略し方も消しました: {shown}。"
+                        f"推測は外れることがあります。違う読み・略し方で書かれていれば、その書き方も入力欄に入れてください")
+    if not reading_available() and any(k in ("person", "person_candidate", "company") for _, _, k in entries):
+        warnings.append("読みの辞書（pykakasi）が入っていないため、氏名・会社名の読み（すずき・SUZUKI 等）を推測できませんでした。"
+                        "起動.bat で起動し直すと入ります")
     return extra, regexes, warnings
 
 
@@ -170,6 +201,8 @@ def _split_by_other(val: str, others: list[str]) -> list[str]:
 def entry_kind(key: str = "", label: str = "") -> str:
     if key.startswith(PERSON_KEYS):
         return "person"
+    if key.startswith(COMPANY_KEYS) or label in COMPANY_LABELS:
+        return "company"
     if label in PERSON_LABELS:
         return "person_candidate"
     if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:

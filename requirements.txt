@@ -4,3 +4,4 @@ pymupdf>=1.23      # PDF黒塗り用
 python-docx>=1.1   # DOCX置換用
 openpyxl>=3.1      # XLSX置換用
 pillow>=10.0       # PDF画像サムネイル生成用
+pykakasi>=2.3     # 氏名・会社名の読み（すずき・SUZUKI 等）の推測用。GPL-3.0
