@@ -211,3 +211,47 @@ def test_ate_is_not_part_of_name(client, tmp_path):
     out = run(client, tmp_path, "in.txt", lines, {"auto_scan_candidates": json.dumps(cands, ensure_ascii=False)})
     text = out.read_text(encoding="utf-8")
     assert "鈴木" not in text and "宛て" in text, text
+
+
+LEDGER = [["都道府県", "市区町村", "町名", "番地", "建物"],
+          ["東京都", "千代田区", "丸の内", "1-2-3", "丸の内ビル5F"]]
+
+
+@pytest.mark.parametrize("name", ["in.xlsx", "in.docx", "in.pdf"])
+def test_address_split_into_ledger_columns(client, tmp_path, name):
+    """台帳で住所を欄ごとに分けて書いても、市区・町名・ビル名が残らない"""
+    src = tmp_path / name
+    if name == "in.xlsx":
+        wb = Workbook()
+        for r in LEDGER:
+            wb.active.append(r)
+        wb.save(src)
+    elif name == "in.docx":
+        d = Document()
+        t = d.add_table(rows=2, cols=5)
+        for i, r in enumerate(LEDGER):
+            for j, v in enumerate(r):
+                t.cell(i, j).text = v
+        d.save(src)
+    else:
+        import fitz
+        doc = fitz.open()
+        page = doc.new_page()
+        for i, r in enumerate(LEDGER):
+            for j, v in enumerate(r):
+                page.insert_text((30 + 100 * j, 60 + 24 * i), v, fontname="japan", fontsize=10)
+        doc.save(src)
+    data = {f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F",
+            "file": (io.BytesIO(src.read_bytes()), name)}
+    resp = client.post("/process", data=data, content_type="multipart/form-data")
+    out = tmp_path / ("out_" + name)
+    out.write_bytes(resp.data)
+    found = leaks(out, ["千代田区", "丸の内"])
+    assert not found, found
+
+
+def test_short_ward_and_town_names_are_not_erased_everywhere(client, tmp_path):
+    """2文字の区・町名（北区・本町）は一般の語（東北区域・本町通り以外の語）まで消さない"""
+    form = {f"val_{field_index('customer_address')}": "大阪府大阪市北区本町1-2-3"}
+    out = run(client, tmp_path, "in.txt", ["東北区域の本町通り"], form)
+    assert out.read_text(encoding="utf-8") == "東北区域の本町通り"

@@ -3760,6 +3760,22 @@ def address_pattern(value: str) -> str | None:
     return out
 
 
+def address_number_after_mask(value: str) -> str | None:
+    """置き換えたばかりの住所（《…》）の直後に続く番地（次の段落・行の「1-2-3」）に一致する正規表現。
+    Word・PowerPoint は段落ごとの置き換えを先に済ませるため、「東京都千代田区丸の内」の段落が
+    先に消えると、次の段落の番地が住所として一致しなくなり残る。番地は全部の数がそろう時だけ"""
+    v = _compose_marks(value.strip())
+    m = re.search(rf"[{_ADDR_NUM_CHARS}]", v)
+    if not m:
+        return None
+    num_m = re.match(rf"(?:[{_ADDR_NUM_CHARS}]+[ 　]*{_ADDR_SEP}*[ 　]*)+", v[m.start():])
+    nums = [_kanji_to_int(x) for x in re.findall(rf"[{_ADDR_NUM_CHARS}]+", num_m.group(0))]
+    if len(nums) < 2 or None in nums:
+        return None
+    sep = rf"\s*{_ADDR_SEP}+\s*"
+    return r"(?<=》)\s*" + sep.join(_addr_number_regex(n) for n in nums) + r"(?:\s*(?:号|番地?))?"
+
+
 def _building_regex(rest: str) -> str:
     """ビル名の階の書き方（5F・５Ｆ・5階）を同じに扱う"""
     m = re.fullmatch(r"(.*?)[ 　]*([0-9０-９]+)[ 　]*(?:F|Ｆ|f|階)", rest)
@@ -3771,17 +3787,28 @@ def _building_regex(rest: str) -> str:
 
 
 def address_extra_values(value: str) -> list[str]:
-    """住所の後ろに付いたビル名等は、住所と離れて単独で書かれることもある"""
+    """住所の後ろに付いたビル名等や、市区郡の名前は、住所と離れて単独で書かれることもある
+    （台帳の「市区町村」欄に「千代田区」だけ）。市区郡・町名は2文字（北区・中区）だと一般の語の
+    一部（東北区域）まで消えるので3文字以上に限る。都道府県だけは範囲が広いので消さない"""
     v = value.strip()
     m = re.search(rf"[{_ADDR_NUM_CHARS}]+(?:[ 　]*{_ADDR_SEP}*[ 　]*[{_ADDR_NUM_CHARS}]*)*{_ADDR_SEP}?", v)
     if not m:
         return []
+    head = v[:m.start()].strip(" 　")
+    pref = re.match(_PREFECTURE_RE, head) or re.match(r"[一-龥]{2,3}[都道府県](?=.)", head)
+    if pref:
+        head = head[pref.end():]
+    found = re.findall(r".+?(?:市|区|郡)(?=.)", head)
+    town = head[sum(map(len, found)):]
+    # 町名（「丸の内」「新横浜」）も、台帳では番地と別の欄に書く。2文字の町名（本町・中央）は
+    # 一般の語なので消さない
+    units = [u for u in found + [town] if len(u) >= 3]
     rest = v[m.end():].strip(" 　")
     if len(rest) < 3 or re.fullmatch(r"[\d\W_A-Za-z]+", rest):
-        return []
+        return units
     # 階を省いたビル名だけの書き方（「丸の内ビル5階」「丸の内ビル」）も消す
     name = re.sub(r"[ 　]*[0-9０-９]+[ 　]*(?:F|Ｆ|f|階)$", "", rest)
-    return [rest] + ([name] if name != rest and len(name) >= 3 else [])
+    return units + [rest] + ([name] if name != rest and len(name) >= 3 else [])
 
 
 _PERSON_PART = r"[一-龥々ァ-ヶーぁ-ん]"
@@ -8424,7 +8451,8 @@ def _mask_split_over_cells(ws, rules: list[MaskRule]) -> int:
                 continue
             if any_pat is not None:
                 joined, cut = a.value + b.value, len(a.value)
-                if not any(m.start() < cut < m.end() for m in any_pat.finditer(joined)):
+                # 境目から始まる一致も見る（前のセルの《…》の直後に続く番地のルールは、境目から始まる）
+                if not any(m.start() <= cut < m.end() for m in any_pat.finditer(joined)):
                     continue
             nodes = [SimpleNamespace(text=a.value), SimpleNamespace(text=b.value)]
             n = _replace_in_text_nodes(nodes, literal_rules, preserve_space=False)
