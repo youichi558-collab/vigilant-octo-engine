@@ -132,3 +132,42 @@ def test_address_numbers_do_not_match_longer_numbers():
     assert re.search(p, "丸の内1-2-3")
     assert not re.search(p, "丸の内11-2-3")
     assert not re.search(p, "丸の内1-2-35")
+
+
+# 姓・名の両方が、それぞれ単独で書かれた所でも消えること（1文字の姓・名、辞書に無い姓も）
+BOTH_CASES = [
+    ("林 太郎", ["林様よりご連絡。", "太郎さんに確認。", "担当: 林"], ["林", "太郎"]),
+    ("長谷川 誠", ["長谷川課長に送付。", "誠さんへ。", "誠様"], ["長谷川", "誠"]),
+    ("霧島遥人", ["霧島様へ送付。", "遥人さんに確認。"], ["霧島", "遥人"]),
+    ("東山紀之", ["東山様へ。", "紀之さんに確認。"], ["東山", "紀之"]),
+]
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+@pytest.mark.parametrize("full,lines,secrets", BOTH_CASES, ids=[c[0] for c in BOTH_CASES])
+def test_surname_and_given_name_both_masked(client, tmp_path, name, full, lines, secrets):
+    form = {f"val_{field_index('customer_person1')}": full}
+    out = run(client, tmp_path, name, lines, form)
+    found = leaks(out, secrets + [full.replace(" ", "")])
+    assert not found, found
+
+
+@pytest.mark.parametrize("full", ["林 太郎", "長谷川 誠"])
+def test_single_char_name_does_not_erase_common_words(client, tmp_path, full):
+    """1文字の姓・名を消すとき、一般の語（「誠に」「竹林」）まで消さない"""
+    form = {f"val_{field_index('customer_person1')}": full}
+    out = run(client, tmp_path, "in.txt", ["誠にありがとうございます。竹林の整備。"], form)
+    text = out.read_text(encoding="utf-8")
+    assert "誠にありがとうございます。竹林の整備。" in text, text
+
+
+def test_name_that_cannot_be_split_is_reported(client, tmp_path):
+    """姓と名に分けられない氏名は、黙って通さず画面に知らせる"""
+    import base64
+    form = {f"val_{field_index('customer_person1')}": "霧島遥"}
+    src = make(tmp_path / "in.txt", ["霧島遥様"])
+    data = dict(form)
+    data["file"] = (io.BytesIO(src.read_bytes()), "in.txt")
+    resp = client.post("/process", data=data, content_type="multipart/form-data")
+    warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
+    assert any("姓と名に分けられませんでした" in w for w in warnings), warnings

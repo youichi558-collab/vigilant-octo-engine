@@ -3764,27 +3764,55 @@ _NOT_GIVEN_NAME = ("工業|電機|電気|製作|工作|鉄工|精機|機械|産�
                    "|建設|工務|設計|設備|興業|組|店|社|屋|園|堂|会|館|局|課|部|係|室|所|科|班|工場|事務")
 
 
-def person_name_parts(value: str) -> list[str]:
-    """氏名の値から、姓だけ・名だけで書かれた所も消すための部分を返す。
+def person_name_split(value: str, guess: bool = True) -> list[str] | None:
+    """氏名の値を姓と名に分ける。氏名でない（社名等）なら []、氏名らしいが分けられないなら None。
 
-    姓と名の間に空白があればそこで、無ければ姓の辞書で区切る。
-    1文字の部分（「林」「誠」等）は一般の語に紛れて関係ない所まで消えるので返さない。"""
+    姓と名の間に空白があればそこで、無ければ姓の辞書で区切る。辞書に無い姓でも、
+    4文字なら2文字ずつに分ける（日本の氏名で最も多い形）。それ以外は分けられないとして
+    None を返し、画面で「空白を入れて入力してください」と知らせる。"""
     v = _compose_marks(value.strip())
     v = re.sub(rf"(?:{_TITLE_ALT})$", "", v).strip(" 　")
-    parts = re.split(r"[ 　 ]+", v)
+    parts = re.split(r"[ 　\u00a0]+", v)
     if len(parts) == 2 and all(re.fullmatch(rf"{_PERSON_PART}{{1,5}}", p) for p in parts):
-        pass
-    elif len(parts) == 1 and re.fullmatch(rf"{_PERSON_PART}{{3,7}}", v):
-        m = re.match(rf"(?:{_SURNAME_ALT})", v)
-        given = v[m.end():] if m else ""
-        if not m or not re.fullmatch(r"[一-龥々ァ-ヶーぁ-ん]{1,4}", given) \
-                or re.match(rf"(?:{_TITLE_ALT})", given) or re.search(_NOT_GIVEN_NAME, given):
-            return []
-        parts = [m.group(0), given]
-    else:
+        return parts
+    if len(parts) != 1 or not re.fullmatch(rf"{_PERSON_PART}{{3,7}}", v):
         return []
-    return [p for p in parts if len(p) >= 2]
 
+    def given_ok(g):
+        return bool(re.fullmatch(r"[一-龥々ァ-ヶーぁ-ん]{1,4}", g)) \
+            and not re.match(rf"(?:{_TITLE_ALT})", g)
+
+    # 社名（「山田工業」「鈴木建設」）は姓と名に分けない
+    if re.search(rf"(?:{_NOT_GIVEN_NAME})$", v):
+        return []
+    # 辞書の姓のうち、名として自然な長さ（名が2〜3文字）になる区切りを優先する
+    # （「東山紀之」を「東」＋「山紀之」にしない）
+    sur = [s for s in _SURNAMES_UNIQUE if v.startswith(s) and given_ok(v[len(s):])]
+    sur.sort(key=lambda s: (not (2 <= len(v) - len(s) <= 3), len(s) < 2, -len(s)))
+    if sur and (len(sur[0]) >= 2 or len(v) == 3 or len(v) - len(sur[0]) <= 2):
+        if not (len(v) == 4 and len(sur[0]) == 1):
+            return [sur[0], v[len(sur[0]):]]
+    if not guess:
+        # 自動検出の候補（「先日鈴木」等、氏名とは限らない）は辞書で分けられた時だけ分ける
+        return []
+    if len(v) == 4 and re.fullmatch(r"[一-龥々]{4}", v):
+        return [v[:2], v[2:]]
+    return None
+
+
+def person_name_parts(value: str) -> list[str]:
+    """氏名の値から、姓だけ・名だけで書かれた所も消すための部分を返す（1文字の部分も含む）"""
+    return person_name_split(value) or []
+
+
+def single_char_name_pattern(ch: str) -> str:
+    """1文字の姓・名（「林」「誠」）は、どこでも消すと「誠に」「竹林」まで消えるので、
+    名前として書かれた所だけに一致させる: 敬称・役職が続く所（林様・誠さん・林課長）と、
+    前後に他の文字が無い所（担当欄に「林」だけ、「担当: 林」「林、田中」）"""
+    c = re.escape(ch)
+    sep = r"[\s、。,，・/／()（）「」『』【】\[\]：:]"
+    return (rf"(?<![一-龥々])(?:{c})(?=[ 　]*(?:{_TITLE_ALT}))"
+            rf"|(?<![一-龥々ァ-ヶーぁ-んA-Za-z0-9])(?:{c})(?=[ 　]*(?:$|{sep}))")
 
 def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) -> list[dict]:
     """任意のテキストからマスク候補を検出して返す（PDF/DOCX/テキスト共通）

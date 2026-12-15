@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, person_name_parts
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, person_name_split, single_char_name_pattern
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -115,28 +115,42 @@ PERSON_LABELS = ("個人名", "担当者名", "会社名/個人名")
 ADDRESS_LABELS = ("住所",)
 
 
-def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[str]]:
     """(値, ラベル, 種類) から、別の書き方も消すための値と正規表現を作る。
 
     氏名は文書中で姓だけ・名だけで書かれることが多い（「鈴木様」「一郎さん」）。
     住所は丁目番地とハイフン、都道府県・市の省略、ビル名の有無で書き方が変わる。
     入れた書き方1つだけでは、残りの書き方がそのまま社外に出る。
-    戻り値は (追加の値, 住所の正規表現 (値, ラベル, 正規表現))。"""
-    extra, regexes = [], []
+    戻り値は (追加の値, 正規表現 (値, ラベル, 正規表現), 画面に出す警告)。
+    1文字の姓・名は名前として書かれた所だけに一致する正規表現にする。"""
+    extra, regexes, warnings = [], [], []
     for val, label, kind in entries:
-        if kind == "person":
-            extra += [(p, label) for p in person_name_parts(val)]
+        if kind in ("person", "person_candidate"):
+            # 入力欄の氏名は分けられなければ知らせる。候補は氏名とは限らないので推測しない
+            parts = person_name_split(val, guess=(kind == "person"))
+            if parts is None:
+                # 分けられないまま通すと、姓だけ・名だけで書かれた所が黙って残る
+                warnings.append(f"「{val}」を姓と名に分けられませんでした。姓だけ・名だけで書かれた所は"
+                                f"消えていない可能性があります。姓と名の間に空白を入れて入力し直してください")
+                continue
+            for p in parts:
+                if len(p) >= 2:
+                    extra.append((p, label))
+                else:
+                    regexes.append((p, label, single_char_name_pattern(p)))
         elif kind == "address":
             pat = address_pattern(val)
             if pat:
                 regexes.append((val, label, pat))
             extra += [(p, label) for p in address_extra_values(val)]
-    return extra, regexes
+    return extra, regexes, warnings
 
 
 def entry_kind(key: str = "", label: str = "") -> str:
-    if key.startswith(PERSON_KEYS) or label in PERSON_LABELS:
+    if key.startswith(PERSON_KEYS):
         return "person"
+    if label in PERSON_LABELS:
+        return "person_candidate"
     if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:
         return "address"
     return ""
@@ -281,7 +295,8 @@ def process():
         kinded.append((val, f"《{base_label}》", entry_kind(label=base_label)))
 
     # 氏名の姓だけ・名だけ、住所の別の書き方も消す
-    extra, address_regexes = expand_name_address([k for k in kinded if k[0] and k[2]])
+    extra, address_regexes, name_warnings = expand_name_address(
+        list(dict.fromkeys(k for k in kinded if k[0] and k[2])))
     literal_entries += extra
 
     # 値そのものを消すルールを先に（長い値から）、書式パターンは設定順で後に適用する
@@ -346,6 +361,7 @@ def process():
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": f"処理エラー: {e}"}), 500
+    warnings = name_warnings + list(warnings or [])
 
     # ファイル名にも客先名・設備番号を入れることが多い（「○○様_納入仕様書.docx」）。
     # 中身を消しても出力名に残ると、共有した時点で漏れるので同じ規則で置き換える
