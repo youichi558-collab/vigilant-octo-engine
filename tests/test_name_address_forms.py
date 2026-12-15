@@ -392,3 +392,40 @@ def test_csv_columns_named_by_header(client, tmp_path):
     _, out = _post_candidates(client, src)
     text = out.read_text(encoding="utf-8")
     assert not [s for s in ["霧島", "綾瀬", "東邦", "瑞穂野"] if s in text], text
+
+
+def test_pptx_and_pdf_table_columns(client, tmp_path):
+    """PowerPoint の表、罫線のある PDF の表でも、見出しが「担当」「客先」の列の値を候補にする"""
+    from pptx import Presentation
+    from pptx.util import Inches
+    import fitz
+    rows = [["工程", "担当", "客先"], ["配線", "霧島", "東邦エンジ"], ["試運転", "綾瀬", "北斗電設"]]
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    tbl = slide.shapes.add_table(3, 3, Inches(1), Inches(2), Inches(6), Inches(2)).table
+    for i, r in enumerate(rows):
+        for j, v in enumerate(r):
+            tbl.cell(i, j).text = v
+    src = tmp_path / "t.pptx"
+    prs.save(src)
+    _, out = _post_candidates(client, src)
+    assert not ooxml_leaks(out, ["霧島", "綾瀬", "東邦", "北斗"])
+
+    doc = fitz.open()
+    pg = doc.new_page()
+    for i, r in enumerate(rows):
+        for j, v in enumerate(r):
+            rect = fitz.Rect(50 + 120 * j, 100 + 24 * i, 170 + 120 * j, 124 + 24 * i)
+            pg.draw_rect(rect, color=(0, 0, 0), width=0.8)
+            pg.insert_text((rect.x0 + 4, rect.y1 - 7), v, fontname="japan", fontsize=10)
+    src = tmp_path / "t.pdf"
+    doc.save(src)
+    _, out = _post_candidates(client, src)
+    assert not pdf_leaks(out, ["霧島", "綾瀬", "東邦", "北斗"])
+
+
+def test_address_kyoto_street_and_building():
+    from mask_tool import scan_text_candidates
+    got = [c["value"] for c in scan_text_candidates("京都市中京区烏丸通御池下る虎屋町566-1\n港区六本木6-10-1 六本木ヒルズ森タワー")
+           if c["label"] == "住所"]
+    assert got == ["京都市中京区烏丸通御池下る虎屋町566-1", "港区六本木6-10-1 六本木ヒルズ森タワー"]

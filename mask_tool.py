@@ -3615,9 +3615,14 @@ SCAN_PATTERNS = [
                r"[\S]{1,60}(?:市|区|町|村)[\S]{1,40}" + _ADDR_BUILDING_TAIL),
     # 都道府県を書かない住所（「千代田区丸の内1-2-3」「横浜市港北区新横浜2-5-10」）。
     # 番地は「1-2」「1丁目」「264番地」のように区切りまで要ることにする（「都市計画2号機」等を拾わない）
-    ("住所",   r"(?<![一-龥ァ-ヶーぁ-ん])(?:[一-龥]{2,3}[都道府県][一-龥ぁ-んァ-ヶー]{1,6}|" + _KANA_CITY + r"|[一-龥]{1,5})(?:市|区|郡)(?:[一-龥]{1,5}(?:区|町|村))?[一-龥ァ-ヶーの]{1,10}?"
+    ("住所",   r"(?<![一-龥ァ-ヶーぁ-ん])(?:[一-龥]{2,3}[都道府県][一-龥ぁ-んァ-ヶー]{1,6}|" + _KANA_CITY + r"|[一-龥]{1,5})(?:市|区|郡)(?:[一-龥]{1,5}(?:区|町|村))?"
+               # 町名。京都の通り名（「烏丸通御池下る虎屋町」）は上る・下る・西入る等のひらがなを含む
+               r"(?:[一-龥ァ-ヶーの]|上る|下る|西入る?|東入る?|上ル|下ル|西入ル|東入ル){1,16}?"
+               # 番地。2つ目からの数は区切りの後だけ（区切りの無い「1 六本木ヒルズ」の『六』を番地にしない）
                r"[0-9０-９一二三四五六七八九十]+[ 　]*(?:丁目|番地|番|[\-－‐−])"
-               r"(?:[ 　]*[0-9０-９一二三四五六七八九十]+(?:[ 　]*(?:丁目|番地|番|号|[\-－‐−]))?)*" + _ADDR_BUILDING_TAIL),
+               r"(?:[ 　]*[0-9０-９一二三四五六七八九十]+(?:[ 　]*(?:丁目|番地|番|号|[\-－‐−])"
+               r"(?:[ 　]*[0-9０-９一二三四五六七八九十]+(?:[ 　]*(?:丁目|番地|番|号|[\-－‐−])"
+               r"(?:[ 　]*[0-9０-９一二三四五六七八九十]+(?:[ 　]*(?:号|番地?))?)?)?)?)?)?" + _ADDR_BUILDING_TAIL),
     # 数字の形の候補は、前後が英数字・ハイフンに続く場合は拾わない（注文番号・図番の一部を
     # 切り出さない。例: PO-2025-08812 の「025-0881」）。候補は最初からチェックされるため
     ("電話番号", r"(?<![0-9A-Za-z\-－])0\d{1,4}[\-－]\d{1,4}[\-－]\d{4}(?![0-9\-－])"),
@@ -4220,6 +4225,19 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
     texts = [page.get_text() for page in doc]
     # 見た目の並びの文字も見る（表題欄の「設計」と「霧島」は別の文字のまとまりで、見た目では同じ行）
     texts += [page.get_text(sort=True) for page in doc]
+    # 罫線のある表は、見出しが「担当」「客先」の列の値も候補にする（表を探すのは1ページ0.1秒ほどかかるので、
+    # 見出しになる語があるページだけ、先頭100ページまで）
+    table_found = []
+    header_hint = re.compile(r"担当|氏名|作成者|承認者|責任者|設計者|客先|顧客|取引先|得意先|発注|納入先|納品先|施主|窓口")
+    for page, ptext in list(zip(doc, texts))[:100]:
+        if not header_hint.search(ptext):  # 見出しになる語が無いページは表を探さない
+            continue
+        try:
+            for tab in page.find_tables().tables:
+                rows = [[c if isinstance(c, str) else None for c in r] for r in tab.extract()]
+                table_found += table_column_candidates(rows)
+        except Exception:
+            pass
     # 文書情報（タイトル・作成者等）も候補の対象にする。ここを見ないと、
     # ページ上に出てこない客先名・担当者名が候補一覧に現れず、
     # 利用者がチェックする機会のないままファイルに残ってしまう。
@@ -4229,7 +4247,9 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
     # XMP・しおり・注釈も同じ理由で候補の対象にする
     texts += [text for _, _, text in _iter_pdf_hidden_texts(doc)]
     doc.close()
-    return scan_text_candidates("\n".join(texts), extra_patterns)
+    found = scan_text_candidates("\n".join(texts), extra_patterns)
+    have = {f["value"] for f in found}
+    return found + [f for f in dict((t["value"], t) for t in table_found).values() if f["value"] not in have]
 
 
 def scan_docx_candidates(source, extra_patterns: list[dict] | None = None) -> list[dict]:
@@ -9498,7 +9518,22 @@ def extract_pptx_text(source) -> str:
 
 
 def scan_pptx_candidates(source, extra_patterns: list[dict] | None = None) -> list[dict]:
-    return scan_text_candidates(extract_pptx_text(source), extra_patterns)
+    found = scan_text_candidates(extract_pptx_text(source), extra_patterns)
+    # 表の見出しが「担当」「客先」の列の値も候補にする
+    try:
+        from pptx import Presentation
+        if hasattr(source, "seek"):
+            source.seek(0)
+        have = {f["value"] for f in found}
+        for slide in Presentation(source).slides:
+            for shape in slide.shapes:
+                if getattr(shape, "has_table", False) and shape.has_table:
+                    rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
+                    found += [f for f in table_column_candidates(rows) if f["value"] not in have]
+                    have = {f["value"] for f in found}
+    except Exception:
+        pass
+    return found
 
 
 def audit_pptx(source, literal_texts: list[str] | None = None,
