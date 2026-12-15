@@ -285,3 +285,39 @@ def test_guessed_forms_are_shown_and_common_words_kept(client, tmp_path):
     assert resp.data.decode() == "まことにありがとうございます。日本の工場で三菱電機の盤を使用。"
     warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
     assert any("推測した読み" in w and "マコト" in w for w in warnings), warnings
+
+
+MINUTES = """議事録
+場所: 瑞穂野ケミカル 大宮工場 会議室
+出席者: 瑞穂野ケミカル 生産技術課 霧島課長、綾瀬主任、真壁
+        当社 高橋、伊藤、森
+・霧島課長より、来年3月の停止期間で更新したいとの要望。
+・綾瀬さんから既設PLCの図面を受領（担当 真壁）。
+・高橋が見積を提出。森は現地調査を担当。
+・次回は、さいたま市大宮区桜木町1-7-5 ソニックシティ12Fにて。
+連絡先: 綾瀬 真琴
+cc: 東邦エンジニアリング 小田切様、北斗電設 早乙女さん""".split("\n")
+
+
+@pytest.mark.parametrize("name", SUFFIXES)
+def test_minutes_with_candidates_only(client, tmp_path, name):
+    """入力欄を使わず候補だけでも、法人格の無い社名・工場名・役職付きの姓・出席者欄の名前・
+    ひらがなの市の住所が残らない"""
+    from mask_tool import scan_text_candidates
+    cands = scan_text_candidates("\n".join(MINUTES))
+    out = run(client, tmp_path, name, MINUTES, {"auto_scan_candidates": json.dumps(cands, ensure_ascii=False)})
+    found = leaks(out, ["瑞穂野", "大宮", "霧島", "綾瀬", "真壁", "高橋", "伊藤", "真琴", "さいたま", "桜木町",
+                        "ソニックシティ", "東邦", "小田切", "北斗", "早乙女"])
+    assert not found, found
+    if name == "in.txt":
+        text = out.read_text(encoding="utf-8")
+        assert "森" not in text and "にて" in text and "生産技術課" in text, text
+
+
+def test_common_words_are_not_candidates():
+    """一般の語・部署名・部品メーカー名を、人・会社・拠点の名前の候補にしない"""
+    from mask_tool import scan_text_candidates
+    t = ("制御システムの更新。監視システムとPLC。生産技術課長の承認。担当者様へ確認依頼。業者さんの作業日程。"
+         "本社工場と第二工場。水処理プラントの改修。当社エンジニアリング部門。設計担当 承認済み。"
+         "三菱電機の盤。安全課長が確認。新工場の建設。仕様書のとおり。同様に。誠にありがとう。森林の整備。")
+    assert scan_text_candidates(t) == []

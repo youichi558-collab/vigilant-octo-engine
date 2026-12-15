@@ -140,11 +140,11 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
                 warnings.append(f"「{val}」を姓と名に分けられませんでした。姓だけ・名だけで書かれた所は"
                                 f"消えていない可能性があります。姓と名の間に空白を入れて入力し直してください")
                 continue
-            for p in parts:
+            for i, p in enumerate(parts):
                 if len(p) >= 2:
                     extra.append((p, label))
                 else:
-                    regexes.append((p, label, single_char_name_pattern(p)))
+                    regexes.append((p, label, single_char_name_pattern(p, surname=(i == 0))))
             # 読み（すずき・スズキ・SUZUKI）も推測して消す。姓と名を続けた読み（スズキイチロウ）も
             words = parts or ([val] if re.fullmatch(r"[一-龥々]{2,4}", val) else [])
             readings = [r for w in words for r in reading_patterns(w)]
@@ -331,6 +331,7 @@ def process():
         auto_scan_candidates = []
 
     auto_scan_vals = []
+    address_regexes_pre = []
     literal_entries = collect_entered_values(request.form, config["value_rules"])
     kinded = [(part.strip(), r["label"], entry_kind(key=r["key"]))
               for i, r in enumerate(config["value_rules"])
@@ -344,14 +345,21 @@ def process():
         base_label = raw_label.split("(")[0].split("（")[0].strip() or "検出候補"
         # 検出方式の呼び名がそのまま置換文字列になると不自然なため、意味の通る表記に寄せる
         base_label = {"姓のみ": "個人名"}.get(base_label, base_label)
+        kind = entry_kind(label=base_label)
+        if kind == "person_candidate" and re.fullmatch(r"[一-龥々]", val):
+            # 1文字の姓（森・林）をどこでも消すと「森林」「竹林」まで消えるので、名前として書かれた所だけ
+            # （PDFの文字単位の照合・マスク後検査の候補一覧にも入れない。入れるとどこでも消える）
+            address_regexes_pre.append((val, f"《{base_label}》", single_char_name_pattern(val, surname=True)))
+            continue
         auto_scan_vals.append(val)
         literal_entries.append((val, f"《{base_label}》"))
-        kinded.append((val, f"《{base_label}》", entry_kind(label=base_label)))
+        kinded.append((val, f"《{base_label}》", kind))
 
     # 氏名の姓だけ・名だけ、住所の別の書き方も消す
     extra, address_regexes, name_warnings = expand_name_address(
         list(dict.fromkeys(k for k in kinded if k[0] and k[2])))
     literal_entries += extra
+    address_regexes = address_regexes_pre + address_regexes
 
     # 値そのものを消すルールを先に（長い値から）、書式パターンは設定順で後に適用する
     rules = build_literal_rules(literal_entries, address_regexes) + build_pattern_rules(
