@@ -3670,6 +3670,8 @@ SCAN_PATTERNS = [
     ("個人名(役職・敬称)",
      rf"(?<![一-龥々])([一-龥々]{{2,3}})(?=[ 　]?(?:課長代理|部長代理|工場長|本部長|事業部長|課長|部長|次長|係長|室長|所長"
      rf"|主任|主査|主幹|班長|社長|専務|常務|取締役|さん|様|殿|氏|君|先生))"),
+    # メールの名乗り（「瑞穂野ケミカルの霧島です」「生産技術部の霧島と申します」）
+    ("個人名(名乗り)", r"(?:の|、|。|^)[ 　]*([一-龥々]{2,4})(?:[ 　][一-龥々]{1,3})?(?=です|と申します|でございます)"),
     # 氏名の後ろのかっこに書いたふりがな（「鈴木一郎（スズキ イチロウ）」）。申込書・名簿でよく書く。
     # 漢字の名前と同じ人を指すので、読みも候補にする
     ("個人名(ふりがな)",
@@ -4030,6 +4032,8 @@ _NOT_PERSON_WORDS = set("""担当 担当者 先方 当方 当社 弊社 貴社 �
 経理 人事 購買 資材 設計 開発 生産 保全 工務 管理 事業 本部 事務 責任者 管理者 代表 社長 部長 課長 係長 主任 所長
 安全 環境 保安 情報 経営 企画 業務 施設 電気 機械 計装 動力 保守 検査 試験 物流 調達 法務 広報 財務 会計 研究 教育
 衛生 防災 品証 品管 生技 製技 施工 工事 電装 制御 運転 操業 整備 庶務 秘書 監査 営繕 技師 医師 弁護 税理 社労
+年月日 日付 年月 印 欄 済 署名 氏名 図番 尺度 名称 品名 備考 変更 内容 日時 承認 照査 検図 設計 製図 作成 確認 審査 検査
+不要 未定 済み 完了 予定 調整 中 他 等 各位 以上 以下 同上 同左 なし 無し 有り 未 要 否 可 不可 正 副
 新任 前任 後任 歴代 同課 同部 同社 当課 当部 自社 他社 両社 双方 各社 本人 ご本人 個人 全員 一同 上司 部下 同僚 先輩 後輩
 """.split())
 _NOT_PERSON_TAIL = "者員方位客家側部課係室所社場店局会署庁"
@@ -4055,6 +4059,8 @@ def _generic_candidate(label: str, val: str) -> bool:
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL or val[-1] in _SAMA_EXCLUDE_TAIL
     if label == "会社名/個人名(様)":
         return val in _NOT_PERSON_WORDS
+    if label == "個人名(名乗り)":
+        return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL
     if label == "個人名(推定)":
         # 1文字の姓＋1文字の名（森林・林道・東西）は一般の語と見分けられない
         return len(val) == 2
@@ -4069,6 +4075,7 @@ def _generic_candidate(label: str, val: str) -> bool:
 
 
 _LIST_LABEL = re.compile(r"^[ 　・\-]*(?:出席者|参加者|出席|参加|同席者?|立会者?|立会い|メンバー|cc|CC|Cc|宛先|To|TO"
+                         r"|From|FROM|差出人|送信者|受信者|宛名"
                          r"|作成|承認|照査|確認|検図|審査|設計|製図|担当者?|記録|記)[ 　]*[：:]", re.M)
 
 
@@ -4093,6 +4100,49 @@ def _listed_names(text: str) -> list[str]:
             if re.fullmatch(r"[一-龥々]{1,4}", tok) and tok not in _NOT_PERSON_WORDS \
                     and tok[-1] not in _NOT_PERSON_TAIL and tok not in out:
                 out.append(tok)
+    # 図面の表題欄（「設計  霧島」「検図\n綾瀬」）: 役割の語の後に、空白・改行を挟んで名前だけが続く
+    for m in re.finditer(r"(?m)(?:^|[ 　]{2,})(?:設計|製図|検図|照査|承認|審査|作成|担当|確認|検査|審査)[ 　]*(?:者)?"
+                         r"(?:[ 　]+|\n)([一-龥々]{1,4})(?=[ 　]{2,}|[ 　]*$)", text):
+        tok = m.group(1)
+        if tok not in _NOT_PERSON_WORDS and tok[-1] not in _NOT_PERSON_TAIL and tok not in out:
+            out.append(tok)
+    return out
+
+
+# 表の見出しから、その列に入るのが人の名前・会社名だと分かるもの（台帳の「客先担当」「当社担当」「客先」）
+_PERSON_HEADER = re.compile(r"(?:担当者?|氏名|名前|作成者?|承認者?|確認者?|照査者?|検図者?|責任者|設計者?|依頼者|発注者"
+                            r"|記入者|点検者|作業者|立会者?|窓口|連絡先|営業)(?:名)?[ 　]*$")
+_COMPANY_HEADER = re.compile(r"(?:客先|顧客|取引先|得意先|発注元|発注者|納入先|納品先|ユーザー|お客様|施主|元請)(?:名|会社名?)?[ 　]*$")
+
+
+def table_column_candidates(rows: list[list[str]]) -> list[dict]:
+    """表（Excelのシート・Wordの表）の見出しが「担当」「客先」の列に入った値を候補にする。
+    台帳では名前に敬称も「担当:」も付かず、辞書に無い姓（霧島）や略した社名（東邦エンジ）は他では拾えない"""
+    out, seen = [], set()
+    for hi, header in enumerate(rows[:30]):  # 見出しは表の上の方にある
+        for col, h in enumerate(header):
+            h = (h or "").strip() if isinstance(h, str) else ""
+            if not h or len(h) > 12:
+                continue
+            kind = "person" if _PERSON_HEADER.search(h) else "company" if _COMPANY_HEADER.search(h) else None
+            if not kind:
+                continue
+            for row in rows[hi + 1:]:
+                v = row[col] if col < len(row) else None
+                if not isinstance(v, str) or not v.strip():
+                    continue
+                v = v.strip()
+                if kind == "person":
+                    for tok in re.split(r"[、,，/／・;；\s]+", v):
+                        tok = re.sub(rf"(?:{_TITLE_ALT})$", "", tok)
+                        if re.fullmatch(r"[一-龥々]{1,4}|[ァ-ヶー]{2,8}", tok) and tok not in _NOT_PERSON_WORDS \
+                                and tok[-1] not in _NOT_PERSON_TAIL and tok not in seen:
+                            seen.add(tok)
+                            out.append({"value": tok, "label": "個人名(担当の列)"})
+                elif 2 <= len(v) <= 40 and not re.fullmatch(r"[\d\W_]+", v) and v not in _NOT_PERSON_WORDS \
+                        and v not in _MAKER_NAMES and v not in seen:
+                    seen.add(v)
+                    out.append({"value": v, "label": "会社名(客先の列)"})
     return out
 
 
@@ -4168,6 +4218,8 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
 
     doc, _ = _open_pdf_all_layers(pdf_bytes)  # 非表示レイヤーの文字・画像も候補に出す
     texts = [page.get_text() for page in doc]
+    # 見た目の並びの文字も見る（表題欄の「設計」と「霧島」は別の文字のまとまりで、見た目では同じ行）
+    texts += [page.get_text(sort=True) for page in doc]
     # 文書情報（タイトル・作成者等）も候補の対象にする。ここを見ないと、
     # ページ上に出てこない客先名・担当者名が候補一覧に現れず、
     # 利用者がチェックする機会のないままファイルに残ってしまう。
@@ -4181,8 +4233,21 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
 
 
 def scan_docx_candidates(source, extra_patterns: list[dict] | None = None) -> list[dict]:
-    """DOCXテキストからマスク候補を検出して返す（sourceはパスまたはfile-like）"""
-    return scan_text_candidates(extract_docx_text(source), extra_patterns)
+    """DOCXテキストからマスク候補を検出して返す（sourceはパスまたはfile-like）。
+    表の見出しが「担当」「客先」の列の値も候補にする"""
+    found = scan_text_candidates(extract_docx_text(source), extra_patterns)
+    try:
+        from docx import Document
+        if hasattr(source, "seek"):
+            source.seek(0)
+        have = {f["value"] for f in found}
+        for table in Document(source).tables:
+            rows = [[cell.text for cell in row.cells] for row in table.rows]
+            found += [f for f in table_column_candidates(rows) if f["value"] not in have]
+            have = {f["value"] for f in found}
+    except Exception:
+        pass
+    return found
 
 
 def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = None,
@@ -4193,7 +4258,17 @@ def scan_plain_text_candidates(raw: bytes, extra_patterns: list[dict] | None = N
         text = _TAG.sub(" ", text)
     elif suffix != ".json":
         text = _decode_text_escapes(text)
-    return scan_text_candidates(text, extra_patterns)
+    found = scan_text_candidates(text, extra_patterns)
+    if suffix in (".csv", ".tsv"):
+        # 表の見出しが「担当」「客先」の列の値も候補にする（台帳を CSV で出したもの）
+        import csv
+        try:
+            rows = list(csv.reader(text.splitlines(), delimiter="\t" if suffix == ".tsv" else ","))
+            have = {f["value"] for f in found}
+            found += [f for f in table_column_candidates(rows) if f["value"] not in have]
+        except csv.Error:
+            pass
+    return found
 
 
 def scan_file_candidates(filename: str, raw: bytes, extra_patterns: list[dict] | None = None) -> list[dict]:
@@ -8195,8 +8270,22 @@ def extract_xlsx_text(source) -> str:
 
 
 def scan_xlsx_candidates(source, extra_patterns: list[dict] | None = None) -> list[dict]:
-    """XLSXの文字列セルからマスク候補を検出して返す"""
-    return scan_text_candidates(extract_xlsx_text(source), extra_patterns)
+    """XLSXの文字列セルからマスク候補を検出して返す（見出しが「担当」「客先」の列の値も）"""
+    import openpyxl
+    if hasattr(source, "seek"):
+        source.seek(0)
+    found = scan_text_candidates(extract_xlsx_text(source), extra_patterns)
+    try:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
+        for ws in wb.worksheets:
+            rows = [[c if isinstance(c, str) else None for c in r] for r in ws.iter_rows(values_only=True, max_row=5000)]
+            have = {f["value"] for f in found}
+            found += [f for f in table_column_candidates(rows) if f["value"] not in have]
+    except Exception:
+        pass
+    return found
 
 
 # ---- 数式セル ----

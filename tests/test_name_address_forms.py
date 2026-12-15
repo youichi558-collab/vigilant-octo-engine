@@ -321,3 +321,74 @@ def test_common_words_are_not_candidates():
          "本社工場と第二工場。水処理プラントの改修。当社エンジニアリング部門。設計担当 承認済み。"
          "三菱電機の盤。安全課長が確認。新工場の建設。仕様書のとおり。同様に。誠にありがとう。森林の整備。")
     assert scan_text_candidates(t) == []
+
+
+def _post_candidates(client, path):
+    from mask_tool import scan_file_candidates
+    cands = scan_file_candidates(path.name, path.read_bytes())
+    resp = client.post("/process", data={"auto_scan_candidates": json.dumps(cands, ensure_ascii=False),
+                                         "file": (io.BytesIO(path.read_bytes()), path.name)},
+                       content_type="multipart/form-data")
+    out = path.with_name("out_" + path.name)
+    out.write_bytes(resp.data)
+    return cands, out
+
+
+def test_ledger_columns_named_by_header(client, tmp_path):
+    """台帳の見出しが「客先担当」「当社担当」「客先」の列の値（敬称なし・辞書に無い姓・略した社名）"""
+    wb = Workbook()
+    for r in [["No", "設備名", "客先", "客先担当", "当社担当"],
+              [1, "充填機", "瑞穂野ケミカル", "霧島", "伊吹"],
+              [2, "コンベヤ", "東邦エンジ", "綾瀬", "真壁"]]:
+        wb.active.append(r)
+    src = tmp_path / "ledger.xlsx"
+    wb.save(src)
+    _, out = _post_candidates(client, src)
+    found = ooxml_leaks(out, ["霧島", "伊吹", "綾瀬", "真壁", "瑞穂野", "東邦"])
+    assert not found, found
+
+
+def test_word_table_columns_named_by_header(client, tmp_path):
+    d = Document()
+    t = d.add_table(rows=3, cols=3)
+    for i, r in enumerate([["項目", "担当者", "客先"], ["配線", "霧島", "東邦エンジ"], ["試運転", "綾瀬、真壁", ""]]):
+        for j, v in enumerate(r):
+            t.cell(i, j).text = v
+    src = tmp_path / "t.docx"
+    d.save(src)
+    _, out = _post_candidates(client, src)
+    found = ooxml_leaks(out, ["霧島", "綾瀬", "真壁", "東邦"])
+    assert not found, found
+
+
+def test_drawing_title_block_names(client, tmp_path):
+    """図面の表題欄: 「設計」「検図」「承認」の欄の隣に名前だけ（敬称・コロンなし、別の文字のまとまり）"""
+    import fitz
+    doc = fitz.open()
+    pg = doc.new_page()
+    for x, y, t in [(300, 700, "設計"), (340, 700, "霧島"), (300, 720, "検図"), (340, 720, "綾瀬"),
+                    (300, 740, "承認"), (340, 740, "真壁"), (400, 700, "作成"), (440, 700, "年月日")]:
+        pg.insert_text((x, y), t, fontname="japan", fontsize=9)
+    src = tmp_path / "dwg.pdf"
+    doc.save(src)
+    cands, out = _post_candidates(client, src)
+    assert "年月日" not in [c["value"] for c in cands]
+    found = pdf_leaks(out, ["霧島", "綾瀬", "真壁"])
+    assert not found, found
+
+
+def test_email_header_and_self_introduction(client, tmp_path):
+    src = tmp_path / "mail.txt"
+    src.write_text("From: 霧島 遥人 <kirishima@example.co.jp>\nCc: 綾瀬; 真壁\n\n"
+                   "瑞穂野ケミカルの早乙女です。\n霧島さんにもお伝えください。", encoding="utf-8")
+    _, out = _post_candidates(client, src)
+    text = out.read_text(encoding="utf-8")
+    assert not [s for s in ["霧島", "遥人", "綾瀬", "真壁", "早乙女"] if s in text], text
+
+
+def test_csv_columns_named_by_header(client, tmp_path):
+    src = tmp_path / "ledger.csv"
+    src.write_text("No,設備名,客先,客先担当\n1,充填機,東邦エンジ,霧島\n2,コンベヤ,瑞穂野ケミカル,綾瀬\n", encoding="utf-8")
+    _, out = _post_candidates(client, src)
+    text = out.read_text(encoding="utf-8")
+    assert not [s for s in ["霧島", "綾瀬", "東邦", "瑞穂野"] if s in text], text
