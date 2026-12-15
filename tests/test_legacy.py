@@ -97,7 +97,7 @@ def test_app_legacy_flow(tmp_path, secrets, legacy_files, converter_calls):
     assert images and images[0]["part"].startswith("ppt/media/")
     resp = send("/process", {f"val_{i}": s for i, s in enumerate(secrets)} | {"img_part": images[0]["part"]})
     assert resp.status_code == 200, resp.get_data(as_text=True)
-    assert "_masked.pptx" in resp.headers["Content-Disposition"]
+    assert resp.headers["Content-Disposition"].rstrip('"').endswith(".pptx")
     out = tmp_path / "out.pptx"
     out.write_bytes(resp.data)
     assert ooxml_leaks(out, secrets) == {}

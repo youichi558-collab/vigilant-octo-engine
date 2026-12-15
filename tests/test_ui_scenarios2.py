@@ -543,7 +543,7 @@ def test_download_name_hides_customer(page, tmp_path):
     page.set_input_files("#fileInput", _payload(src))
     _wait_loaded(page)
     out = _run(page, tmp_path)
-    assert CUSTOMER not in out.name and out.name.endswith("_masked.txt"), out.name
+    assert out.name.startswith("マスク済み_") and out.name.endswith(".txt") and "打合せ" not in out.name, out.name
     assert CUSTOMER not in page.text_content("#resultBox")
 
 

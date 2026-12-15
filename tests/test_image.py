@@ -167,7 +167,7 @@ def test_app_preview_and_process(client, tmp_path, secrets):
     out.write_bytes(resp.data)
     _assert_boxed(out)
     assert image_leaks(out, secrets) == []
-    assert "photo_masked.jpg" in resp.headers["Content-Disposition"]
+    assert ".jpg" in resp.headers["Content-Disposition"] and "photo" not in resp.headers["Content-Disposition"]
     warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
     assert any("画像の中の文字" in w for w in warnings)
     audit = json.loads(base64.b64decode(resp.headers["X-Mask-Audit"]).decode())

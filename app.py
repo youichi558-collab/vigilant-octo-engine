@@ -9,6 +9,7 @@
 """
 
 import base64
+from datetime import datetime
 import io
 import json
 import os
@@ -452,14 +453,9 @@ def process():
     warnings = name_warnings + list(warnings or [])
 
     # ファイル名にも客先名・設備番号を入れることが多い（「○○様_納入仕様書.docx」）。
-    # 中身を消しても出力名に残ると、共有した時点で漏れるので同じ規則で置き換える
-    stem = Path(file.filename).stem
-    masked_stem, _ = apply_rules(stem, _literal_rules(candidate_texts) + rules)
-    masked_stem = re.sub(r'[\\/:*?"<>|]', "_", masked_stem).strip() or "masked"
-    if masked_stem != stem:
-        warnings = list(warnings or []) + [
-            "ファイル名にマスク対象の値が入っていたため、ダウンロードするファイル名も置き換えました"]
-    output_name = masked_stem + "_masked" + out_suffix
+    # 元の名前にマスクのルールを当てる方式は、入力していない値や書き方の違いが微妙に残り、
+    # 《マスク》の字が名前に入って不自然だった。元の名前は一切使わず、日時だけの名前にする
+    output_name = "マスク済み_" + datetime.now().strftime("%Y%m%d_%H%M%S") + out_suffix
     response = send_file(str(tmp_out), as_attachment=True, download_name=output_name)
 
     # 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）。画面に表示する
