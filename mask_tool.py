@@ -3631,6 +3631,10 @@ SCAN_PATTERNS = [
     ("メール",   r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
     ("郵便番号", r"(?:〒|(?<![0-9A-Za-z\-－]))\d{3}[\-－]\d{4}(?![0-9\-－])"),
     ("IPアドレス", r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
+    # 会社のホームページ・社内サーバーの URL（ドメインから会社が分かる）。メールアドレスと違い形式ルールには
+    # 入れていない（部品メーカーのカタログの URL まで黙って消さないよう、候補として見せて選んでもらう）
+    ("URL", r"(?:https?://|(?<![A-Za-z0-9@.\-])www\.)[A-Za-z0-9][A-Za-z0-9.\-]*(?::\d+)?"
+            r"(?:/[A-Za-z0-9\-._~%!$&'*+,;=:@/?#]*[A-Za-z0-9\-_~%&=/#])?"),
 
     # ---- ここから: 会社名/プロジェクト名/個人名など「形式のない自由記述」の推定候補 ----
     # ラベル一致（〇〇：△△ の△△部分を候補にする。誤検出が少なく精度が高い）
@@ -4013,6 +4017,88 @@ def company_short_forms(value: str) -> list[str]:
         if head != core and head not in _COMPANY_PREFIX_STOP and not _JP_PREFS.match(head):
             forms.append(head)
     return forms
+
+
+# 社名の後ろに付く、会社の種類のほかの書き方（旧字の株式會社・KK・「〜社」）
+_CORP_ANY = "(?:" + "|".join(_corp_regex(*f) for f in _CORP_FORMS) + ")"
+_CORP_AFTER = ("(?:" + "|".join(_corp_regex(*f) for f in _CORP_FORMS)
+               + r"|株[ 　]*式[ 　]*會[ 　]*社|[KＫ][.．]?[KＫ][.．]?(?![A-Za-zＡ-Ｚａ-ｚ])|社(?![一-龥々]))")
+
+
+def company_core(value: str) -> str:
+    """会社名から会社の種類（株式会社・(株)・㈱ 等）を除いた名前"""
+    return _CORP_TOKEN.sub("", _compose_marks(value)).strip(" 　")
+
+
+def company_core_is_generic(core: str) -> bool:
+    """種類を除いた名前だけで消すと、一般の語・地名まで消える（東京株式会社 → 東京）"""
+    return len(core) < 2 or core in _COMPANY_PREFIX_STOP or bool(_JP_PREFS.match(core))
+
+
+def company_core_pattern(value: str) -> tuple[str, str] | None:
+    """正式名（瑞穂野ケミカル株式会社）を入れても、文書には会社の種類の位置や有無を変えて書かれる
+    （㈱瑞穂野ケミカル・株式会社瑞穂野ケミカル・瑞穂野ケミカルさん・瑞穂野ケミカル社）。種類を除いた名前と、
+    その前後に付いた種類の語をまとめて消す (見せる値, 正規表現) を返す"""
+    core = company_core(value)
+    if company_core_is_generic(core):
+        return None
+    return core, rf"(?:{_CORP_ANY}[ 　]*)?(?:{tolerant_pattern(core)})(?:[ 　]*{_CORP_AFTER})?"
+
+
+_PROJECT_NUM = re.compile(r"(第|No\.?|#)?[ 　]*([0-9]+|[〇一二三四五六七八九]+)(号)?", re.I)
+_KANA_KANJI_EDGE = re.compile(r"(?<=[ァ-ヶー])(?=[一-龥々])|(?<=[一-龥々])(?=[ァ-ヶー])")
+
+
+def project_pattern(value: str) -> tuple[str, str] | None:
+    """工事名・案件名の言い換え（「2号ライン更新工事」⇔「2号ライン更新」「第2ライン更新工事」
+    「No.2ライン更新工事」「2号ラインの更新工事」）にも一致する (見せる値, 正規表現) を返す。
+    末尾の「工事」の有無、番号の書き方（N号・第N・No.N・#N）、カタカナと漢字の境目の「の」だけを許す。
+    「工事」を除いて4文字に満たない名前は、一般の語まで消えるので推測しない"""
+    v = unicodedata.normalize("NFKC", _compose_marks(value)).strip(" 　")
+    stem = re.sub(r"工事$", "", v)
+    if len(stem) < 4:
+        return None
+
+    def text(piece: str) -> str:
+        return "の?".join(tolerant_pattern(t) for t in _KANA_KANJI_EDGE.split(piece) if t)
+
+    parts, last = [], 0
+    for m in _PROJECT_NUM.finditer(stem):
+        kanji = not m.group(2).isdigit()
+        if not (m.group(1) or m.group(3)) or (kanji and len(m.group(2)) > 1):
+            continue  # 番号の印（第・No.・#・号）が付いた所だけ
+        if m.start() > last:
+            parts.append(text(stem[last:m.start()]))
+        num = f"{_VS_OPT}".join(_tolerant_char_parts(m.group(2)))
+        parts.append(rf"(?:第|[NnＮｎ][OoＯｏ][.．]?|№|[#＃])?[ 　]*(?<![0-9０-９〇一二三四五六七八九十])(?:{num})"
+                     rf"(?![0-9０-９〇一二三四五六七八九十])[ 　]*号?")
+        last = m.end()
+    if last < len(stem):
+        parts.append(text(stem[last:]))
+    return stem, "の?".join(p for p in parts if p) + rf"(?:{_SPACE_CLASS}*工{_SPACE_CLASS}*事)?"
+
+
+def name_initial_patterns(surname: str, given: str) -> list[tuple[str, str]]:
+    """同じ姓の人を区別する書き方「鈴木(一)」と、ローマ字の頭文字「I.Suzuki」「Suzuki I.」「S. Ichiro」。
+    姓・名だけを消すと頭文字が残る"""
+    out = []
+    if surname and given:
+        out.append((f"{surname}({given[0]})",
+                    rf"(?:{tolerant_pattern(surname)})[ 　]*[(（][ 　]*(?:{tolerant_pattern(given[0])})[ 　]*[)）]"))
+    roma = []
+    for w in (surname, given):
+        hira = kanji_reading(w) if re.search(r"[一-龥々]", w or "") else None
+        roma.append(_romaji_forms(hira) if hira else [])
+    not_alpha_before, not_alpha_after = r"(?<![A-Za-zＡ-Ｚａ-ｚ])", r"(?![A-Za-zＡ-Ｚａ-ｚ])"
+    for word, other in ((roma[0], roma[1]), (roma[1], roma[0])):
+        if not word or not other:
+            continue
+        alt = "|".join(tolerant_pattern(f) for f in sorted(word, key=len, reverse=True))
+        ini = tolerant_pattern(other[0][0])
+        shown = f"{other[0][0].upper()}.{word[0].upper()}"
+        out.append((shown, rf"{not_alpha_before}(?:{ini})[.．][ 　]?(?:{alt}){not_alpha_after}"
+                           rf"|{not_alpha_before}(?:{alt})[,，]?[ 　]*(?:{ini})[.．]"))
+    return out
 
 
 def company_reading_patterns(value: str) -> list[tuple[str, str]]:

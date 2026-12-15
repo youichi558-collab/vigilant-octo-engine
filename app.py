@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -116,6 +116,8 @@ ADDRESS_LABELS = ("住所",)
 COMPANY_KEYS = ("customer_full", "customer_short", "customer_abbrev", "own_company", "vendor")
 COMPANY_LABELS = ("会社名",)
 CODE_KEYS = ("equipment_no", "machine_no", "drawing_no", "order_no", "serial_no")
+PROJECT_KEYS = ("project_name",)
+PROJECT_LABELS = ("プロジェクト名",)
 
 
 def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[str]]:
@@ -159,10 +161,26 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
             for shown, pat in readings:
                 regexes.append((shown, label, pat))
                 guessed.append(shown)
+            if len(parts or []) == 2:
+                # 「鈴木(一)」「I.Suzuki」のように名・姓を頭文字にした書き方
+                regexes += [(shown, label, pat) for shown, pat in name_initial_patterns(*parts)]
         elif kind == "code":
             for shown, pat in code_patterns(val):
                 regexes.append((shown, label, pat))
+        elif kind == "project":
+            found = project_pattern(val)
+            if found:
+                regexes.append((found[0], label, found[1]))
         elif kind == "company":
+            # 会社の種類（株式会社・㈱ 等）の位置や有無を変えた書き方（㈱瑞穂野ケミカル・瑞穂野ケミカルさん）
+            found = company_core_pattern(val)
+            if found:
+                # 入れた値そのもののルールより先に当てる（同じ長さなら正規表現が先）。値そのもののルールは字の間の
+                # 改行も許すので、先に当たると次の行の頭の (株) まで取り込み、行がつながる
+                regexes.append((val, label, found[1]))
+            elif company_core(val) != val.strip(" 　"):
+                warnings.append(f"「{val}」は、会社の種類（株式会社等）を除いた「{company_core(val)}」が一般の語・地名のため、"
+                                f"種類を付けずに書かれた所は消していません。消す場合は、その書き方も入力欄に入れてください")
             for f in company_short_forms(val):
                 extra.append((f, label))
                 guessed.append(f)
@@ -209,6 +227,8 @@ def entry_kind(key: str = "", label: str = "") -> str:
         return "company"
     if key.startswith(CODE_KEYS):
         return "code"
+    if key.startswith(PROJECT_KEYS) or label in PROJECT_LABELS:
+        return "project"
     if label in PERSON_LABELS:
         return "person_candidate"
     if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:
