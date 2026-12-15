@@ -4151,6 +4151,27 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
     return out
 
 
+
+_CODE_SEP = r"[\-－‐‑‒–—―−_＿ 　/／.．・]"
+
+
+def code_patterns(value: str) -> list[tuple[str, str]]:
+    """設備番号・図番・注文番号などの英数字の番号から、区切りの書き方の違い
+    （MZ-L3-0425 ⇔ MZL30425・MZ_L3_0425・MZ L3 0425）にも一致する正規表現を作る。
+    最後の区切りの後が5桁以上の数字なら、その数字だけで書かれた所（注文No.08812）も消す。
+    戻り値は (見せる値, 正規表現) の一覧"""
+    v = unicodedata.normalize("NFKC", value.strip())
+    chunks = [c for c in re.split(_CODE_SEP + "+", v) if c]
+    if len(chunks) < 2 or not all(re.fullmatch(r"[A-Za-z0-9]+", c) for c in chunks) \
+            or not re.search(r"\d", v) or len("".join(chunks)) < 5:
+        return []
+    body = (_CODE_SEP + "?").join(tolerant_pattern(c) for c in chunks)
+    out = [(value, rf"(?<![A-Za-z0-9Ａ-Ｚａ-ｚ０-９]){body}(?![0-9０-９])")]
+    tail = chunks[-1]
+    if re.fullmatch(r"\d{5,}", tail):
+        out.append((tail, rf"(?<![0-9０-９]){tolerant_pattern(tail)}(?![0-9０-９])"))
+    return out
+
 def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) -> list[dict]:
     """任意のテキストからマスク候補を検出して返す（PDF/DOCX/テキスト共通）
 

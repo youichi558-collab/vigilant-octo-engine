@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -115,6 +115,7 @@ PERSON_LABELS = ("個人名", "担当者名", "会社名/個人名")
 ADDRESS_LABELS = ("住所",)
 COMPANY_KEYS = ("customer_full", "customer_short", "customer_abbrev", "own_company", "vendor")
 COMPANY_LABELS = ("会社名",)
+CODE_KEYS = ("equipment_no", "machine_no", "drawing_no", "order_no", "serial_no")
 
 
 def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[str]]:
@@ -158,6 +159,9 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
             for shown, pat in readings:
                 regexes.append((shown, label, pat))
                 guessed.append(shown)
+        elif kind == "code":
+            for shown, pat in code_patterns(val):
+                regexes.append((shown, label, pat))
         elif kind == "company":
             for f in company_short_forms(val):
                 extra.append((f, label))
@@ -203,6 +207,8 @@ def entry_kind(key: str = "", label: str = "") -> str:
         return "person"
     if key.startswith(COMPANY_KEYS) or label in COMPANY_LABELS:
         return "company"
+    if key.startswith(CODE_KEYS):
+        return "code"
     if label in PERSON_LABELS:
         return "person_candidate"
     if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:
