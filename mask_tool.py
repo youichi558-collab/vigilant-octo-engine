@@ -135,7 +135,8 @@ def _numbered_label(rule: MaskRule, m: re.Match, st: dict | None, expand: bool =
         return label
     form = _LABEL_FORM.match(label)
     original = m.group(0)
-    if not form or not original:
+    # 名前が数字で終わる目印（《会社1》）は、番号を足すと名前と番号の境目が分からなくなるので番号を付けない
+    if not form or not original or form.group(2)[-1].isdigit():
         return label
     # 既に置いた番号付きの目印の中（《マスク12》の「12」）には一致させない。目印が壊れると戻せなくなる。
     # 文書にもとからある《…》は対象外（発行した目印だけを守る。守りすぎると値が残る）
@@ -148,20 +149,40 @@ def _numbered_label(rule: MaskRule, m: re.Match, st: dict | None, expand: bool =
     key = (label, original)
     n = st["numbers"].get(key)
     if n is None:
-        n = st["numbers"][key] = len(st["numbers"]) + 1
+        n = st["numbers"][key] = st["base"] + len(st["numbers"]) + 1
         st["entries"][str(n)] = {"original": original, "kind": form.group(2),
                                  "prefix": form.group(1), "suffix": form.group(3)}
         st["issued"].add(f"《{form.group(2)}{n}》")
     return f"{form.group(1)}《{form.group(2)}{n}》{form.group(3)}"
 
 
+def _max_token_number(path: Path) -> int:
+    """入力のファイルに既にある番号付きの目印（《マスク3》）の、いちばん大きい番号。無ければ 0。
+    番号付きでマスクしたファイルをもう一度マスクするとき、前の番号と重ねない（重なると、戻すときに別の値が入る）"""
+    import html as _html
+    import zipfile
+    best = 0
+    try:
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                if name.lower().endswith((".xml", ".rels", ".vml")):
+                    text = z.read(name).decode("utf-8", "ignore")
+                    if "《" in text or "&#" in text:
+                        for m in re.finditer(r"《[^《》]{0,40}?([0-9]{1,9})》", _html.unescape(text)):
+                            best = max(best, int(m.group(1)))
+    except (zipfile.BadZipFile, OSError):
+        pass
+    return best
+
+
 def xlsx_value_extent(ws) -> tuple[int, int]:
     """値のあるセルの最大の行・列（書式だけのセルは数えない）"""
+    # iter_rows は使わない（遠くのセルが1つあると、何十億もの升目を作って終わらない。_xlsx_rows と同じ理由）
     rows = cols = 0
-    for row in ws.iter_rows():
-        for cell in row:
-            if cell.value is not None and cell.value != "":
-                rows, cols = max(rows, cell.row), max(cols, cell.column)
+    cells = getattr(ws, "_cells", None)
+    for cell in (cells.values() if cells is not None else (c for row in ws.iter_rows() for c in row)):
+        if cell.value is not None and cell.value != "":
+            rows, cols = max(rows, cell.row), max(cols, cell.column)
     return rows, cols
 
 
@@ -173,7 +194,8 @@ def _finish_restore_table(st: dict, output_path: Path, rules: list[MaskRule]) ->
     table = {"format": RESTORE_TABLE_FORMAT, "version": 1,
              "created": datetime.now().isoformat(timespec="seconds"),
              "masked_file": "", "original_file": "",
-             "entries": st["entries"], "cells": [], "sheets": {}, "unnumbered": 0}
+             "entries": st["entries"], "cells": [], "sheets": {}, "sheet_titles": st["sheet_titles"],
+             "unnumbered": 0}
     if output_path.suffix.lower() == ".xlsx":
         import openpyxl
         wb = openpyxl.load_workbook(str(output_path), data_only=False)
@@ -194,7 +216,8 @@ def _finish_restore_table(st: dict, output_path: Path, rules: list[MaskRule]) ->
     try:
         with zipfile.ZipFile(output_path) as z:
             for name in z.namelist():
-                if name.lower().endswith((".xml", ".rels", ".vml")):
+                # 取り込まれた別形式の文書（altChunk の HTML 等）も数える。そこは番号を付けていない
+                if name.lower().endswith((".xml", ".rels", ".vml")) or _ooxml_import_suffix(name) in _OOXML_IMPORT_TEXT:
                     text = _html.unescape(z.read(name).decode("utf-8", "ignore"))  # 文字参照（&#12298;）の形でも数える
                     count += sum(text.count(p) for p in plain)
     except (zipfile.BadZipFile, OSError):
@@ -9209,6 +9232,8 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total += rename_count
     st = _numbering()
     if st is not None:
+        st["sheet_titles"].update({ws.title: original_titles[id(ws)] for ws in wb.worksheets
+                                   if ws.title != original_titles[id(ws)]})
         st["cells"] += [{"sheet": ws.title, "original_sheet": original_titles[id(ws)], "cell": coord,
                          "kind": kind, **({"formatted": True} if formatted else {})}
                         for ws, coord, kind, formatted in restore_cells]
@@ -10100,7 +10125,12 @@ def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], ima
         reject_locked(input_path.name, input_path.read_bytes())
     _reset_warnings()
     if restorable and suffix in (".docx", ".xlsx"):
-        _number_state.st = {"suspended": 0, "numbers": {}, "entries": {}, "issued": set(), "cells": []}
+        base = _max_token_number(input_path)
+        _number_state.st = {"suspended": 0, "numbers": {}, "entries": {}, "issued": set(), "cells": [],
+                            "sheet_titles": {}, "base": base}
+        if base:
+            _warn(f"このファイルには既に番号の付いた目印があります（《…{base}》まで）。今回の番号は {base + 1} から付けました。"
+                  "前の目印を元に戻すには、前にマスクしたときの対応表が要ります")
     elif restorable:
         _warn("この形式は元に戻せません（元に戻せるのは Word・Excel だけです）。番号と対応表は作っていません")
     try:

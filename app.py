@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import tempfile
 import threading
@@ -535,10 +536,14 @@ def restore():
     edited.save(str(tmp_edited))
     try:
         report = restore_file(tmp_original, tmp_edited, table, tmp_out)
+        restored_bytes = tmp_out.read_bytes()
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:  # noqa: BLE001
         return jsonify({"error": f"処理エラー: {e}"}), 500
+    finally:
+        # 原本・戻したファイルには元の値が入っている。一時フォルダーに残さない
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # 3つが対にならないときも止めない（ファイル名は利用者が変えることがある）。知らせるだけ
     modern = {".doc": ".docx", ".xls": ".xlsx"}
@@ -553,7 +558,7 @@ def restore():
                                   "（名前を変えただけなら問題ありません。別のファイルの対応表なら選び直してください）")
 
     output_name = "元に戻した_" + datetime.now().strftime("%Y%m%d_%H%M%S") + edited_suffix
-    response = send_file(str(tmp_out), as_attachment=True, download_name=output_name)
+    response = send_file(io.BytesIO(restored_bytes), as_attachment=True, download_name=output_name)
     response.headers["X-Restore-Report"] = base64.b64encode(
         json.dumps(report, ensure_ascii=False).encode()).decode()
     return response

@@ -63,9 +63,16 @@ def load_table(data: bytes) -> dict:
         entries[key] = {"original": e["original"], "kind": e["kind"],
                         "prefix": str(e.get("prefix") or ""), "suffix": str(e.get("suffix") or "")}
     table["entries"] = entries
-    table["cells"] = [c for c in table.get("cells") or [] if isinstance(c, dict)
-                      and all(isinstance(c.get(k), str) for k in ("sheet", "original_sheet", "cell", "kind", "text"))]
-    table["sheets"] = table.get("sheets") if isinstance(table.get("sheets"), dict) else {}
+    # 手で書き換えられた対応表でも止まらないよう、形の合うものだけを使う
+    cells = table.get("cells") if isinstance(table.get("cells"), list) else []
+    table["cells"] = [c for c in cells if isinstance(c, dict)
+                      and all(isinstance(c.get(k), str) for k in ("sheet", "original_sheet", "cell", "kind", "text"))
+                      and re.fullmatch(r"[A-Z]{1,3}[0-9]{1,7}", c["cell"])]
+    sheets = table.get("sheets") if isinstance(table.get("sheets"), dict) else {}
+    table["sheets"] = {k: v for k, v in sheets.items() if isinstance(v, dict)
+                       and isinstance(v.get("rows"), int) and isinstance(v.get("cols"), int)}
+    titles = table.get("sheet_titles") if isinstance(table.get("sheet_titles"), dict) else {}
+    table["sheet_titles"] = {k: v for k, v in titles.items() if isinstance(k, str) and isinstance(v, str)}
     return table
 
 
@@ -253,6 +260,22 @@ def _plan_cell_restores(original: Path | None, edited: Path, table: dict,
     with zipfile.ZipFile(edited) as z:
         parts = {html.unescape(title): path for title, path in mask_tool._xlsx_sheets(z)}
 
+    # 表の名前・名前の定義は戻さない（《》の無い マスク1_単価 の形のまま）。原本の数式がその元の名前を
+    # 使っていると、戻した数式は無い名前を指して #NAME? になる。そういう数式は戻さない
+    entries = {int(k): e for k, e in table["entries"].items()}
+    kept_names: set[str] = set()
+    with zipfile.ZipFile(edited) as z:
+        for name in z.namelist():
+            if name == "xl/workbook.xml" or name.startswith("xl/tables/"):
+                xml = html.unescape(z.read(name).decode("utf-8", "replace"))
+                for m in re.finditer(r'<(?:definedName|table|tableColumn)\b[^>]*?\b(?:name|displayName)="([^"]*)"', xml):
+                    masked_name = m.group(1)
+                    orig_name = masked_name
+                    for num, e in entries.items():
+                        orig_name = re.sub(rf"{re.escape(e['kind'])}{num}(?![0-9])", lambda _m, v=e["original"]: v, orig_name)
+                    if orig_name != masked_name:
+                        kept_names.add(orig_name)
+
     plan: dict[str, dict[str, tuple[str, str]]] = {}
     for sheet, cells in by_sheet.items():
         n = len(cells)
@@ -282,7 +305,12 @@ def _plan_cell_restores(original: Path | None, edited: Path, table: dict,
             value = wo[c["cell"]].value
             if c["kind"] == "formula":
                 if isinstance(value, str) and value.startswith("=") and len(value) > 1:
-                    sheet_plan[c["cell"]] = ("f", value[1:])
+                    used = sorted(n for n in kept_names if n in value)
+                    if used:
+                        problems.append(f"{sheet}!{c['cell']} は数式には戻せませんでした（文字として戻しています）: "
+                                        f"数式が使う名前「{used[0]}」は、戻していない表の名前・名前の定義です")
+                    else:
+                        sheet_plan[c["cell"]] = ("f", value[1:])
                 elif getattr(wo[c["cell"]], "data_type", "") == "f":
                     bad += 1  # 配列数式など、文字として取り出せない数式
                 else:
@@ -393,14 +421,23 @@ def _iter_places(path: Path):
         shared = _shared_string_cells(z) if is_xlsx else {}
         sheet_titles = {p: html.unescape(t) for t, p in mask_tool._xlsx_sheets(z)} if is_xlsx else {}
         for name in z.namelist():
+            if mask_tool._ooxml_import_suffix(name) in mask_tool._OOXML_IMPORT_TEXT:
+                raw = z.read(name)
+                for enc in ("utf-8", "utf-16", "cp932"):
+                    try:
+                        text = raw.decode(enc)
+                        break
+                    except UnicodeError:
+                        text = ""
+                yield (f"取り込まれた別形式の文書（{name.rsplit('/', 1)[-1]}）",
+                       html.unescape(re.sub(r"<[^>]*>", " ", text)), False)
+                continue
             if not mask_tool._is_ooxml_text_part(name):
                 continue
             decoded = mask_tool._decode_xml_part(z.read(name))
             if decoded is None:
                 continue
             xml = decoded[0]
-            if "《" not in xml and "&#" not in xml and "マスク" not in xml:
-                continue
             label = _part_label(name)
             if name == "xl/sharedStrings.xml":
                 for i, m in enumerate(re.finditer(r"<si\b[^>]*>(.*?)</si>|<si\s*/>", xml, re.S)):
@@ -438,7 +475,10 @@ def _snippet(text: str, start: int, end: int) -> str:
 def _find_leftovers(path: Path, restorer: _Restorer, problems: list[str], notes: list[str]):
     plain = re.compile("《" + _SP + "(?:" + "|".join(re.escape(k) for k in sorted(restorer.kinds, key=len, reverse=True))
                        + ")" + _SP + "》") if restorer.kinds else None
-    bare = re.compile(r"(?<![《\w])マスク" + _SP + r"([0-9０-９]+)(?![0-9０-９》])") if "マスク" in restorer.kinds else None
+    # かっこの無い・かっこが別の字に変わった目印（マスク1・≪マスク1≫）。「マスク」以外の名前（電話番号1）は
+    # 普通の文にもある字なので、その番号の目印がファイルのどこにも無かったときだけ知らせる
+    kind_alt = "|".join(re.escape(e["kind"]) for e in sorted(restorer.entries.values(), key=lambda e: -len(e["kind"])))
+    bare = re.compile(rf"(?<![《\w])({kind_alt}){_SP}([0-9０-９]+)(?![0-9０-９》])") if kind_alt else None
     found: list[str] = []
     names_left = 0
     seen = set()
@@ -462,15 +502,20 @@ def _find_leftovers(path: Path, restorer: _Restorer, problems: list[str], notes:
                     if (where, m.group(0), m.start()) not in seen:
                         seen.add((where, m.group(0), m.start()))
                         found.append(f"{where}: 番号の無い目印 {m.group(0)} は戻せません（{_snippet(text, m.start(), m.end())}）")
-        if bare and "マスク" in text:
+        if bare:
             for m in bare.finditer(text):
-                if _digits(m.group(1)) not in restorer.entries:
+                num = _digits(m.group(2))
+                entry = restorer.entries.get(num)
+                if entry is None or _kind_key(entry["kind"]) != _kind_key(m.group(1)):
+                    continue
+                if m.group(1) != "マスク" and num in restorer.seen:
                     continue
                 if is_name:
                     names_left += 1
                 elif (where, m.group(0), m.start()) not in seen:
                     seen.add((where, m.group(0), m.start()))
-                    found.append(f"{where}: かっこの無い目印 {m.group(0)} は戻していません（{_snippet(text, m.start(), m.end())}）")
+                    found.append(f"{where}: かっこ《》の無い（または別のかっこに変わった）目印 {m.group(0)} は戻していません"
+                                 f"（{_snippet(text, m.start(), m.end())}）")
     problems += found[:MAX_LISTED]
     if len(found) > MAX_LISTED:
         problems.append(f"ほかに {len(found) - MAX_LISTED} か所、戻せなかった目印があります")
@@ -537,6 +582,16 @@ def restore_file(original: Path | None, edited: Path, table: dict, output: Path)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as z:
         for info, data in new_items:
             z.writestr(info, data)
+
+    if suffix == ".xlsx" and table.get("sheet_titles"):
+        # シート名は31文字まで。番号を足して切れた分は目印からは戻らないので、元の名前と一緒に知らせる
+        probe = _Restorer(table)
+        with zipfile.ZipFile(edited) as z:
+            present = {html.unescape(title) for title, _ in mask_tool._xlsx_sheets(z)}
+        for masked_title, original_title in table["sheet_titles"].items():
+            if masked_title in present and probe.replace(masked_title)[0] != original_title:
+                problems.append(f"シート名を元どおりには戻せませんでした（31文字までの決まりで、マスクのときに名前が切れています）。"
+                                f"元の名前は「{original_title}」です。手で直してください")
 
     _find_leftovers(output, restorer, problems, notes)
 

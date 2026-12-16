@@ -113,7 +113,7 @@ def test_mangled_tokens_restored(tmp_path, form):
 
 @pytest.mark.parametrize("form,word", [("《会社1》", "名前が変わっている"), ("《Company 1》", "名前が変わっている"),
                                        ("《1》", "名前が変わっている"), ("《マスク》", "番号の無い目印"),
-                                       ("マスク1", "かっこの無い目印"), ("《マスク99》", "対応表にありません")])
+                                       ("マスク1", "かっこ《》の無い"), ("《マスク99》", "対応表にありません")])
 def test_tokens_not_restored_are_listed(tmp_path, form, word):
     src = simple(tmp_path, f"納入先: {COMPANY} 御中", f"控え: {COMPANY}")
 
