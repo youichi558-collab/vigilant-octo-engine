@@ -540,6 +540,9 @@ def restore_file(original: Path | None, edited: Path, table: dict, output: Path)
 
     _find_leftovers(output, restorer, problems, notes)
 
+    if restorer.entries and not restorer.count:
+        problems.insert(0, "編集後のファイルに、対応表の目印が1つも見つかりませんでした"
+                           "（原本と編集後のファイルを逆に選んでいないか、別のファイルの対応表でないか確かめてください）")
     missing = sorted(set(restorer.entries) - restorer.seen)
     if missing:
         shown = "、".join(f"《{restorer.entries[n]['kind']}{n}》" for n in missing[:20])
@@ -553,6 +556,8 @@ def restore_file(original: Path | None, edited: Path, table: dict, output: Path)
                 notes.append("黒塗りした画像・取り除かれた埋め込みファイルは戻りません（必要なら原本から貼り直してください）")
         except (zipfile.BadZipFile, OSError):
             pass
+    if any("/embeddings/" in n and not n.endswith("/") for n in names):
+        notes.append("埋め込まれた文書（貼り付けた Excel の表など）の中は、元に戻していません（マスクされたままです）")
     notes.append("リンク先のフォルダーの場所・プリンター設定・自動で入る作成者名など、マスクが目印を入れずに"
                  "取り除いた・書き換えたものは戻りません")
     return {"restored": restorer.count, "cells_restored": cells_restored, "problems": problems, "notes": notes}
