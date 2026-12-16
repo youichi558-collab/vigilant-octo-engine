@@ -14,7 +14,11 @@ import io
 import json
 import os
 import re
+import socket
 import tempfile
+import threading
+import time
+import webbrowser
 from pathlib import Path
 
 import yaml
@@ -478,7 +482,30 @@ def process():
     return response
 
 
+def open_browser_when_ready(url: str, port: int, opener=None, tries: int = 150) -> threading.Thread:
+    """サーバーが受け付けを始めてからブラウザを開く。起動.bat が先に開いていた頃は、サーバーの準備が
+    終わる前にブラウザが開き「このサイトにアクセスできません」と出ていた"""
+    def wait():
+        for _ in range(tries):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            return
+        (opener or webbrowser.open)(url)
+    t = threading.Thread(target=wait, daemon=True)
+    t.start()
+    return t
+
+
 if __name__ == "__main__":
+    # localhost ではなく 127.0.0.1 で開く。Windows のブラウザは localhost をまず IPv6（::1）で試し、
+    # こちらは IPv4 だけで待っているので、つながるまで数秒待たされる
+    URL = "http://127.0.0.1:5000"
     print("マスクツール UI 起動中...")
-    print("ブラウザで → http://localhost:5000")
+    print(f"ブラウザで → {URL}（自動で開きます。閉じるときはこの黒い画面を閉じる）")
+    if not os.environ.get("MASK_NO_BROWSER"):
+        open_browser_when_ready(URL, 5000)
     app.run(debug=False, port=5000)

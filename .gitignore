@@ -9,3 +9,6 @@ __pycache__/
 
 # サンプルのマスク結果（check_samples.py の出力）
 samples/masked/
+
+# 起動.bat が「部品を入れた時の requirements.txt」を覚えておく控え
+.requirements.installed

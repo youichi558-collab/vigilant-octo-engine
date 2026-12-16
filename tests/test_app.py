@@ -211,3 +211,33 @@ def test_candidates_include_name_only_in_file_name(client, tmp_path):
     cands = resp.get_json()["candidates"]
     hit = [c for c in cands if c["value"] == "瑞穂野ケミカル"]
     assert hit and "ファイル名" in hit[0]["label"], cands
+
+
+def test_browser_opens_only_after_server_accepts():
+    """ブラウザは、サーバーが受け付けを始めてから開く（先に開くと「アクセスできません」と出る）"""
+    import socket
+    import time
+    from app import open_browser_when_ready
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    opened = []
+    t = open_browser_when_ready("http://127.0.0.1:%d" % port, port, opener=opened.append)
+    time.sleep(0.6)
+    assert not opened, "受け付け前に開いた"
+    sock.listen()
+    t.join(5)
+    sock.close()
+    assert opened == ["http://127.0.0.1:%d" % port]
+
+
+def test_browser_is_not_opened_when_server_never_starts():
+    from app import open_browser_when_ready
+    import socket
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    opened = []
+    open_browser_when_ready("http://x", port, opener=opened.append, tries=2).join(5)
+    assert not opened
