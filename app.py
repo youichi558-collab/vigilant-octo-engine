@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+import zipfile
 from pathlib import Path
 
 import yaml
@@ -277,6 +278,11 @@ def index():
     return render_template("index.html", **config)
 
 
+# 壊れたファイル（拡張子と中身が合わない等）を読もうとした例外をそのままにすると HTTP 500 になり、
+# 画面はサーバーの故障として扱う。原因はファイルの方なので、そう分かる文を返す
+UNREADABLE = "ファイルを読めません（壊れているか、拡張子と中身が合っていない可能性があります）"
+
+
 @app.route("/render_pages", methods=["POST"])
 def render_pages():
     file = request.files.get("file")
@@ -306,14 +312,22 @@ def render_pages():
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         total = len(doc)
         doc.close()
-    except Exception:
+    except ImportError:
         total = 0
+    except Exception:  # noqa: BLE001
+        return jsonify({"pages": [], "total": 0, "text_lines": [], "error": UNREADABLE})
 
-    page_num = int(request.form.get("page_num", 1)) - 1  # 0-indexed
+    try:
+        page_num = int(request.form.get("page_num", 1)) - 1  # 0-indexed
+    except ValueError:
+        page_num = 0
     page_num = max(0, min(page_num, total - 1))
 
-    pages = render_pdf_pages(pdf_bytes, max_pages=1, start_page=page_num)
-    text_lines = extract_page_text_candidates(pdf_bytes, page_num)
+    try:
+        pages = render_pdf_pages(pdf_bytes, max_pages=1, start_page=page_num)
+        text_lines = extract_page_text_candidates(pdf_bytes, page_num)
+    except Exception:  # noqa: BLE001
+        return jsonify({"pages": [], "total": 0, "text_lines": [], "error": UNREADABLE})
     return jsonify({"pages": pages, "total": total, "text_lines": text_lines})
 
 
@@ -327,6 +341,11 @@ def scan_candidates():
         candidates = scan_file_candidates(file.filename, raw)
     except UnsupportedFormatError as e:
         return jsonify({"candidates": [], "error": str(e)})
+    except Exception:  # noqa: BLE001
+        return jsonify({"candidates": [], "error": UNREADABLE})
+    # 中身が ZIP でない Office ファイルは候補が空で返り、「候補なし」に見えてしまう
+    if Path(file.filename).suffix.lower() in (".xlsx", ".pptx", ".docx") and not zipfile.is_zipfile(io.BytesIO(raw)):
+        return jsonify({"candidates": [], "error": UNREADABLE})
     # ファイル名にしか無い客先名（本文は「貴社」等）も候補に出す。出力のファイル名も同じ規則で置き換わる
     seen = {c["value"] for c in candidates}
     for c in scan_text_candidates(Path(file.filename).stem.replace("_", " ")):
@@ -350,9 +369,18 @@ def extract_images():
         return jsonify({"images": [], "error": str(e)})
     suffix = Path(filename).suffix.lower()
     if suffix in (".xlsx", ".pptx", ".docx"):
-        return jsonify({"images": extract_xlsx_images(io.BytesIO(raw))})
+        # 中身が ZIP でないと一覧が空で返り、「画像なし」に見えてしまう
+        if not zipfile.is_zipfile(io.BytesIO(raw)):
+            return jsonify({"images": [], "error": UNREADABLE})
+        try:
+            return jsonify({"images": extract_xlsx_images(io.BytesIO(raw))})
+        except Exception:  # noqa: BLE001
+            return jsonify({"images": [], "error": UNREADABLE})
     if suffix == ".pdf":
-        return jsonify({"images": extract_pdf_images(raw)})
+        try:
+            return jsonify({"images": extract_pdf_images(raw)})
+        except Exception:  # noqa: BLE001
+            return jsonify({"images": [], "error": UNREADABLE})
     if not is_supported(filename):
         # 「画像なし」に見せない
         return jsonify({"images": [], "error": f"このファイル形式（{suffix or '(拡張子なし)'}）には対応していません。"

@@ -276,16 +276,21 @@ def test_extract_images_says_when_format_unsupported(client, name):
     assert body["images"] == [] and "対応していません" in body["error"]
 
 
-@pytest.mark.xfail(strict=True, reason="未対応: 壊れたファイル（中身が PDF・Office でない）は例外のまま HTTP 500 になり、"
-                                       "画面に「サーバーを起動し直して」と出る。読めないと分かる文を返すべき")
-@pytest.mark.parametrize("route,name", [("/render_pages", "a.pdf"), ("/extract_images", "a.pdf"),
-                                        ("/scan_candidates", "a.pdf"), ("/scan_candidates", "a.docx"),
-                                        ("/scan_candidates", "a.xlsx")])
-def test_broken_file_is_reported_not_500(route, name):
+BROKEN = [(r, n, d) for r in ("/render_pages", "/extract_images", "/scan_candidates")
+          for n, d in (("a.pdf", b"garbage"), ("a.pdf", b""), ("a.docx", b"garbage"), ("a.xlsx", b"garbage"),
+                       ("a.pptx", b"garbage"), ("a.docx", b"PK\x03\x04garbage"))
+          if not (r == "/render_pages" and not n.endswith(".pdf"))]  # ページ表示は PDF と画像だけ（別のテスト）
+
+
+@pytest.mark.parametrize("route,name,data", BROKEN)
+def test_broken_file_is_reported_not_500(route, name, data):
+    """壊れたファイル（拡張子は PDF・Office だが中身が違う）は HTTP 500 にせず、読めないと分かる文を返す
+    （500 だと画面はサーバーの故障として扱い「起動し直して」と出る）。「候補なし」「画像なし」にも見せない"""
     from app import app
     app.config["TESTING"] = False  # 画面と同じく、例外は HTTP 500 になる
     try:
-        resp = _send(app.test_client(), route, name, b"garbage")
+        resp = _send(app.test_client(), route, name, data)
     finally:
         app.config["TESTING"] = True
-    assert resp.status_code == 200 and resp.get_json().get("error")
+    assert resp.status_code == 200
+    assert "読めません" in resp.get_json()["error"]
