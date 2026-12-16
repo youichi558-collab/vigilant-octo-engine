@@ -5,6 +5,7 @@
 「パーソナライズド広告規約」が「パ　　約」のように欠けていた（黒い四角は出ないので、欠落に気づきにくい）。
 """
 import io
+import json
 
 import fitz
 import pytest
@@ -32,12 +33,19 @@ def build(path, gap, middle):
     return path
 
 
-@pytest.mark.parametrize("gap", [9, 10, 12])
+# 値の渡し方ごとに黒塗りの範囲の作り方が違う: 入力欄＝文字の検索、PDF の候補（行）＝分かれた文字をつなぐ方（余白1つき）
+HOW = {"field": lambda: {"val_0": SECRET},
+       "page_candidate": lambda: {"candidate_texts": json.dumps([SECRET])},
+       "scan_candidate": lambda: {"auto_scan_candidates": json.dumps([{"value": SECRET, "label": "会社名"}])}}
+
+
+@pytest.mark.parametrize("how", list(HOW))
+@pytest.mark.parametrize("gap", [9, 10, 10.8, 11, 12])
 @pytest.mark.parametrize("middle", [f"(c) 1996-2026, {SECRET} またはその関連会社", f"{SECRET}株式会社"],
                          ids=["part_of_line", "whole_line"])
-def test_neighbor_lines_are_kept(client, tmp_path, gap, middle):
+def test_neighbor_lines_are_kept(client, tmp_path, gap, middle, how):
     src = build(tmp_path / "in.pdf", gap, middle)
-    resp = client.post("/process", data={"val_0": SECRET, "file": (io.BytesIO(src.read_bytes()), "in.pdf")},
+    resp = client.post("/process", data={**HOW[how](), "file": (io.BytesIO(src.read_bytes()), "in.pdf")},
                        content_type="multipart/form-data")
     assert resp.status_code == 200, resp.get_data(as_text=True)
     out = tmp_path / "out.pdf"

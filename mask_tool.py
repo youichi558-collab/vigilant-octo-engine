@@ -4903,10 +4903,11 @@ def _redact_in_line_order(page, lines, patterns) -> int:
         gap = b.x0 - a.x1
         return same_row and -h * 0.5 < gap < h * 0.35
 
-    char_rects = [r for _, r, _ in items if r is not None]
+    # （下のループの char_rects とは別の名前にする。同じ名前だと一致した文字だけの一覧に置き換わり、縮まらない）
+    all_char_rects = [r for _, r, _ in items if r is not None]
 
     def _fit(rect, own_lines):
-        return _fit_redact_rect(rect, char_rects, margin=1)
+        return _fit_redact_rect(rect, all_char_rects, margin=1)
 
     count = 0
     for pat in patterns:
