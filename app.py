@@ -446,13 +446,20 @@ def process():
     if not is_image and not rules and not image_xrefs and not image_parts and not regions and not candidate_texts:
         return jsonify({"error": "有効なマスクルールがありません。値を入力するか自動パターンをONにしてください"}), 400
 
-    tmp_dir = tempfile.mkdtemp()
-    tmp_in = Path(tmp_dir) / ("input" + suffix)
     out_suffix = output_suffix(file.filename)  # 旧形式は新形式で出力する
-    tmp_out = Path(tmp_dir) / ("output" + out_suffix)
-    file.save(str(tmp_in))
+    # ファイル名にも客先名・設備番号を入れることが多い（「○○様_納入仕様書.docx」）。
+    # 元の名前にマスクのルールを当てる方式は、入力していない値や書き方の違いが微妙に残り、
+    # 《マスク》の字が名前に入って不自然だった。元の名前は一切使わず、日時だけの名前にする
+    output_name = "マスク済み_" + datetime.now().strftime("%Y%m%d_%H%M%S") + out_suffix
 
+    # 一時フォルダーには原本の写し（機密そのもの）とマスク済みファイルが入る。
+    # 成功・失敗のどの経路でも、検査まで済ませてから必ず消す（finally）
+    tmp_dir = Path(tempfile.mkdtemp())
+    tmp_in = tmp_dir / ("input" + suffix)
+    tmp_out = tmp_dir / ("output" + out_suffix)
+    audit_headers = {}
     try:
+        file.save(str(tmp_in))
         warnings = process_file(tmp_in, tmp_out, rules,
                      image_xrefs if suffix == ".pdf" else None,
                      regions if (suffix == ".pdf" or is_image) else None,
@@ -461,17 +468,29 @@ def process():
                      image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None,
                      restorable=request.form.get("restorable") == "on")
         table = last_restore_table()
+        output_bytes = tmp_out.read_bytes()
+
+        # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
+        try:
+            if suffix == ".pdf":
+                flagged = audit_pdf(tmp_out, candidate_texts, rules, generalize)
+            else:
+                flagged = audit_file(output_name, output_bytes, candidate_texts, rules, generalize)
+            audit_json = json.dumps(flagged[:50], ensure_ascii=False)
+            audit_headers["X-Mask-Audit"] = base64.b64encode(audit_json.encode()).decode()
+        except Exception as e:  # noqa: BLE001
+            # 検査できなかったことを画面に出す（「残存なし」と取り違えさせない）
+            audit_headers["X-Mask-Audit-Error"] = base64.b64encode(
+                f"検査中にエラーが発生しました: {e}".encode()).decode()
     except UnsupportedFormatError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": f"処理エラー: {e}"}), 500
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     warnings = name_warnings + list(warnings or [])
 
-    # ファイル名にも客先名・設備番号を入れることが多い（「○○様_納入仕様書.docx」）。
-    # 元の名前にマスクのルールを当てる方式は、入力していない値や書き方の違いが微妙に残り、
-    # 《マスク》の字が名前に入って不自然だった。元の名前は一切使わず、日時だけの名前にする
-    output_name = "マスク済み_" + datetime.now().strftime("%Y%m%d_%H%M%S") + out_suffix
-    response = send_file(str(tmp_out), as_attachment=True, download_name=output_name)
+    response = send_file(io.BytesIO(output_bytes), as_attachment=True, download_name=output_name)
 
     # 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）。画面に表示する
     response.headers["X-Mask-Warnings"] = base64.b64encode(
@@ -489,18 +508,7 @@ def process():
         response.headers["X-Mask-Table"] = token
         response.headers["X-Mask-Table-Name"] = base64.b64encode(table_name.encode()).decode()
 
-    # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
-    try:
-        if suffix == ".pdf":
-            flagged = audit_pdf(tmp_out, candidate_texts, rules, generalize)
-        else:
-            flagged = audit_file(output_name, tmp_out.read_bytes(), candidate_texts, rules, generalize)
-        audit_json = json.dumps(flagged[:50], ensure_ascii=False)
-        response.headers["X-Mask-Audit"] = base64.b64encode(audit_json.encode()).decode()
-    except Exception as e:  # noqa: BLE001
-        # 検査できなかったことを画面に出す（「残存なし」と取り違えさせない）
-        response.headers["X-Mask-Audit-Error"] = base64.b64encode(
-            f"検査中にエラーが発生しました: {e}".encode()).decode()
+    response.headers.update(audit_headers)
 
     return response
 
