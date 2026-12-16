@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from builders import make_docx, make_pdf, make_pptx, make_xlsx
+from builders import make_docx, make_pdf, make_pptx, make_xlsx, png_bytes
 from leak_check import ooxml_leaks, pdf_leaks
 
 
@@ -241,3 +241,51 @@ def test_browser_is_not_opened_when_server_never_starts():
     opened = []
     open_browser_when_ready("http://x", port, opener=opened.append, tries=2).join(5)
     assert not opened
+
+
+def _send(client, route, name, data):
+    return client.post(route, data={"file": (io.BytesIO(data), name)}, content_type="multipart/form-data")
+
+
+@pytest.mark.parametrize("name", ["memo.txt", "list.csv", "page.html", "in.docx", "in.xlsx", "memo.odt", "noext"])
+def test_render_pages_says_when_format_has_no_pages(client, name):
+    """ページ表示は PDF と画像だけ。それ以外を送られても落ちず（HTTP 500 にせず）、表示できないと分かる文を返す"""
+    resp = _send(client, "/render_pages", name, "山田工業株式会社".encode("utf-8"))
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["pages"] == [] and body["total"] == 0 and body["text_lines"] == []
+    assert "PDF" in body["error"]
+
+
+# 拡張子なしはテキストとして扱う対応形式
+@pytest.mark.parametrize("name", ["memo.txt", "list.csv", "page.html", "photo.png", "noext"])
+def test_extract_images_empty_for_formats_without_image_list(client, name):
+    """画像一覧は PDF と Office だけ。テキスト・画像ファイル単体は落ちず、空の一覧を返す"""
+    data = png_bytes() if name.endswith(".png") else "山田工業株式会社".encode("utf-8")
+    resp = _send(client, "/extract_images", name, data)
+    assert resp.status_code == 200
+    assert resp.get_json() == {"images": []}
+
+
+@pytest.mark.parametrize("name", ["memo.odt", "archive.zip"])
+def test_extract_images_says_when_format_unsupported(client, name):
+    """対応していない形式は「画像なし」に見せず、対応していないと返す"""
+    resp = _send(client, "/extract_images", name, b"x")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["images"] == [] and "対応していません" in body["error"]
+
+
+@pytest.mark.xfail(strict=True, reason="未対応: 壊れたファイル（中身が PDF・Office でない）は例外のまま HTTP 500 になり、"
+                                       "画面に「サーバーを起動し直して」と出る。読めないと分かる文を返すべき")
+@pytest.mark.parametrize("route,name", [("/render_pages", "a.pdf"), ("/extract_images", "a.pdf"),
+                                        ("/scan_candidates", "a.pdf"), ("/scan_candidates", "a.docx"),
+                                        ("/scan_candidates", "a.xlsx")])
+def test_broken_file_is_reported_not_500(route, name):
+    from app import app
+    app.config["TESTING"] = False  # 画面と同じく、例外は HTTP 500 になる
+    try:
+        resp = _send(app.test_client(), route, name, b"garbage")
+    finally:
+        app.config["TESTING"] = True
+    assert resp.status_code == 200 and resp.get_json().get("error")

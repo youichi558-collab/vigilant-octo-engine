@@ -291,6 +291,12 @@ def render_pages():
         except ImageNotSupported as e:
             return jsonify({"pages": [], "total": 0, "text_lines": [], "error": str(e)})
 
+    # ページとして表示できるのは PDF と画像だけ。それ以外（テキスト・Office 等）を PDF として
+    # 開こうとすると例外で HTTP 500 になり、画面に「サーバーを起動し直して」と出てしまう
+    if Path(file.filename or "").suffix.lower() != ".pdf":
+        return jsonify({"pages": [], "total": 0, "text_lines": [],
+                        "error": "ページを表示できるのは PDF と画像だけです"})
+
     try:
         reject_locked(file.filename or "", pdf_bytes)
     except UnsupportedFormatError as e:
@@ -342,9 +348,17 @@ def extract_images():
         filename, raw = as_modern(file.filename, raw)
     except UnsupportedFormatError as e:
         return jsonify({"images": [], "error": str(e)})
-    if Path(filename).suffix.lower() in (".xlsx", ".pptx", ".docx"):
+    suffix = Path(filename).suffix.lower()
+    if suffix in (".xlsx", ".pptx", ".docx"):
         return jsonify({"images": extract_xlsx_images(io.BytesIO(raw))})
-    return jsonify({"images": extract_pdf_images(raw)})
+    if suffix == ".pdf":
+        return jsonify({"images": extract_pdf_images(raw)})
+    if not is_supported(filename):
+        # 「画像なし」に見せない
+        return jsonify({"images": [], "error": f"このファイル形式（{suffix or '(拡張子なし)'}）には対応していません。"
+                                               f"対応形式: {SUPPORTED_LABEL}"})
+    # テキスト・画像ファイル単体には、選んで塗る画像の一覧が無い（PDF として開くと例外で HTTP 500 になっていた）
+    return jsonify({"images": []})
 
 
 @app.route("/process", methods=["POST"])
