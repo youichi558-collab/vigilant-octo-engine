@@ -294,3 +294,22 @@ def test_broken_file_is_reported_not_500(route, name, data):
         app.config["TESTING"] = True
     assert resp.status_code == 200
     assert "読めません" in resp.get_json()["error"]
+
+
+@pytest.mark.parametrize("name,data", [("a.pdf", b"garbage"), ("a.pdf", b""), ("a.docx", b"garbage"),
+                                       ("a.xlsx", b""), ("a.pptx", b"garbage"), ("a.docx", b"PK\x03\x04garbage")])
+def test_process_broken_file_is_reported_not_500(name, data):
+    """壊れたファイルで「マスク実行」を押したとき、HTTP 500 と内部のエラー文（英語・一時フォルダーの場所）ではなく、
+    読めないと分かる文を返す。ファイルは返さない"""
+    from app import app
+    app.config["TESTING"] = False
+    try:
+        resp = app.test_client().post("/process", data={
+            "file": (io.BytesIO(data), name), "val_0": "山田工業株式会社",
+        }, content_type="multipart/form-data")
+    finally:
+        app.config["TESTING"] = True
+    assert resp.status_code == 400
+    err = resp.get_json()["error"]
+    assert "読めません" in err
+    assert "tmp" not in err and "input." not in err and "output." not in err

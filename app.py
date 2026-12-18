@@ -283,6 +283,21 @@ def index():
 UNREADABLE = "ファイルを読めません（壊れているか、拡張子と中身が合っていない可能性があります）"
 
 
+def _unreadable_input(path, suffix):
+    """/process が失敗したとき、原因が「ファイルを開けない」ことかを調べる（PDF・新形式の Office だけ）"""
+    try:
+        if suffix == ".pdf":
+            import fitz
+            fitz.open(str(path)).close()
+            return False
+        if suffix in (".docx", ".xlsx", ".pptx"):
+            with zipfile.ZipFile(str(path)) as z:
+                return "[Content_Types].xml" not in z.namelist()
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
 @app.route("/render_pages", methods=["POST"])
 def render_pages():
     file = request.files.get("file")
@@ -527,6 +542,10 @@ def process():
     except UnsupportedFormatError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
+        # 壊れたファイル（拡張子と中身が合わない・空）は、内部のエラー文（英語・一時フォルダーの場所）ではなく
+        # 読めないと分かる文を返す。500 にすると画面は道具の故障として扱う
+        if _unreadable_input(tmp_in, suffix):
+            return jsonify({"error": UNREADABLE}), 400
         return jsonify({"error": f"処理エラー: {e}"}), 500
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
