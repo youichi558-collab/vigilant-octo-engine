@@ -98,9 +98,8 @@
   }
   .region-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: #fbeceb; border: 1px solid #e9a7a2; border-radius: 4px; padding: 2px 8px; margin: 2px; color: #a52a23; }
   .region-tag button { border: none; background: none; cursor: pointer; color: #a52a23; font-size: 12px; padding: 0; line-height: 1; }
-  /* 「マスクする／元に戻す」の切り替え（見出しの中） */
+  /* 「マスク／マスクを復元」の切り替え（見出しの中） */
   .mode-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 4px; }
-  .mode-label { font-size: 12px; color: #b6bec7; margin-right: 2px; white-space: nowrap; }
   .mode-btn { padding: 5px 14px; background: transparent; border: 1px solid #5b6570; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #b6bec7; cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s, color .15s; }
   .mode-btn:hover { border-color: #fff; color: #fff; }
   .mode-btn[aria-pressed="true"] { background: #fff; border-color: #fff; color: #1b1f24; }
@@ -135,13 +134,11 @@
 
 <header>
   <h1>マスクツール</h1>
-  <span class="badge">社外に出すファイルから、客先名・氏名などを隠します</span>
-  <div class="mode-switch" role="group" aria-label="やることを選ぶ">
-    <span class="mode-label">やること</span>
-    <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">ファイルをマスクする</button>
-    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクしたファイルを元に戻す</button>
+  <div class="mode-switch" role="group" aria-label="マスクするか、マスクを復元するかを選ぶ">
+    <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">マスク</button>
+    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクを復元（Word・Excelのみ）</button>
   </div>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v34 (2026-12-18)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v35 (2026-12-18)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -301,7 +298,7 @@
       <div class="pattern-row">
         <div class="pattern-info">
           <div class="pattern-name">あとで元に戻せるようにする</div>
-          <div class="option-sub" id="restorableNote">Word・Excel だけ。目印に番号が付き（《マスク1》）、元の値との対応表が一緒に保存されます。編集してもらった後で「元に戻す」に使います</div>
+          <div class="option-sub" id="restorableNote">Word・Excel だけ。目印に番号が付き（《マスク1》）、元の値との対応表が一緒に保存されます。編集してもらった後で「マスクを復元」に使います</div>
         </div>
         <label class="toggle">
           <input type="checkbox" name="restorable" id="restorableToggle" aria-label="あとで元に戻せるようにする">
@@ -364,7 +361,7 @@
 <!-- 元に戻す: マスクしたファイルを編集してもらった後で、元の値に戻す -->
 <form id="restoreForm" class="restore-view">
   <div class="card">
-    <div class="section-label">元に戻す</div>
+    <div class="section-label">マスクを復元</div>
     <div class="option-sub" style="margin-bottom:8px;">「あとで元に戻せるようにする」を入れてマスクした Word・Excel を、編集された後で元の客先名・氏名などに戻します。編集した内容はそのまま残ります</div>
     <div class="pick-row">
       <div class="pick-info"><div class="pick-name">原本のファイル</div><div class="option-sub">マスクする前のファイル</div></div>
