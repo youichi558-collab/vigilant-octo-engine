@@ -8,8 +8,8 @@
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: "BIZ UDPGothic", "Yu Gothic UI", "Hiragino Sans", "Meiryo", sans-serif; font-size: 14px; line-height: 1.5; background: #f3f5f7; color: #1b1f24; min-height: 100vh; }
-  header { background: #1b1f24; color: #fff; padding: 14px 32px; display: flex; align-items: baseline; gap: 14px; }
-  header h1 { font-size: 18px; font-weight: 700; letter-spacing: .04em; }
+  header { background: #1b1f24; color: #fff; padding: 14px 32px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; }
+  header h1 { font-size: 18px; font-weight: 700; letter-spacing: .04em; white-space: nowrap; }
   header .badge { font-size: 12px; color: #b6bec7; }
   .layout { display: grid; grid-template-columns: clamp(360px, 36vw, 480px) minmax(0, 1fr); min-height: calc(100vh - 55px); }
 
@@ -99,8 +99,9 @@
   .region-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: #fbeceb; border: 1px solid #e9a7a2; border-radius: 4px; padding: 2px 8px; margin: 2px; color: #a52a23; }
   .region-tag button { border: none; background: none; cursor: pointer; color: #a52a23; font-size: 12px; padding: 0; line-height: 1; }
   /* 「マスクする／元に戻す」の切り替え（見出しの中） */
-  .mode-switch { display: flex; gap: 6px; margin-left: 18px; }
-  .mode-btn { padding: 5px 14px; background: transparent; border: 1px solid #5b6570; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #b6bec7; cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+  .mode-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 4px; }
+  .mode-label { font-size: 12px; color: #b6bec7; margin-right: 2px; white-space: nowrap; }
+  .mode-btn { padding: 5px 14px; background: transparent; border: 1px solid #5b6570; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #b6bec7; cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s, color .15s; }
   .mode-btn:hover { border-color: #fff; color: #fff; }
   .mode-btn[aria-pressed="true"] { background: #fff; border-color: #fff; color: #1b1f24; }
   .mode-btn:focus-visible { outline: 2px solid #7fc4cc; outline-offset: 2px; }
@@ -134,12 +135,13 @@
 
 <header>
   <h1>マスクツール</h1>
-  <span class="badge">社外秘情報の隠蔽</span>
-  <div class="mode-switch">
-    <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">マスクする</button>
-    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">元に戻す</button>
+  <span class="badge">社外に出すファイルから、客先名・氏名などを隠します</span>
+  <div class="mode-switch" role="group" aria-label="やることを選ぶ">
+    <span class="mode-label">やること</span>
+    <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">ファイルをマスクする</button>
+    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクしたファイルを元に戻す</button>
   </div>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;">v33 (2026-12-16)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v34 (2026-12-18)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
