@@ -101,6 +101,7 @@
   /* 「マスク／マスクを復元」の切り替え（見出しの中） */
   .mode-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 4px; }
   .mode-btn { padding: 5px 14px; background: transparent; border: 1px solid #5b6570; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #b6bec7; cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s, color .15s; }
+  .mode-note { font-size: 12px; color: #b6bec7; white-space: nowrap; }
   .mode-btn:hover { border-color: #fff; color: #fff; }
   .mode-btn[aria-pressed="true"] { background: #fff; border-color: #fff; color: #1b1f24; }
   .mode-btn:focus-visible { outline: 2px solid #7fc4cc; outline-offset: 2px; }
@@ -136,9 +137,10 @@
   <h1>マスクツール</h1>
   <div class="mode-switch" role="group" aria-label="マスクするか、マスクを復元するかを選ぶ">
     <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">マスク</button>
-    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクを復元（Word・Excelのみ）</button>
+    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクを復元</button>
+    <span class="mode-note">Word・Excelのみ</span>
   </div>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v35 (2026-12-18)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v36 (2026-12-18)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
