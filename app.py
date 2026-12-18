@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import tempfile
@@ -27,6 +28,7 @@ import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
 from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
+from preview_diff import list_changes
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -396,8 +398,65 @@ def extract_images():
     return jsonify({"images": []})
 
 
+# プレビューで作ったマスク後の PDF。ページ送りのたびにマスクをやり直さないよう、直近の数件だけメモリーに持つ
+# （ディスクには書かない。合言葉を知っている画面だけが読める）
+_PREVIEWS: dict[str, bytes] = {}
+_PREVIEWS_MAX = 3
+
+
+def _preview_payload(filename, suffix, out_suffix, is_image, input_bytes, output_bytes, warnings, audit_headers):
+    payload = {"warnings": warnings, "audit": None, "audit_error": None}
+    if "X-Mask-Audit" in audit_headers:
+        payload["audit"] = json.loads(base64.b64decode(audit_headers["X-Mask-Audit"]).decode())
+    if "X-Mask-Audit-Error" in audit_headers:
+        payload["audit_error"] = base64.b64decode(audit_headers["X-Mask-Audit-Error"]).decode()
+    if suffix == ".pdf":
+        token = secrets.token_urlsafe(24)
+        while len(_PREVIEWS) >= _PREVIEWS_MAX:
+            _PREVIEWS.pop(next(iter(_PREVIEWS)))
+        _PREVIEWS[token] = output_bytes
+        pages = render_pdf_pages(output_bytes, max_pages=1, start_page=0)
+        import fitz
+        with fitz.open(stream=output_bytes, filetype="pdf") as doc:
+            total = len(doc)
+        payload.update(kind="pages", token=token, total=total, page=1, image=pages[0]["image"] if pages else "")
+    elif is_image:
+        payload.update(kind="pages", token="", total=1, page=1,
+                       image=render_image_preview(output_bytes)["image"])
+    else:
+        try:
+            # 旧形式（.doc 等）は、マスクと同じ変換をした結果と比べる
+            _, before = as_modern(filename, input_bytes)
+        except Exception:  # noqa: BLE001
+            before = input_bytes
+        payload.update(kind="changes", **list_changes(out_suffix, before, output_bytes))
+    return payload
+
+
+@app.route("/preview_page", methods=["POST"])
+def preview_page():
+    """プレビュー済みのマスク後 PDF の、別のページの絵を返す"""
+    data = _PREVIEWS.get(request.form.get("token", ""))
+    if data is None:
+        return jsonify({"error": "プレビューの期限が切れました。もう一度「プレビュー」を押してください"}), 400
+    try:
+        page = max(1, int(request.form.get("page", 1)))
+    except ValueError:
+        page = 1
+    import fitz
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        total = len(doc)
+    page = min(page, total)
+    pages = render_pdf_pages(data, max_pages=1, start_page=page - 1)
+    return jsonify({"kind": "pages", "total": total, "page": page, "image": pages[0]["image"] if pages else ""})
+
+
 @app.route("/process", methods=["POST"])
+@app.route("/preview", methods=["POST"], endpoint="preview")
 def process():
+    # /preview は同じ処理をして、ファイルを返す代わりにマスク後の状態（PDF・画像はページの絵、
+    # ほかは変わった文字の一覧）を返す。保存はしない
+    preview = request.path == "/preview"
     file = request.files.get("file")
     if not file or not file.filename:
         return jsonify({"error": "ファイルが選択されていません"}), 400
@@ -516,6 +575,7 @@ def process():
                      generalize,
                      image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None)
         output_bytes = tmp_out.read_bytes()
+        input_bytes = tmp_in.read_bytes() if preview else b""
 
         # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
         try:
@@ -540,6 +600,10 @@ def process():
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     warnings = name_warnings + list(warnings or [])
+
+    if preview:
+        return jsonify(_preview_payload(file.filename, suffix, out_suffix, is_image, input_bytes, output_bytes,
+                                        warnings, audit_headers))
 
     response = send_file(io.BytesIO(output_bytes), as_attachment=True, download_name=output_name)
 

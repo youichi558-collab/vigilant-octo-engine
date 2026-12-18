@@ -54,6 +54,19 @@
   .selected-file { display: none; align-items: center; gap: 10px; background: #fff; border: 1px solid #cfd5dc; border-radius: 8px; padding: 12px 16px; font-size: 14px; font-weight: 600; }
   .selected-file.visible { display: flex; }
   .btn-process { width: 100%; padding: 16px; background: #1b1f24; color: #fff; border: none; border-radius: 8px; font-size: 17px; font-weight: 700; font-family: inherit; cursor: pointer; letter-spacing: .04em; transition: background .15s, transform .1s; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .run-row { display: flex; gap: 10px; align-items: stretch; }
+  .run-row .btn-process { flex: 1; width: auto; }
+  .btn-preview { flex: 0 0 auto; padding: 16px 22px; background: #fff; color: #1b1f24; border: 1px solid #1b1f24; border-radius: 8px; font-size: 15px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap; transition: background .15s; }
+  .btn-preview:hover { background: #eef0f3; }
+  .btn-preview:disabled { color: #9aa3ad; border-color: #b9c1ca; cursor: not-allowed; background: #fff; }
+  .page-nav-btn { padding: 4px 12px; background: #fff; color: #1b1f24; border: 1px solid #b9c1ca; border-radius: 6px; font-size: 12px; font-family: inherit; cursor: pointer; white-space: nowrap; }
+  .page-nav-btn:hover:not(:disabled) { border-color: #1f6f78; color: #1f6f78; }
+  .page-nav-btn:disabled { color: #9aa3ad; cursor: not-allowed; }
+  .change-table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  .change-table th { text-align: left; font-size: 12px; font-weight: 600; color: #5b6570; padding: 4px 8px; border-bottom: 1px solid #cfd5dc; }
+  .change-table td { padding: 6px 8px; border-bottom: 1px solid #eef0f3; vertical-align: top; word-break: break-all; line-height: 1.6; }
+  .change-table td.where { color: #5b6570; font-size: 12px; }
+  .change-table td.after { color: #1f6f78; font-weight: 600; }
   .btn-process:hover { background: #000; }
   .btn-process:active { transform: scale(.99); }
   .btn-process:disabled { background: #b9c1ca; cursor: not-allowed; }
@@ -113,7 +126,7 @@
 
 <header>
   <h1>マスクツール</h1>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v37 (2026-12-18)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v38 (2026-12-18)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -242,7 +255,9 @@
         撮影日時・位置情報・作成者などの埋め込み情報は、囲まなくても自動で取り除きます。
       </div>
       <div id="pageNumRow" style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-        <label style="font-size:12px;color:#48515b;">ページ番号</label>
+        <button type="button" id="prevPageBtn" class="page-nav-btn" onclick="stepPreviewPage(-1)" disabled>前へ</button>
+        <button type="button" id="nextPageBtn" class="page-nav-btn" onclick="stepPreviewPage(1)" disabled>次へ</button>
+        <label for="pageNumInput" style="font-size:12px;color:#48515b;margin-left:6px;">ページ番号</label>
         <input id="pageNumInput" type="number" min="1" value="1"
                style="width:64px;padding:4px 8px;border:1px solid #b9c1ca;border-radius:5px;font-size:13px;font-family:inherit;"
                onkeydown="if(event.key==='Enter')loadPreviewPage()">
@@ -269,15 +284,35 @@
       <div id="imageLoading" style="font-size:12px; color:#5b6570; padding:8px 0;">画像を読み込み中…</div>
     </div>
 
-    <button type="submit" class="btn-process" id="btnProcess" disabled>
-      <span id="btnProcessLabel">マスク実行</span>
-    </button>
+    <div class="run-row">
+      <button type="button" class="btn-preview" id="btnPreview" onclick="runMaskPreview()" disabled>プレビュー</button>
+      <button type="submit" class="btn-process" id="btnProcess" disabled>
+        <span id="btnProcessLabel">マスク実行</span>
+      </button>
+    </div>
 
     <div class="spinner" id="spinner">
       <span class="spin-icon"></span> 処理中です…
     </div>
 
     <div class="error-box" id="errorBox"></div>
+
+    <!-- マスク後のプレビュー（保存はしない）。PDF・画像はページの絵、ほかは変わった文字の一覧 -->
+    <div class="card" id="maskPreviewBox" style="display:none;">
+      <div class="section-label">
+        <span>マスク後のプレビュー</span>
+        <span style="font-size:12px;font-weight:400;color:#5b6570;">まだ保存していません。よければ「マスク実行」を押してください</span>
+        <span class="bulk-btns"><button type="button" class="btn-bulk" id="maskPreviewClose" onclick="clearMaskPreview()">閉じる</button></span>
+      </div>
+      <div id="maskPreviewStatus" style="font-size:13px;line-height:1.8;margin-bottom:8px;"></div>
+      <div id="maskPreviewNav" style="display:none;align-items:center;gap:8px;margin-bottom:8px;">
+        <button type="button" id="maskPrevBtn" class="page-nav-btn" onclick="stepMaskPreview(-1)">前へ</button>
+        <button type="button" id="maskNextBtn" class="page-nav-btn" onclick="stepMaskPreview(1)">次へ</button>
+        <span id="maskPreviewPageLabel" style="font-size:12px;color:#5b6570;"></span>
+      </div>
+      <img id="maskPreviewImg" alt="マスク後のページ" style="display:none;width:100%;max-width:900px;border:1px solid #cfd5dc;">
+      <div id="maskPreviewChanges" style="display:none;"></div>
+    </div>
 
     <div class="result-box" id="resultBox">
       <div class="result-ok">
@@ -567,6 +602,7 @@ function endLoad(gen) {
 function updateProcessButton() {
   const hasFile = !!document.getElementById('fileInput').files[0];
   document.getElementById('btnProcess').disabled = !hasFile || pendingLoads > 0 || processing;
+  document.getElementById('btnPreview').disabled = !hasFile || pendingLoads > 0 || processing;
   document.getElementById('btnProcessLabel').textContent =
     (hasFile && pendingLoads > 0) ? '読み込み中…' : 'マスク実行';
 }
@@ -577,6 +613,14 @@ let checkedLines = new Map();
 function lineKey(page, text, bbox) { return page + '|' + text + '|' + JSON.stringify(bbox); }
 
 let previewSeq = 0;     // ページ切り替えを続けて押したとき、最後の応答だけ使う
+let previewTotal = 0;   // 表示中の PDF のページ数
+function stepPreviewPage(delta) {
+  const input = document.getElementById('pageNumInput');
+  const next = (parseInt(input.value) || 1) + delta;
+  if (next < 1 || (previewTotal && next > previewTotal)) return;
+  input.value = next;
+  loadPreviewPage();
+}
 async function loadPreviewPage() {
   const file = currentPdfFile;
   if (!file) return;
@@ -624,6 +668,12 @@ async function loadPreviewPageInner(file, gen, seq) {
     if (data.total) {
       totalLbl.textContent = `/ ${data.total} ページ`;
       document.getElementById('pageNumInput').max = data.total;
+      // 範囲外の番号を入れたときは、実際に出したページの番号に直す（前へ・次へがそこから数える）
+      const shown = (data.pages && data.pages[0]) ? data.pages[0].page + 1 : pageNum;
+      document.getElementById('pageNumInput').value = shown;
+      previewTotal = data.total;
+      document.getElementById('prevPageBtn').disabled = shown <= 1;
+      document.getElementById('nextPageBtn').disabled = shown >= data.total;
     }
 
     // テキスト行を候補リストに反映
@@ -1062,6 +1112,138 @@ function resetResult() {
   link.removeAttribute('href');
   document.getElementById('errorBox').classList.remove('visible');
   document.getElementById('errorBox').textContent = '';
+  clearMaskPreview();
+}
+
+// ── マスク後のプレビュー ──
+let maskPreview = null;   // { token, page, total }
+let maskPreviewSeq = 0;
+function clearMaskPreview() {
+  maskPreview = null;
+  maskPreviewSeq++;
+  document.getElementById('maskPreviewBox').style.display = 'none';
+  document.getElementById('maskPreviewImg').removeAttribute('src');
+  document.getElementById('maskPreviewChanges').innerHTML = '';
+  document.getElementById('maskPreviewStatus').innerHTML = '';
+}
+
+function showMaskPreviewPage(data) {
+  const img = document.getElementById('maskPreviewImg');
+  img.src = data.image;
+  img.style.display = 'block';
+  maskPreview.page = data.page;
+  maskPreview.total = data.total;
+  const nav = document.getElementById('maskPreviewNav');
+  nav.style.display = data.total > 1 ? 'flex' : 'none';
+  document.getElementById('maskPreviewPageLabel').textContent = data.page + ' / ' + data.total + ' ページ';
+  document.getElementById('maskPrevBtn').disabled = data.page <= 1;
+  document.getElementById('maskNextBtn').disabled = data.page >= data.total;
+}
+
+async function stepMaskPreview(delta) {
+  if (!maskPreview || !maskPreview.token) return;
+  const page = maskPreview.page + delta;
+  if (page < 1 || page > maskPreview.total) return;
+  const seq = ++maskPreviewSeq;
+  const fd = new FormData();
+  fd.append('token', maskPreview.token);
+  fd.append('page', page);
+  try {
+    const res = await fetch('/preview_page', { method: 'POST', body: fd });
+    const data = await readJson(res);
+    if (seq !== maskPreviewSeq || !maskPreview) return;
+    if (!res.ok || data.error) { showError(data.error || 'プレビューを読み込めませんでした'); return; }
+    showMaskPreviewPage(data);
+  } catch (e) {
+    if (seq === maskPreviewSeq) showError('プレビューを読み込めませんでした: ' + e.message);
+  }
+}
+
+function addStatusLine(box, text, color) {
+  const d = document.createElement('div');
+  d.textContent = text;
+  if (color) d.style.color = color;
+  box.appendChild(d);
+}
+
+async function runMaskPreview() {
+  resetResult();
+  const spinner = document.getElementById('spinner');
+  spinner.classList.add('visible');
+  processing = true;
+  updateProcessButton();
+  const seq = ++maskPreviewSeq;
+  const gen = fileGen;
+  try {
+    const formData = buildMaskFormData(document.getElementById('mainForm'));
+    const response = await fetch('/preview', { method: 'POST', body: formData });
+    let data;
+    try { data = await readJson(response); } catch (e) { showError(e.message); return; }
+    if (seq !== maskPreviewSeq || gen !== fileGen) return;   // 待つ間に閉じた・ファイルを選び直した
+    if (!response.ok || data.error) {
+      showError(data.error || ('不明なエラーが発生しました（HTTP ' + response.status + '）'));
+      return;
+    }
+    const box = document.getElementById('maskPreviewBox');
+    const status = document.getElementById('maskPreviewStatus');
+    const changes = document.getElementById('maskPreviewChanges');
+    const img = document.getElementById('maskPreviewImg');
+    status.innerHTML = '';
+    changes.innerHTML = '';
+    changes.style.display = 'none';
+    img.style.display = 'none';
+    document.getElementById('maskPreviewNav').style.display = 'none';
+
+    // 検査と警告（マスク実行のときと同じもの）
+    if (data.audit_error) addStatusLine(status, 'マスク後検査を実行できませんでした: ' + data.audit_error, '#6b4a00');
+    else if (data.audit && data.audit.length) {
+      addStatusLine(status, '残存の可能性がある箇所: ' + data.audit.length + ' 件', '#a52a23');
+      data.audit.slice(0, 20).forEach(a => {
+        const loc = (a.page !== undefined) ? (a.page === 0 ? '文書情報' : 'p.' + a.page) : a.location;
+        addStatusLine(status, '・' + loc + ': ' + (a.hits || []).join(' / '), '#a52a23');
+      });
+    } else if (currentIsImage) addStatusLine(status, '画像の中の文字は検査できません。囲んだ範囲が塗られているかを下の絵で確かめてください', '#6b4a00');
+    else addStatusLine(status, '全体検査: チェックした文字列・形式・パターンの残存は検出されませんでした', '#1f7a4d');
+    (data.warnings || []).forEach(w => addStatusLine(status, '注意: ' + w, '#6b4a00'));
+
+    maskPreview = { token: data.token || '', page: 1, total: data.total || 1 };
+    if (data.kind === 'pages') {
+      showMaskPreviewPage(data);
+    } else {
+      changes.style.display = 'block';
+      if (data.note) addStatusLine(status, data.note, '#6b4a00');
+      else if (!data.changes.length) addStatusLine(status, '変わった文字はありません（入れた値・選んだ候補が、このファイルの文字に見つかりませんでした）', '#6b4a00');
+      else {
+        addStatusLine(status, '変わった所: ' + data.total + ' 件' + (data.total > data.changes.length ? '（先頭の ' + data.changes.length + ' 件を表示）' : '') +
+          '。本文・セルなどの文字の一覧です（画像の黒塗りは一覧に出ません）');
+        const table = document.createElement('table');
+        table.className = 'change-table';
+        table.innerHTML = '<colgroup><col style="width:22%"><col style="width:39%"><col style="width:39%"></colgroup>' +
+          '<thead><tr><th>場所</th><th>マスク前</th><th>マスク後</th></tr></thead>';
+        const tb = document.createElement('tbody');
+        data.changes.forEach(c => {
+          const tr = document.createElement('tr');
+          [['where', c.where], ['before', c.before], ['after', c.after]].forEach(([cls, text]) => {
+            const td = document.createElement('td');
+            td.className = cls;
+            td.textContent = text;
+            tr.appendChild(td);
+          });
+          tb.appendChild(tr);
+        });
+        table.appendChild(tb);
+        changes.appendChild(table);
+      }
+    }
+    box.style.display = 'block';
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (err) {
+    showError('通信エラー: ' + err.message);
+  } finally {
+    spinner.classList.remove('visible');
+    processing = false;
+    updateProcessButton();
+  }
 }
 
 // 入力欄でEnterを押してもマスクを実行しない（フォームの既定の動き）。値を入れてEnterを
@@ -1070,6 +1252,47 @@ function resetResult() {
 document.getElementById('mainForm').addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'submit') e.preventDefault();
 });
+
+// 画面の設定（入力欄・選んだ画像・囲んだ範囲・チェックした候補）を、送る形にまとめる。
+// 「マスク実行」と「プレビュー」で同じものを送る
+function buildMaskFormData(form) {
+  const formData = new FormData(form);
+  // 選択された画像を追加（PDFはxref、XLSX/PPTXはZIP内のパスで指定する）
+  document.querySelectorAll('#imageGrid [data-selected="1"]').forEach(el => {
+    if (el.dataset.part !== undefined) formData.append('img_part', el.dataset.part);
+    else formData.append('img_xref', el.dataset.xref);
+  });
+  // 範囲指定を追加
+  formData.append('regions', JSON.stringify(selectedRegions));
+  // テキスト候補: 文字列で全ページ走査（位置が違っても黒塗りされる）
+  // bboxはチェックした箇所そのものの保険として併送する
+  const candidateRegions = [];
+  const candidateTexts = [];
+  // 表示中のページだけでなく、ほかのページでチェックした行も送る
+  checkedLines.forEach(({ page, text, bbox }) => {
+    candidateRegions.push({
+      page: parseInt(page),
+      x0: bbox[0], y0: bbox[1], x1: bbox[2], y1: bbox[3],
+      allPages: false,
+    });
+    candidateTexts.push(text);
+  });
+  formData.append('candidate_regions', JSON.stringify(candidateRegions));
+  formData.append('candidate_texts', JSON.stringify(candidateTexts));
+
+  // 自動検出候補（全形式共通）: チェックした値とその種別ラベルをペアで送る。
+  // 値は画面で編集された後の内容を使う（検出結果をそのまま使うとは限らない）。
+  const autoScanChecked = [];
+  document.querySelectorAll('#autoScanList .candidate-item').forEach(item => {
+    const cb = item.querySelector('input[type=checkbox]');
+    const val = item.querySelector('.candidate-val-input');
+    if (cb && cb.checked && val && val.value.trim()) {
+      autoScanChecked.push({ value: val.value.trim(), label: cb.dataset.label });
+    }
+  });
+  formData.append('auto_scan_candidates', JSON.stringify(autoScanChecked));
+  return formData;
+}
 
 document.getElementById('mainForm').addEventListener('submit', async function(e) {
   e.preventDefault();
@@ -1082,41 +1305,7 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
   updateProcessButton();
 
   try {
-    const formData = new FormData(this);
-    // 選択された画像を追加（PDFはxref、XLSX/PPTXはZIP内のパスで指定する）
-    document.querySelectorAll('#imageGrid [data-selected="1"]').forEach(el => {
-      if (el.dataset.part !== undefined) formData.append('img_part', el.dataset.part);
-      else formData.append('img_xref', el.dataset.xref);
-    });
-    // 範囲指定を追加
-    formData.append('regions', JSON.stringify(selectedRegions));
-    // テキスト候補: 文字列で全ページ走査（位置が違っても黒塗りされる）
-    // bboxはチェックした箇所そのものの保険として併送する
-    const candidateRegions = [];
-    const candidateTexts = [];
-    // 表示中のページだけでなく、ほかのページでチェックした行も送る
-    checkedLines.forEach(({ page, text, bbox }) => {
-      candidateRegions.push({
-        page: parseInt(page),
-        x0: bbox[0], y0: bbox[1], x1: bbox[2], y1: bbox[3],
-        allPages: false,
-      });
-      candidateTexts.push(text);
-    });
-    formData.append('candidate_regions', JSON.stringify(candidateRegions));
-    formData.append('candidate_texts', JSON.stringify(candidateTexts));
-
-    // 自動検出候補（全形式共通）: チェックした値とその種別ラベルをペアで送る。
-    // 値は画面で編集された後の内容を使う（検出結果をそのまま使うとは限らない）。
-    const autoScanChecked = [];
-    document.querySelectorAll('#autoScanList .candidate-item').forEach(item => {
-      const cb = item.querySelector('input[type=checkbox]');
-      const val = item.querySelector('.candidate-val-input');
-      if (cb && cb.checked && val && val.value.trim()) {
-        autoScanChecked.push({ value: val.value.trim(), label: cb.dataset.label });
-      }
-    });
-    formData.append('auto_scan_candidates', JSON.stringify(autoScanChecked));
+    const formData = buildMaskFormData(this);
 
     const response = await fetch('/process', { method: 'POST', body: formData });
 

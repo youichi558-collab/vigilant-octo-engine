@@ -11,6 +11,8 @@ pip install -r requirements.txt
 python app.py          # → http://127.0.0.1:5000（ブラウザが自動で開く）
 ```
 
+「プレビュー」を押すと、保存せずにマスク後の状態を確かめられる（PDF・画像はページの絵、Word・Excel・PowerPoint・テキストは変わった所の一覧）。PDF は「前へ」「次へ」でページを送れる。
+
 Windowsは `起動.bat` をダブルクリック。試しに使うなら `samples/確認表.md`（架空のサンプルファイルと手順）。
 
 テスト:
