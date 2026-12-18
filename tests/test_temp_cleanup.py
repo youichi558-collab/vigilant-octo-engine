@@ -71,14 +71,6 @@ def test_process_leaves_no_temp_files(tmp_path, tmp_root, secrets, secret_map, m
     assert not any(os.path.exists(d) for d in tmp_root.made)
 
 
-def test_process_restorable_leaves_no_temp_files(tmp_path, tmp_root, secrets, secret_map):
-    """番号付きの目印（元に戻せる形）でも残さない"""
-    src = make_docx(tmp_path / "in.docx", secret_map)
-    resp = post("/process", src, {"val_0": secrets[0], "restorable": "on"})
-    assert resp.status_code == 200 and "X-Mask-Table" in resp.headers
-    assert left(tmp_root) == []
-
-
 @pytest.mark.parametrize("error,status", [(UnsupportedFormatError("だめ"), 400), (RuntimeError("boom"), 500)])
 def test_process_error_leaves_no_temp_files(tmp_path, tmp_root, monkeypatch, secrets, secret_map, error, status):
     """処理が失敗して 400/500 で返るときも、保存済みの原本の写しを残さない"""

@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import socket
 import tempfile
@@ -27,20 +26,13 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, last_restore_table, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
+from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
-from restore_tool import load_table, restore_file
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB
 
 CONFIG_PATH = Path(__file__).parent / "mask_config.yaml"
-
-# 「あとで元に戻せるようにする」で作った対応表。マスク済みファイルとは別に受け取らせるため、
-# 受け取りに来るまでメモリに持つ（ファイルには書かない。1回渡したら消す。多くても直近20件）
-_TABLES: dict[str, tuple[str, bytes]] = {}
-_TABLES_MAX = 20
-RESTORABLE_SUFFIXES = (".docx", ".xlsx", ".doc", ".xls")
 
 
 @app.errorhandler(413)
@@ -522,9 +514,7 @@ def process():
                      regions if (suffix == ".pdf" or is_image) else None,
                      candidate_texts if suffix == ".pdf" else None,
                      generalize,
-                     image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None,
-                     restorable=request.form.get("restorable") == "on")
-        table = last_restore_table()
+                     image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None)
         output_bytes = tmp_out.read_bytes()
 
         # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
@@ -557,79 +547,8 @@ def process():
     response.headers["X-Mask-Warnings"] = base64.b64encode(
         json.dumps(warnings or [], ensure_ascii=False).encode()).decode()
 
-    # 対応表（番号 → 元の文字列）。機密そのものなので、マスク済みファイルには入れず別に渡す
-    if table is not None:
-        table["masked_file"] = output_name
-        table["original_file"] = Path(file.filename).name
-        token = secrets.token_urlsafe(24)
-        table_name = output_name.rsplit(".", 1)[0] + "_対応表（社外に出さない）.json"
-        while len(_TABLES) >= _TABLES_MAX:
-            _TABLES.pop(next(iter(_TABLES)))
-        _TABLES[token] = (table_name, json.dumps(table, ensure_ascii=False, indent=1).encode("utf-8"))
-        response.headers["X-Mask-Table"] = token
-        response.headers["X-Mask-Table-Name"] = base64.b64encode(table_name.encode()).decode()
-
     response.headers.update(audit_headers)
 
-    return response
-
-
-@app.route("/restore_table/<token>")
-def restore_table(token):
-    item = _TABLES.pop(token, None)
-    if item is None:
-        return jsonify({"error": "対応表が見つかりません（受け取り済みか、ツールを起動し直しています）。もう一度マスクしてください"}), 404
-    name, data = item
-    return send_file(io.BytesIO(data), as_attachment=True, download_name=name, mimetype="application/json")
-
-
-@app.route("/restore", methods=["POST"])
-def restore():
-    """マスクしたファイルを、編集された後で元の値に戻す。原本・編集後のファイル・対応表の3つを受け取る"""
-    original, edited, table_file = (request.files.get(k) for k in ("original", "edited", "table"))
-    missing = [label for f, label in ((original, "原本のファイル"), (edited, "編集後のファイル"), (table_file, "対応表"))
-               if not f or not f.filename]
-    if missing:
-        return jsonify({"error": "、".join(missing) + " が選ばれていません"}), 400
-    try:
-        table = load_table(table_file.read())
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    edited_suffix = Path(edited.filename).suffix.lower()
-    original_suffix = Path(original.filename).suffix.lower()
-    tmp_dir = Path(tempfile.mkdtemp())
-    tmp_original = tmp_dir / ("original" + original_suffix)
-    tmp_edited = tmp_dir / ("edited" + edited_suffix)
-    tmp_out = tmp_dir / ("restored" + edited_suffix)
-    original.save(str(tmp_original))
-    edited.save(str(tmp_edited))
-    try:
-        report = restore_file(tmp_original, tmp_edited, table, tmp_out)
-        restored_bytes = tmp_out.read_bytes()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:  # noqa: BLE001
-        return jsonify({"error": f"処理エラー: {e}"}), 500
-    finally:
-        # 原本・戻したファイルには元の値が入っている。一時フォルダーに残さない
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    # 3つが対にならないときも止めない（ファイル名は利用者が変えることがある）。知らせるだけ
-    modern = {".doc": ".docx", ".xls": ".xlsx"}
-    if modern.get(original_suffix, original_suffix) != edited_suffix:
-        report["notes"].insert(0, f"原本（{original_suffix}）と編集後のファイル（{edited_suffix}）の形式が違います。"
-                                  "選んだファイルを確かめてください")
-    if table.get("original_file") and table["original_file"] != Path(original.filename).name:
-        report["notes"].insert(0, "原本のファイル名が、対応表を作ったときの原本の名前と違います"
-                                  "（名前を変えただけなら問題ありません。別のファイルなら選び直してください）")
-    if table.get("masked_file") and table["masked_file"] != Path(edited.filename).name:
-        report["notes"].insert(0, "編集後のファイル名が、対応表と一緒に作ったマスク済みファイルの名前と違います"
-                                  "（名前を変えただけなら問題ありません。別のファイルの対応表なら選び直してください）")
-
-    output_name = "元に戻した_" + datetime.now().strftime("%Y%m%d_%H%M%S") + edited_suffix
-    response = send_file(io.BytesIO(restored_bytes), as_attachment=True, download_name=output_name)
-    response.headers["X-Restore-Report"] = base64.b64encode(
-        json.dumps(report, ensure_ascii=False).encode()).decode()
     return response
 
 

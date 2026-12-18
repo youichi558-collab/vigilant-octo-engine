@@ -90,142 +90,6 @@ def collected_warnings() -> list[str]:
     return list(getattr(_warning_state, "items", None) or [])
 
 
-# ---- 番号付きの目印と対応表（あとで元に戻せるようにする） ----
-# 既定では使わない。process_file(restorable=True) で Word・Excel をマスクするときだけ、置き換えた目印に
-# 番号を付け（《マスク1》）、番号 → 元の文字列 の対応表を作る。対応表は機密そのものなので、
-# マスク済みファイルには入れず、呼び出し側（画面）が別のファイルとして手元に保存させる。
-# 番号を付けるのは置き換えの中心（apply_rules・_replace_in_text_nodes）だけ。ほかの経路は今までどおり
-# 番号なしの目印で置き換え（漏らさないことが先）、残った番号なしの目印を数えて警告する。
-_number_state = threading.local()
-_LABEL_FORM = re.compile(r"^([^《》]*)《([^《》]+)》([^《》]*)$")
-RESTORE_TABLE_FORMAT = "mask-restore-table"
-
-
-def _numbering():
-    st = getattr(_number_state, "st", None)
-    return st if st is not None and not st["suspended"] else None
-
-
-def last_restore_table() -> dict | None:
-    """直前の process_file(restorable=True) が作った対応表（同じスレッド）。作らなかったときは None"""
-    return getattr(_number_state, "table", None)
-
-
-def _unnumbered(func):
-    """この関数の中の置き換えには番号を付けない（戻す側が届かない所: 埋め込み文書・符号化された値 等）"""
-    import functools
-
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        st = getattr(_number_state, "st", None)
-        if st is None:
-            return func(*args, **kwargs)
-        st["suspended"] += 1
-        try:
-            return func(*args, **kwargs)
-        finally:
-            st["suspended"] -= 1
-    return wrapper
-
-
-def _numbered_label(rule: MaskRule, m: re.Match, st: dict | None, expand: bool = True) -> str:
-    """一致 m を置き換える目印。番号付けが有効なら、元の文字列ごとの番号を付けて対応表に登録する"""
-    label = m.expand(rule.label) if expand else rule.label
-    if st is None:
-        return label
-    form = _LABEL_FORM.match(label)
-    original = m.group(0)
-    # 名前が数字で終わる目印（《会社1》）は、番号を足すと名前と番号の境目が分からなくなるので番号を付けない
-    if not form or not original or form.group(2)[-1].isdigit():
-        return label
-    # 既に置いた番号付きの目印の中（《マスク12》の「12」）には一致させない。目印が壊れると戻せなくなる。
-    # 文書にもとからある《…》は対象外（発行した目印だけを守る。守りすぎると値が残る）
-    s = m.string
-    start = s.rfind("《", 0, m.start() + 1)
-    if start != -1:
-        end = s.find("》", start)
-        if end != -1 and end + 1 >= m.end() and s[start:end + 1] in st["issued"]:
-            return original
-    key = (label, original)
-    n = st["numbers"].get(key)
-    if n is None:
-        n = st["numbers"][key] = st["base"] + len(st["numbers"]) + 1
-        st["entries"][str(n)] = {"original": original, "kind": form.group(2),
-                                 "prefix": form.group(1), "suffix": form.group(3)}
-        st["issued"].add(f"《{form.group(2)}{n}》")
-    return f"{form.group(1)}《{form.group(2)}{n}》{form.group(3)}"
-
-
-def _max_token_number(path: Path) -> int:
-    """入力のファイルに既にある番号付きの目印（《マスク3》）の、いちばん大きい番号。無ければ 0。
-    番号付きでマスクしたファイルをもう一度マスクするとき、前の番号と重ねない（重なると、戻すときに別の値が入る）"""
-    import html as _html
-    import zipfile
-    best = 0
-    try:
-        with zipfile.ZipFile(path) as z:
-            for name in z.namelist():
-                if name.lower().endswith((".xml", ".rels", ".vml")):
-                    text = z.read(name).decode("utf-8", "ignore")
-                    if "《" in text or "&#" in text:
-                        for m in re.finditer(r"《[^《》]{0,40}?([0-9]{1,9})》", _html.unescape(text)):
-                            best = max(best, int(m.group(1)))
-    except (zipfile.BadZipFile, OSError):
-        pass
-    return best
-
-
-def xlsx_value_extent(ws) -> tuple[int, int]:
-    """値のあるセルの最大の行・列（書式だけのセルは数えない）"""
-    # iter_rows は使わない（遠くのセルが1つあると、何十億もの升目を作って終わらない。_xlsx_rows と同じ理由）
-    rows = cols = 0
-    cells = getattr(ws, "_cells", None)
-    for cell in (cells.values() if cells is not None else (c for row in ws.iter_rows() for c in row)):
-        if cell.value is not None and cell.value != "":
-            rows, cols = max(rows, cell.row), max(cols, cell.column)
-    return rows, cols
-
-
-def _finish_restore_table(st: dict, output_path: Path, rules: list[MaskRule]) -> dict:
-    """マスクが全部終わった出力から、対応表を仕上げる（セルの最終の文字・シートの範囲・番号なしの件数）"""
-    import html as _html
-    import zipfile
-    from datetime import datetime
-    table = {"format": RESTORE_TABLE_FORMAT, "version": 1,
-             "created": datetime.now().isoformat(timespec="seconds"),
-             "masked_file": "", "original_file": "",
-             "entries": st["entries"], "cells": [], "sheets": {}, "sheet_titles": st["sheet_titles"],
-             "unnumbered": 0}
-    if output_path.suffix.lower() == ".xlsx":
-        import openpyxl
-        wb = openpyxl.load_workbook(str(output_path), data_only=False)
-        try:
-            for ws in wb.worksheets:
-                rows, cols = xlsx_value_extent(ws)
-                table["sheets"][ws.title] = {"rows": rows, "cols": cols}
-            for rec in st["cells"]:
-                if rec["sheet"] not in wb.sheetnames:
-                    continue
-                value = wb[rec["sheet"]][rec["cell"]].value
-                if isinstance(value, str) and not value.startswith("="):
-                    table["cells"].append({**rec, "text": value})
-        finally:
-            wb.close()
-    plain = {f"《{f.group(2)}》" for f in (_LABEL_FORM.match(r.label) for r in rules) if f}
-    count = 0
-    try:
-        with zipfile.ZipFile(output_path) as z:
-            for name in z.namelist():
-                # 取り込まれた別形式の文書（altChunk の HTML 等）も数える。そこは番号を付けていない
-                if name.lower().endswith((".xml", ".rels", ".vml")) or _ooxml_import_suffix(name) in _OOXML_IMPORT_TEXT:
-                    text = _html.unescape(z.read(name).decode("utf-8", "ignore"))  # 文字参照（&#12298;）の形でも数える
-                    count += sum(text.count(p) for p in plain)
-    except (zipfile.BadZipFile, OSError):
-        pass
-    table["unnumbered"] = count
-    return table
-
-
 class UnsupportedFormatError(ValueError):
     """マスクに対応していない形式。原本をコピーすると未マスクのまま出力に混ざるため、処理しない"""
 
@@ -916,7 +780,6 @@ def _ooxml_import_suffix(name: str) -> str:
     return suf if suf in _OOXML_IMPORT_TEXT or suf in _OOXML_IMPORT_OPAQUE else ""
 
 
-@_unnumbered
 def _mask_ooxml_import_part(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
     suf = _ooxml_import_suffix(name)
     if suf in _OOXML_IMPORT_OPAQUE:
@@ -953,11 +816,6 @@ def _ooxml_import_text_for_audit(name: str, data: bytes) -> str:
 
 def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     """XML文字列の文字（タグの間）と属性値にルールを適用する。タグ名・属性名には触れない"""
-    return _sweep_xml_with(xml, lambda text: apply_rules(text, rules))
-
-
-def _sweep_xml_with(xml: str, change) -> tuple[str, int]:
-    """XML文字列の文字（タグの間）と属性値に change(文字列) -> (新しい文字列, 件数) を適用する"""
     import html
     from xml.sax.saxutils import escape
     total = 0
@@ -965,7 +823,7 @@ def _sweep_xml_with(xml: str, change) -> tuple[str, int]:
     def text_repl(m):
         nonlocal total
         raw = m.group(1)
-        new, n = change(html.unescape(raw))
+        new, n = apply_rules(html.unescape(raw), rules)
         if not n:
             return m.group(0)
         total += n
@@ -975,7 +833,7 @@ def _sweep_xml_with(xml: str, change) -> tuple[str, int]:
         nonlocal total
         quote = m.group(2)[0]
         raw = m.group(3) if m.group(3) is not None else m.group(4)
-        new, n = change(html.unescape(raw))
+        new, n = apply_rules(html.unescape(raw), rules)
         if not n:
             return m.group(0)
         total += n
@@ -2156,7 +2014,6 @@ def _pct_decodings(token: str) -> list[tuple[str, str]]:
     return out
 
 
-@_unnumbered
 def _mask_pct_encoded(text: str, rules: list[MaskRule], depth: int = 0) -> tuple[str, int]:
     """URLの中で %E7%91%9E… とエンコードされた値を、元の文字に戻して照合し、一致したら
     置き換えた結果をエンコードし直して入れる（SharePoint・Teams のリンクはフォルダー名をこの形で持つ）"""
@@ -2269,7 +2126,6 @@ def _mask_xml_b64_value(value: str, rules: list[MaskRule]) -> tuple[str, int, bo
 _XML_B64_DROPPED = [0]
 
 
-@_unnumbered
 def _mask_xml_b64(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     """XMLの文字・属性値のうち、値全体が Base64 のものを戻して照合し、書き直す"""
     import html
@@ -2299,7 +2155,6 @@ def _mask_xml_b64(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     return xml, total
 
 
-@_unnumbered
 def _mask_xml_encoded_words(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     """XMLの文字・属性値の中の、メールの件名の形・Base64 の語・バイトや文字の番号を並べて書いた値
     （セルに貼ったログ等）。戻して照合し、同じ形で書き直す"""
@@ -2908,14 +2763,8 @@ def _iter_ooxml_link_texts(source):
 
 def apply_rules(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     count = 0
-    st = _numbering()
     for rule in rules:
-        if st is None:
-            new_text, n = rule.pattern.subn(rule.label, text)
-        else:
-            new_text, n = rule.pattern.subn(lambda m, r=rule: _numbered_label(r, m, st), text)
-            if new_text == text:
-                n = 0
+        new_text, n = rule.pattern.subn(rule.label, text)
         count += n
         text = new_text
     return text, count
@@ -7301,17 +7150,13 @@ def _replace_in_text_nodes(nodes: list, rules: list[MaskRule], preserve_space: b
         for m in reversed(matches):
             s, e = m.start(), m.end()
             placed = False
-            st = _numbering()
-            label = _numbered_label(rule, m, st, expand=False)
-            if st is not None and label == m.group(0):
-                continue  # 既に置いた番号付きの目印の中
             for i, t in enumerate(texts):
                 a, b = starts[i], starts[i] + len(t)
                 if b <= s or a >= e or a == b:
                     continue
                 head = t[:max(0, s - a)]
                 tail = t[e - a:] if e < b else ""
-                texts[i] = head + (label if not placed else "") + tail
+                texts[i] = head + (rule.label if not placed else "") + tail
                 placed = True
             total += 1
     changed = []
@@ -9160,9 +9005,6 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     # シートの新しい名前を先に決め、数式の参照を新しい名前に付け替えてから数式をマスクする（107周目。
     # 後で付け替えると、同じ名前を避けて連番を付けたシートへの参照が、連番の無い別のシートを指していた）
     renamed_sheets, rename_count = _plan_xlsx_sheet_renames(wb, rules)
-    # あとで元に戻すための控え（数式・数値だったのに文字列になったセル）。番号付けが有効なときだけ使う
-    restore_cells: list[tuple] = []
-    original_titles = {id(ws): ws.title for ws in wb.worksheets}
     ref_pats = [(_sheet_ref_pattern(o), "'" + n.replace("'", "''") + "'") for o, n in renamed_sheets.items()]
 
     for ws in wb.worksheets:
@@ -9174,8 +9016,6 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                         cell.value = pat.sub(lambda m, r=repl: r, cell.value)
                 if _is_formula_cell(cell):
                     total += _mask_formula_cell(cell, ws_cached, rules)
-                    if not _is_formula_cell(cell):
-                        restore_cells.append((ws, cell.coordinate, "formula", False))
                 else:
                     val = cell.value
                     if isinstance(val, str) and val:
@@ -9192,9 +9032,6 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                         if not n and shown:
                             new_val, n = apply_rules(shown, rules)
                         if n:
-                            # 表示形式つきの数値は、戻すときも数値にはしない（表示形式を戻せないため）
-                            restore_cells.append((ws, cell.coordinate, "number",
-                                                  cell.number_format not in ("General", "", None)))
                             cell.value = new_val
                             if shown:
                                 cell.number_format = "General"
@@ -9230,13 +9067,6 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
         if ws.title in renamed_sheets:
             ws.title = renamed_sheets[ws.title]
     total += rename_count
-    st = _numbering()
-    if st is not None:
-        st["sheet_titles"].update({ws.title: original_titles[id(ws)] for ws in wb.worksheets
-                                   if ws.title != original_titles[id(ws)]})
-        st["cells"] += [{"sheet": ws.title, "original_sheet": original_titles[id(ws)], "cell": coord,
-                         "kind": kind, **({"formatted": True} if formatted else {})}
-                        for ws, coord, kind, formatted in restore_cells]
 
     # 名前はマスクした後のもので知らせる（画面の警告にも客先名を出さない）
     hidden_places = _xlsx_hidden_places(wb)
@@ -9415,7 +9245,6 @@ def _embedded_office_kind(name: str, data: bytes) -> str | None:
     return None
 
 
-@_unnumbered
 def _mask_embedded(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes, int]:
     """埋め込みオブジェクトをマスクする。Office文書は再帰的に、それ以外は空にして警告"""
     import tempfile
@@ -9431,9 +9260,6 @@ def _mask_embedded(name: str, data: bytes, rules: list[MaskRule]) -> tuple[bytes
                 rules = list(rules) + _literal_rules(authors, "《作成者》")
                 _warn(f"埋め込み文書（{name.rsplit('/', 1)[-1]}）の作成者名（{len(authors)}件）を《作成者》に置き換えました")
             n = func(src, dst, rules)
-            if n and getattr(_number_state, "st", None) is not None:
-                _warn(f"埋め込み文書（{name.rsplit('/', 1)[-1]}）の中の目印には番号を付けていません。"
-                      "埋め込み文書の中は元に戻せません")
             return dst.read_bytes(), n
         except Exception as e:
             _warn(f"埋め込み文書をマスクできなかったため空にしました: {name} ({e})")
@@ -10109,39 +9935,19 @@ def _normalize_ooxml_zip(path: Path) -> None:
         path.write_bytes(new)
 
 
-def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None, restorable: bool = False) -> list[str]:
+def process_file(input_path: Path, output_path: Path, rules: list[MaskRule], image_xrefs: list[int] | None = None, regions: list[dict] | None = None, line_texts: list[str] | None = None, generalize: bool = False, image_parts: list[str] | None = None) -> list[str]:
     """1ファイルをマスクする。戻り値は処理中の警告（マスクできなかった箇所等）。
-    非対応形式は UnsupportedFormatError（コピーもしない）。
-    restorable: 目印に番号を付け、対応表を作る（Word・Excel だけ。last_restore_table() で受け取る）"""
+    非対応形式は UnsupportedFormatError（コピーもしない）。"""
     suffix = input_path.suffix.lower()
-    _number_state.st, _number_state.table = None, None
     if not is_supported(input_path.name):
         raise UnsupportedFormatError(
             f"このファイル形式（{suffix}）には対応していないため処理できません。"
             f"対応形式: {SUPPORTED_LABEL}")
     if suffix in LEGACY_TO_MODERN:
-        return _process_legacy(input_path, output_path, rules, image_parts, restorable)
+        return _process_legacy(input_path, output_path, rules, image_parts)
     if suffix in (".pdf", ".docx", ".xlsx", ".pptx"):
         reject_locked(input_path.name, input_path.read_bytes())
     _reset_warnings()
-    if restorable and suffix in (".docx", ".xlsx"):
-        base = _max_token_number(input_path)
-        _number_state.st = {"suspended": 0, "numbers": {}, "entries": {}, "issued": set(), "cells": [],
-                            "sheet_titles": {}, "base": base}
-        if base:
-            _warn(f"このファイルには既に番号の付いた目印があります（《…{base}》まで）。今回の番号は {base + 1} から付けました。"
-                  "前の目印を元に戻すには、前にマスクしたときの対応表が要ります")
-    elif restorable:
-        _warn("この形式は元に戻せません（元に戻せるのは Word・Excel だけです）。番号と対応表は作っていません")
-    try:
-        return _process_file_body(input_path, output_path, rules, image_xrefs, regions, line_texts,
-                                  generalize, image_parts, suffix)
-    finally:
-        _number_state.st = None
-
-
-def _process_file_body(input_path, output_path, rules, image_xrefs, regions, line_texts,
-                       generalize, image_parts, suffix) -> list[str]:
     if suffix in (".pdf", ".docx", ".xlsx", ".pptx") or suffix in _MARKUP_SUFFIXES:
         authors = _collect_author_names(input_path)
         if authors:
@@ -10178,18 +9984,11 @@ def _process_file_body(input_path, output_path, rules, image_xrefs, regions, lin
     if suffix in (".docx", ".xlsx", ".pptx"):
         _drop_ooxml_signatures(input_path, output_path)
         _normalize_ooxml_zip(output_path)  # ZIP そのものの注釈・付加情報を残さない
-    st = getattr(_number_state, "st", None)
-    if st is not None:
-        table = _finish_restore_table(st, output_path, rules)
-        if table["unnumbered"]:
-            _warn(f"番号を付けられなかった目印が {table['unnumbered']} か所あります。そこは元に戻せません"
-                  "（埋め込まれた文書の中・リンク先に符号化して書かれた値 等）")
-        _number_state.table = table
     return collected_warnings()
 
 
 def _process_legacy(input_path: Path, output_path: Path, rules: list[MaskRule],
-                    image_parts: list[str] | None, restorable: bool = False) -> list[str]:
+                    image_parts: list[str] | None) -> list[str]:
     """旧形式: Microsoft Office で新形式に変換してからマスクする。出力は新形式"""
     import tempfile
     suffix = input_path.suffix.lower()
@@ -10200,7 +9999,7 @@ def _process_legacy(input_path: Path, output_path: Path, rules: list[MaskRule],
     with tempfile.TemporaryDirectory() as tmp:
         converted = Path(tmp) / ("converted" + modern)
         converted.write_bytes(data)
-        warnings = process_file(converted, output_path, rules, image_parts=image_parts, restorable=restorable)
+        warnings = process_file(converted, output_path, rules, image_parts=image_parts)
     return [f"旧形式（{suffix}）を Microsoft Office で {modern} に変換してからマスクしました。"
             f"出力は {modern} 形式です"] + warnings
 

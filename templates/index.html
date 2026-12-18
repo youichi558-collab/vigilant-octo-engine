@@ -98,25 +98,6 @@
   }
   .region-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: #fbeceb; border: 1px solid #e9a7a2; border-radius: 4px; padding: 2px 8px; margin: 2px; color: #a52a23; }
   .region-tag button { border: none; background: none; cursor: pointer; color: #a52a23; font-size: 12px; padding: 0; line-height: 1; }
-  /* 「マスク／マスクを復元」の切り替え（見出しの中） */
-  .mode-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 4px; }
-  .mode-btn { padding: 5px 14px; background: transparent; border: 1px solid #5b6570; border-radius: 6px; font-family: inherit; font-size: 13px; font-weight: 600; color: #b6bec7; cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s, color .15s; }
-  .mode-note { font-size: 12px; color: #b6bec7; white-space: nowrap; }
-  .mode-btn:hover { border-color: #fff; color: #fff; }
-  .mode-btn[aria-pressed="true"] { background: #fff; border-color: #fff; color: #1b1f24; }
-  .mode-btn:focus-visible { outline: 2px solid #7fc4cc; outline-offset: 2px; }
-  .option-sub { font-size: 12px; color: #5b6570; margin-top: 2px; line-height: 1.7; }
-  .toggle input:disabled + .toggle-slider { background: #d5dae0; cursor: not-allowed; }
-  .note-box { padding: 10px 12px; background: #fbf3df; border: 1px solid #e6cf94; border-radius: 8px; font-size: 13px; color: #6b4a00; line-height: 1.8; }
-  /* 元に戻す画面: 設定の列が要らないので1列 */
-  .restore-view { display: none; flex-direction: column; gap: 20px; max-width: 860px; margin: 0 auto; padding: 32px; }
-  .restore-view.visible { display: flex; }
-  .pick-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #eef0f3; }
-  .pick-row:last-child { border-bottom: none; }
-  .pick-info { flex: 0 0 190px; }
-  .pick-name { font-size: 13px; font-weight: 600; }
-  .pick-file { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; word-break: break-all; }
-  .pick-file.empty { font-weight: 400; color: #7a838d; }
   .tips { border: 1px solid #dfe3e8; border-radius: 8px; padding: 14px 18px; font-size: 13px; color: #48515b; line-height: 1.9; }
   .tips b { color: #1b1f24; }
   /* 画面を左右に分けて使う等で狭いときは、設定（左）→ファイル（右）の順に縦に並べる。
@@ -125,9 +106,6 @@
     .layout { grid-template-columns: minmax(0, 1fr); }
     .left-panel { border-right: none; border-bottom: 1px solid #dfe3e8; }
     .right-panel { padding: 20px 16px; }
-    .restore-view { padding: 20px 16px; }
-    .pick-row { flex-wrap: wrap; }
-    .pick-info { flex-basis: 100%; }
   }
 </style>
 </head>
@@ -135,12 +113,7 @@
 
 <header>
   <h1>マスクツール</h1>
-  <div class="mode-switch" role="group" aria-label="マスクするか、マスクを復元するかを選ぶ">
-    <button type="button" class="mode-btn" id="modeMask" aria-pressed="true" onclick="setMode('mask')">マスク</button>
-    <button type="button" class="mode-btn" id="modeRestore" aria-pressed="false" onclick="setMode('restore')">マスクを復元</button>
-    <span class="mode-note">Word・Excelのみ</span>
-  </div>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v36 (2026-12-18)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v37 (2026-12-18)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -296,19 +269,6 @@
       <div id="imageLoading" style="font-size:12px; color:#5b6570; padding:8px 0;">画像を読み込み中…</div>
     </div>
 
-    <div class="card" id="restorableCard">
-      <div class="pattern-row">
-        <div class="pattern-info">
-          <div class="pattern-name">あとで元に戻せるようにする</div>
-          <div class="option-sub" id="restorableNote">Word・Excel だけ。目印に番号が付き（《マスク1》）、元の値との対応表が一緒に保存されます。編集してもらった後で「マスクを復元」に使います</div>
-        </div>
-        <label class="toggle">
-          <input type="checkbox" name="restorable" id="restorableToggle" aria-label="あとで元に戻せるようにする">
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-    </div>
-
     <button type="submit" class="btn-process" id="btnProcess" disabled>
       <span id="btnProcessLabel">マスク実行</span>
     </button>
@@ -327,10 +287,6 @@
         </div>
       </div>
       <a id="downloadLink" class="btn-download">マスク済みファイルをダウンロード</a>
-      <div id="tableBox" style="display:none; flex-direction:column; gap:8px;">
-        <a id="tableLink" class="btn-download">対応表をダウンロード</a>
-        <div class="note-box"><b>対応表は社外に出さないでください</b>（元の客先名・氏名がそのまま入っています）。マスク済みファイルだけを渡し、対応表と原本は手元に残してください。元に戻すときに、原本・編集後のファイル・対応表の3つを使います</div>
-      </div>
       <div id="auditBox" style="display:none; padding:10px 12px; background:#fbf3df; border:1px solid #e6cf94; border-radius:8px; font-size:13px; color:#6b4a00;">
         <b>残存の可能性がある箇所</b>（マスク済みファイルを開いて内容を確認してください）
         <div id="auditList" style="margin-top:6px; line-height:1.8;"></div>
@@ -358,66 +314,6 @@
 
   </div>
 </div>
-</form>
-
-<!-- 元に戻す: マスクしたファイルを編集してもらった後で、元の値に戻す -->
-<form id="restoreForm" class="restore-view">
-  <div class="card">
-    <div class="section-label">マスクを復元</div>
-    <div class="option-sub" style="margin-bottom:8px;">「あとで元に戻せるようにする」を入れてマスクした Word・Excel を、編集された後で元の客先名・氏名などに戻します。編集した内容はそのまま残ります</div>
-    <div class="pick-row">
-      <div class="pick-info"><div class="pick-name">原本のファイル</div><div class="option-sub">マスクする前のファイル</div></div>
-      <button type="button" class="btn-config" onclick="document.getElementById('restoreOriginal').click()">選択</button>
-      <input type="file" id="restoreOriginal" name="original" accept=".docx,.xlsx,.doc,.xls" style="display:none" onchange="onRestorePick(this)">
-      <span class="pick-file empty" id="restoreOriginalName">選ばれていません</span>
-    </div>
-    <div class="pick-row">
-      <div class="pick-info"><div class="pick-name">編集後のファイル</div><div class="option-sub">マスク済みファイルを編集したもの</div></div>
-      <button type="button" class="btn-config" onclick="document.getElementById('restoreEdited').click()">選択</button>
-      <input type="file" id="restoreEdited" name="edited" accept=".docx,.xlsx" style="display:none" onchange="onRestorePick(this)">
-      <span class="pick-file empty" id="restoreEditedName">選ばれていません</span>
-    </div>
-    <div class="pick-row">
-      <div class="pick-info"><div class="pick-name">対応表</div><div class="option-sub">マスクのときに保存された .json</div></div>
-      <button type="button" class="btn-config" onclick="document.getElementById('restoreTable').click()">選択</button>
-      <input type="file" id="restoreTable" name="table" accept=".json" style="display:none" onchange="onRestorePick(this)">
-      <span class="pick-file empty" id="restoreTableName">選ばれていません</span>
-    </div>
-  </div>
-
-  <button type="submit" class="btn-process" id="btnRestore" disabled>元に戻す</button>
-
-  <div class="spinner" id="restoreSpinner">
-    <span class="spin-icon"></span> 処理中です…
-  </div>
-
-  <div class="error-box" id="restoreError"></div>
-
-  <div class="result-box" id="restoreResult">
-    <div class="result-ok">
-      <div>
-        <div class="msg" id="restoreMsg"></div>
-        <div class="sub" id="restoreSub"></div>
-      </div>
-    </div>
-    <a id="restoreLink" class="btn-download">戻したファイルをダウンロード</a>
-    <div id="restoreProblemBox" class="note-box" style="display:none;">
-      <b>戻せなかった所</b>（戻したファイルを開いて、手で直してください）
-      <div id="restoreProblemList" style="margin-top:6px;"></div>
-    </div>
-    <div id="restoreOkBox" style="display:none; padding:8px 12px; background:#eef7f1; border:1px solid #9fcdb4; border-radius:8px; font-size:13px; color:#1f7a4d;">戻せなかった所はありません</div>
-    <div id="restoreNoteBox" class="tips" style="display:none;">
-      <b>お知らせ</b>
-      <div id="restoreNoteList"></div>
-    </div>
-  </div>
-
-  <div class="tips">
-    <b>使い方のヒント</b><br>
-    • 戻せるのは、番号の付いた目印（《マスク1》）です。編集のときに目印を消したり書き換えたりしないよう、渡す相手に伝えてください<br>
-    • 黒塗りした画像は戻りません（必要なら原本から貼り直してください）<br>
-    • Excel の数式は、行・列を増減したシートでは文字として戻ります（戻せなかった所に出ます）
-  </div>
 </form>
 
 <script>
@@ -966,7 +862,6 @@ function onFileSelect(input) {
   const isImage = !!file && IMAGE_EXTS.some(ext => file.name.toLowerCase().endsWith(ext));
   currentIsImage = isImage;
   refreshRegionTags();
-  updateRestorableOption(file);
 
   // 自動検出候補パネル（全形式共通）
   const autoScanLoading = document.getElementById('autoScanLoading');
@@ -1159,111 +1054,7 @@ dropZone.addEventListener('drop', e => {
   }
 });
 
-// 「あとで元に戻せるようにする」は Word・Excel だけ。ほかの形式では押せなくして理由を出す
-const RESTORABLE_EXTS = ['.docx', '.xlsx', '.doc', '.xls'];
-const RESTORABLE_NOTE = document.getElementById('restorableNote').textContent;
-function updateRestorableOption(file) {
-  const toggle = document.getElementById('restorableToggle');
-  const note = document.getElementById('restorableNote');
-  const ok = !file || RESTORABLE_EXTS.some(ext => file.name.toLowerCase().endsWith(ext));
-  toggle.disabled = !ok;
-  if (!ok) toggle.checked = false;
-  note.textContent = ok ? RESTORABLE_NOTE
-    : 'この形式では使えません（元に戻せるのは Word・Excel だけです。PDF・画像は黒塗りなので戻せません）';
-}
-
-function setMode(mode) {
-  const restore = mode === 'restore';
-  document.getElementById('mainForm').style.display = restore ? 'none' : '';
-  document.getElementById('restoreForm').classList.toggle('visible', restore);
-  document.getElementById('modeMask').setAttribute('aria-pressed', String(!restore));
-  document.getElementById('modeRestore').setAttribute('aria-pressed', String(restore));
-}
-
-function revokeLink(link) {
-  if (link.href && link.href.startsWith('blob:')) URL.revokeObjectURL(link.href);
-  link.removeAttribute('href');
-}
-
-function resetRestoreResult() {
-  document.getElementById('restoreResult').classList.remove('visible');
-  revokeLink(document.getElementById('restoreLink'));
-  document.getElementById('restoreError').classList.remove('visible');
-  document.getElementById('restoreError').textContent = '';
-}
-
-let restoring = false;
-function updateRestoreButton() {
-  const all = ['restoreOriginal', 'restoreEdited', 'restoreTable'].every(id => document.getElementById(id).files.length);
-  document.getElementById('btnRestore').disabled = restoring || !all;
-}
-
-function onRestorePick(input) {
-  const label = document.getElementById(input.id + 'Name');
-  const file = input.files[0];
-  label.textContent = file ? file.name + '  (' + formatSize(file.size) + ')' : '選ばれていません';
-  label.classList.toggle('empty', !file);
-  resetRestoreResult();
-  updateRestoreButton();
-}
-
-function fillList(boxId, listId, items) {
-  document.getElementById(listId).innerHTML = items.map(x => `<div>${escapeHtml(x)}</div>`).join('');
-  document.getElementById(boxId).style.display = items.length ? 'block' : 'none';
-}
-
-function downloadName(response, fallback) {
-  const disposition = response.headers.get('Content-Disposition') || '';
-  const match = disposition.match(/filename\*=(?:UTF-8'')?([^;\r\n"']+)/i)
-              || disposition.match(/filename=['"]?([^;\r\n"']*)['"]?/i);
-  return match ? decodeURIComponent(match[1].trim()) : fallback;
-}
-
-document.getElementById('restoreForm').addEventListener('submit', async function(e) {
-  e.preventDefault();
-  if (restoring) return;
-  resetRestoreResult();
-  const spinner = document.getElementById('restoreSpinner');
-  const errorBox = document.getElementById('restoreError');
-  const fail = msg => { errorBox.textContent = msg; errorBox.classList.add('visible'); };
-  spinner.classList.add('visible');
-  restoring = true;
-  updateRestoreButton();
-  try {
-    const response = await fetch('/restore', { method: 'POST', body: new FormData(this) });
-    if (!response.ok) {
-      let msg;
-      try { msg = (await readJson(response)).error; } catch (err) { msg = err.message; }
-      fail(msg || ('不明なエラーが発生しました（HTTP ' + response.status + '）'));
-      return;
-    }
-    const filename = downloadName(response, 'restored_output');
-    const link = document.getElementById('restoreLink');
-    link.href = URL.createObjectURL(await response.blob());
-    link.download = filename;
-    link.textContent = filename + ' をダウンロード';
-    let report = { restored: 0, cells_restored: 0, problems: ['結果の一覧を読めませんでした。戻したファイルを開いて確かめてください'], notes: [] };
-    try { report = JSON.parse(decodeHeader(response.headers.get('X-Restore-Report') || '')); } catch (err) { /* 上の文を出す */ }
-    document.getElementById('restoreMsg').textContent =
-      `戻した ${report.restored} か所 ／ 戻せなかった ${report.problems.length} か所`;
-    document.getElementById('restoreSub').textContent = 'ファイル: ' + filename
-      + (report.cells_restored ? `（数式・数値に戻したセル ${report.cells_restored} 個）` : '');
-    fillList('restoreProblemBox', 'restoreProblemList', report.problems);
-    document.getElementById('restoreOkBox').style.display = report.problems.length ? 'none' : 'block';
-    fillList('restoreNoteBox', 'restoreNoteList', report.notes.map(n => '• ' + n));
-    document.getElementById('restoreResult').classList.add('visible');
-  } catch (err) {
-    fail('通信エラー: ' + err.message);
-  } finally {
-    spinner.classList.remove('visible');
-    restoring = false;
-    updateRestoreButton();
-  }
-});
-
 function resetResult() {
-  revokeLink(document.getElementById('tableLink'));
-  document.getElementById('tableBox').style.display = 'none';
   document.getElementById('resultBox').classList.remove('visible');
   // 前回のダウンロードを消す（失敗した再実行の後に、古い条件のファイルを持ち出さないように）
   const link = document.getElementById('downloadLink');
@@ -1353,22 +1144,6 @@ document.getElementById('mainForm').addEventListener('submit', async function(e)
 
     document.getElementById('resultSub').textContent = 'ファイル: ' + filename;
     document.getElementById('resultBox').classList.add('visible');
-
-    // 対応表（「あとで元に戻せるようにする」を選んだとき）。マスク済みファイルとは別のファイルで受け取る
-    const tableToken = response.headers.get('X-Mask-Table');
-    if (tableToken) {
-      const tableRes = await fetch('/restore_table/' + encodeURIComponent(tableToken));
-      if (tableRes.ok) {
-        const tableLink = document.getElementById('tableLink');
-        const tableName = decodeHeader(response.headers.get('X-Mask-Table-Name') || '') || '対応表（社外に出さない）.json';
-        tableLink.href = URL.createObjectURL(await tableRes.blob());
-        tableLink.download = tableName;
-        tableLink.textContent = tableName + ' をダウンロード';
-        document.getElementById('tableBox').style.display = 'flex';
-      } else {
-        showError('対応表を受け取れませんでした。このマスク済みファイルは元に戻せないので、もう一度マスクしてください');
-      }
-    }
 
     // 処理中の警告（塗れなかった画像・取り除いた添付ファイル等）
     const warnBox = document.getElementById('warnBox');

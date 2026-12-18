@@ -115,7 +115,6 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
 /mask_tool.py      ← マスク処理本体(PDF/DOCX/XLSX/PPTX/テキスト)・候補検出・マスク後検査
 /legacy_office.py  ← 旧形式(.doc/.xls/.ppt)を Microsoft Office で新形式に変換(Windowsのみ)
 /image_mask.py     ← 画像ファイル単体: 囲んだ範囲の黒塗り・埋め込み情報の除去
-/restore_tool.py   ← マスクしたWord・Excelを編集後に元へ戻す(番号付きの目印＋対応表＋原本)
 /mask_config.yaml  ← 既定の検出ルール
 /requirements.txt, requirements-dev.txt, pytest.ini
 /templates/index.html
