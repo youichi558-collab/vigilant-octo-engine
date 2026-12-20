@@ -126,7 +126,7 @@
 
 <header>
   <h1>マスクツール</h1>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v38 (2026-12-18)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v39 (2026-12-20)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -224,6 +224,7 @@
       </div>
       <div id="autoScanLoading" style="font-size:12px; color:#5b6570; padding:4px 0;">候補を検出中…</div>
       <div id="autoScanList" style="max-height:280px; overflow-y:auto;"></div>
+      <div id="aiCandNote" style="display:none; font-size:12px; color:#5b6570; padding-top:6px;"></div>
     </div>
 
     <!-- 候補検出パネル（PDFのみ表示） -->
@@ -407,6 +408,15 @@ function buildCandidateItem(value, label, fromSettings) {
   item.appendChild(val);
   item.appendChild(tag);
   return item;
+}
+
+// AI候補（試作）の状態を候補一覧の下に出す。未導入・失敗・途中までのときも黙らない
+function showAiNote(ai) {
+  const note = document.getElementById('aiCandNote');
+  if (!ai || !ai.message) { note.style.display = 'none'; note.textContent = ''; return; }
+  note.textContent = ai.message;
+  note.style.color = ai.state === 'error' ? '#a52a23' : ai.state === 'partial' ? '#6b4a00' : '#5b6570';
+  note.style.display = 'block';
 }
 
 function renderAutoScanList() {
@@ -917,6 +927,7 @@ function onFileSelect(input) {
   const autoScanLoading = document.getElementById('autoScanLoading');
   lastDetected = [];
   renderAutoScanList();
+  showAiNote(null);
   if (isImage) {
     autoScanLoading.style.display = 'none';
     document.getElementById('autoScanList').innerHTML =
@@ -936,6 +947,7 @@ function onFileSelect(input) {
         if (data.error) showError(data.error);
         lastDetected = data.candidates || [];
         renderAutoScanList();
+        showAiNote(data.ai);
       } catch (e) {
         if (gen !== fileGen) return;
         autoScanLoading.style.display = 'none';

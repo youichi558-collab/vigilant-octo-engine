@@ -4258,12 +4258,21 @@ def code_patterns(value: str) -> list[tuple[str, str]]:
         out.append((tail, rf"(?<![0-9０-９]){tolerant_pattern(tail)}(?![0-9０-９])"))
     return out
 
+# 候補検出の途中で読んだ文字を集める入れ物（既定は None＝集めない）。形式ごとの読み方（本文・セル・図形・
+# ヘッダー等）をもう一度書かずに、同じ文字を AI候補にも渡すために使う
+import contextvars
+SCAN_TEXT_TAP: contextvars.ContextVar = contextvars.ContextVar("scan_text_tap", default=None)
+
+
 def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) -> list[dict]:
     """任意のテキストからマスク候補を検出して返す（PDF/DOCX/テキスト共通）
 
     パターンに捕捉グループ(...)がある場合はグループ1の値のみを候補にする
     （「客先名：〇〇」のようなラベル一致で、ラベル部分を候補に含めないため）。
     """
+    tap = SCAN_TEXT_TAP.get()
+    if tap is not None:
+        tap.append(text)  # 候補検出が読んだ文字を、AI候補（ner_candidates.py）にも渡すための控え
     patterns = list(SCAN_PATTERNS)
     for ep in (extra_patterns or []):
         patterns.append((ep.get("label", "その他"), ep["pattern"]))

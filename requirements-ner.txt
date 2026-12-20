@@ -1,0 +1,8 @@
+# AI候補（試作）用の追加部品。入れなくてもマスクツールは今までどおり動く（AI候補が出ないだけ）
+# 入れ方: Windows は「AI候補を入れる.bat」。手で入れるなら
+#   pip install -r requirements-ner.txt && python ner_candidates.py --download
+torch>=2.6          # モデルを動かす本体（CPU版で足りる）。2.6 未満は pytorch_model.bin を安全に読めない
+transformers>=5.0   # ja-pii-masker-30m の読み込みに 5 以上が要る
+fugashi>=1.3        # bert-ner-japanese の単語分割
+unidic-lite>=1.0    # 同上（辞書）
+huggingface_hub>=1.0

@@ -27,8 +27,9 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
+from mask_tool import SCAN_TEXT_TAP, _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
 from preview_diff import list_changes
+import ner_candidates
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
 
 app = Flask(__name__)
@@ -346,12 +347,16 @@ def scan_candidates():
     if not file or not file.filename:
         return jsonify({"candidates": []})
     raw = file.read()
+    texts: list[str] = []  # 候補検出が読んだ文字（AI候補にも同じものを渡す）
+    tap = SCAN_TEXT_TAP.set(texts)
     try:
         candidates = scan_file_candidates(file.filename, raw)
     except UnsupportedFormatError as e:
         return jsonify({"candidates": [], "error": str(e)})
     except Exception:  # noqa: BLE001
         return jsonify({"candidates": [], "error": UNREADABLE})
+    finally:
+        SCAN_TEXT_TAP.reset(tap)
     # 中身が ZIP でない Office ファイルは候補が空で返り、「候補なし」に見えてしまう
     if Path(file.filename).suffix.lower() in (".xlsx", ".pptx", ".docx") and not zipfile.is_zipfile(io.BytesIO(raw)):
         return jsonify({"candidates": [], "error": UNREADABLE})
@@ -361,7 +366,10 @@ def scan_candidates():
         if c["value"] not in seen:
             candidates.append({**c, "label": f"{c['label']}（ファイル名）"})
             seen.add(c["value"])
-    return jsonify({"candidates": candidates})
+    # AI候補（試作）: 氏名・会社名らしい語をモデルで探して足す。未導入・失敗のときは足さず、その旨を返す
+    ai = ner_candidates.find(texts + [Path(file.filename).stem.replace("_", " ")], known=seen)
+    candidates += ai["candidates"]
+    return jsonify({"candidates": candidates, "ai": {"state": ai["state"], "message": ai["message"]}})
 
 
 @app.route("/extract_images", methods=["POST"])

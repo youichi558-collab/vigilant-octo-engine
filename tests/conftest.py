@@ -32,3 +32,17 @@ def rules():
     """画面で値を入力したときと同じ作り方のルール（長い値から適用）"""
     from app import build_literal_rules
     return build_literal_rules([(s, "《マスク》") for s in SECRETS])
+
+
+@pytest.fixture(autouse=True)
+def _no_ai_candidates(request, monkeypatch):
+    """AI候補（ner_candidates.py）は、モデルが入っている環境でも既定では切る。
+
+    入っているかどうかで候補の一覧が変わると、ほかのテストの結果が環境で変わってしまうため。
+    AI候補そのものを確かめるテストは @pytest.mark.ai_candidates を付けて、この切り替えを外す。
+    """
+    if request.node.get_closest_marker("ai_candidates"):
+        return
+    import ner_candidates
+    monkeypatch.setattr(ner_candidates, "status", lambda: {
+        "state": "off", "message": "AI候補は未導入です（ルールで見つけた候補だけを出しています）"})

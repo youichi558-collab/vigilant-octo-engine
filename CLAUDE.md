@@ -116,6 +116,7 @@ Google Driveにアクセスするツールを呼び出す前に、必ず以下�
 /legacy_office.py  ← 旧形式(.doc/.xls/.ppt)を Microsoft Office で新形式に変換(Windowsのみ)
 /image_mask.py     ← 画像ファイル単体: 囲んだ範囲の黒塗り・埋め込み情報の除去
 /preview_diff.py   ← マスク前後を比べて、変わった文字の一覧を作る(画面のプレビュー用)
+/ner_candidates.py ← AI候補(試作・任意): 公開モデルで氏名・会社名らしい語を候補に足す。部品は requirements-ner.txt、導入は「AI候補を入れる.bat」
 /mask_config.yaml  ← 既定の検出ルール
 /requirements.txt, requirements-dev.txt, pytest.ini
 /templates/index.html
