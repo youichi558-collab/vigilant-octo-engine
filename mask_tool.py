@@ -4119,7 +4119,7 @@ def company_reading_patterns(value: str) -> list[tuple[str, str]]:
 
 # 役職・敬称の前や名簿の欄に出てくるが、人の名前ではない語
 _NOT_PERSON_WORDS = set("""担当 担当者 先方 当方 当社 弊社 貴社 御社 皆様 各位 関係者 業者 職人 社員 作業員 運転手 監督
-お客 客先 顧客 発注者 施主 元請 下請 協力会社 代理 部門 部署 現場 工場 本社 支社 支店 営業 技術 製造 品質 総務
+お客 お客様 客先 顧客 取引先 得意先 納入先 納品先 発注元 発注者 施主 元請 下請 協力会社 代理 部門 部署 現場 工場 本社 支社 支店 営業 技術 製造 品質 総務
 経理 人事 購買 資材 設計 開発 生産 保全 工務 管理 事業 本部 事務 責任者 管理者 代表 社長 部長 課長 係長 主任 所長
 安全 環境 保安 情報 経営 企画 業務 施設 電気 機械 計装 動力 保守 検査 試験 物流 調達 法務 広報 財務 会計 研究 教育
 衛生 防災 品証 品管 生技 製技 施工 工事 電装 制御 運転 操業 整備 庶務 秘書 監査 営繕 技師 医師 弁護 税理 社労
@@ -4148,8 +4148,8 @@ def _generic_candidate(label: str, val: str) -> bool:
     if label == "個人名(役職・敬称)":
         # 「仕様書」「同様」の『様』を敬称と取り違えない
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL or val[-1] in _SAMA_EXCLUDE_TAIL
-    if label == "会社名/個人名(様)":
-        return val in _NOT_PERSON_WORDS
+    if label in ("会社名/個人名(様)", "会社名/個人名(御中)"):
+        return val in _NOT_PERSON_WORDS  # 「客先 御中」の『客先』は見出しの語で、名前ではない
     if label == "個人名(名乗り)":
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL
     if label == "個人名(推定)":
@@ -4206,6 +4206,76 @@ _PERSON_HEADER = re.compile(r"(?:担当者?|氏名|名前|作成者?|承認者?|
 _COMPANY_HEADER = re.compile(r"(?:客先|顧客|取引先|得意先|発注元|発注者|納入先|納品先|ユーザー|お客様|施主|元請)(?:名|会社名?)?[ 　]*$")
 
 
+# 「客先」「納入先」等の見出しの隣（同じ行の右・次の行・コロンの後ろ）に書いた会社名。
+# 会社の種類（株式会社）も業種の語尾（〜ケミカル）も付かない名前（トーワ・瑞穂野）は、ほかの決まりでは拾えない
+_CUSTOMER_LABEL = r"(?:客先|顧客|お客様|得意先|取引先|納入先|納品先|発注元|発注者|施主|元請)(?:名|会社名?|様名?)?"
+_CUSTOMER_AFTER_COLON = re.compile(
+    rf"{_CUSTOMER_LABEL}[ 　]*[：:】\]］〕][ 　\t]*((?:(?![ 　]{{2,}})[^\n\r\t、。：:]){{2,40}})")
+_CUSTOMER_AFTER_SPACE = re.compile(
+    rf"(?m)(?:^|[ 　]{{2,}}|\t|[|｜])[ 　]*{_CUSTOMER_LABEL}(?:[ 　\t]+|[ 　]*\n[ 　]*)([^\s　、。：:,，|｜]{{2,30}})(?=[ 　\t]|$)")
+# 見出しの後ろに続いても会社の名前ではない語（別の見出し・文の続き）
+_NOT_COMPANY_HEAD = re.compile(
+    r"(?:支給|仕様|承認|立会|検収|都合|指定|手配|情報|図面|資料|対応|訪問|打合|提出|納入|納品|確認|要求|要望|希望|コード|番号"
+    r"|住所|所在|担当|連絡|一覧|リスト|工場|現場|未定|同上|同左|別紙|各社|複数|不明|案件|件名|工事|納期|数量|品名|型式|形式"
+    r"|金額|単価|備考|日付|向け|都道府県|名称|区分|種別|分類|業種|略称|部署|役職|氏名|電話|郵便|ＴＥＬ|ＦＡＸ|TEL|FAX|No|NO|ｎｏ"
+    r"|にて|より|から|まで|への|での|との|および|及び|または|又は|の[一-龥ぁ-ん])")
+_NOT_COMPANY_BODY = re.compile(r"により|について|として|ください|します|しました|する|した|です|ます|であ|の件|のため|こと"
+                               # 語と語をつなぐ助詞（「標準仕様に準拠」「既設設備との取り合い」）。「あけぼの食品」の『の』は見ない
+                               r"|[一-龥ァ-ヶーA-Za-z0-9](?:に|で|と|を|が|は|へ|も|との|での|への|から|より|まで)[一-龥ァ-ヶーA-Za-z]"
+                               r"|^側")
+# 一般の語だけでできた文字（「工程会議」「所掌範囲」「コメント反映」）は会社の名前ではない。
+# 名前の語が1つでも入っていれば残す（「東和設備」）
+_GENERIC_NOUNS = """会議 範囲 条件 事項 設備 機器 装置 仕様 標準 承認 検査 検収 反映 満足度 満足 工程 日程 予定 対応 手配 要求 要望
+指示 支給 支給品 所掌 担当 窓口 様式 規格 基準 情報 都合 事情 回答 質問 質疑 コメント クレーム ニーズ サイド マター 責任 負担
+判断 意向 了承 了解 合意 協議 調整 説明 報告 連絡 提出 返却 貸与 在庫 資産 所有 保管 作業 工事 施工 試験 試運転 運転 操作 保守
+点検 教育 訓練 監査 査察 来場 来社 訪問 出張 立会 立会い 立合 立合い 見学 名簿 一覧 リスト 図面 図書 資料 書類 データ システム
+ネットワーク サーバ サーバー ライン ユーティリティ 電源 配線 配管 建屋 敷地 構内 場内 現地 現場 最終 最新 既設 新設 全体 一部
+詳細 概要 方針 計画 実績 結果 状況 内容 項目 課題 問題 懸案 変更 追加 削除 修正 更新 改造 改修 増設 移設 撤去 導入 納入 納品
+出荷 発注 受注 注文 見積 契約 請求 支払 検討 確定 決定 指定 希望 依頼 要請 打合せ 打合 会社 企業 各社 複数 向け 関係 関連
+部品 製品 商品 品質 安全 環境 管理 運用 業務 生産 製造 技術 営業 購買 資材 設計 開発 保全 事務 本社 工場 支社 支店 事業所
+PLC HMI PC CAD OK NG LAN CPU IO DCS SCADA""".split()
+_GENERIC_ONLY = re.compile(
+    "(?:(?:" + "|".join(sorted(map(re.escape, set(_GENERIC_NOUNS) | {w for w in _NOT_PERSON_WORDS if len(w) > 1}),
+                               key=len, reverse=True)) + r")[の・／/ 　]?){1,5}")
+_NOT_COMPANY_TAIL = re.compile(r"(?:書|図|表|日|番号|名|欄|先|等|他|済|中|用|時|後|前|[0-9０-９]+)$")
+
+
+def _customer_name_ok(v: str) -> str:
+    """見出し（客先 等）の隣の文字が会社の名前らしければ、敬称を除いた名前を返す。そうでなければ空"""
+    v = (v or "").strip(" 　\t「」『』\"'")
+    if _GENERIC_ONLY.fullmatch(v):  # 敬称を外す前に見る（「システム仕様」の『様』を敬称と取り違えない）
+        return ""
+    v = re.sub(r"[ 　]*(?:御中|様|殿|さん)$", "", v).strip(" 　")
+    if not (2 <= len(v) <= 40) or "《" in v or "》" in v:
+        return ""
+    if len(re.findall(r"[一-龥々ぁ-んァ-ヶーA-Za-zＡ-Ｚａ-ｚ]", v)) < 2 or re.match(r"[0-9０-９]", v):
+        return ""
+    v = re.sub(rf"(?:{_TITLE_ALT})$", "", v)  # 「客先 霧島課長」は名前だけにする
+    if len(v) < 2 or _GENERIC_ONLY.fullmatch(v):
+        return ""
+    if v in _NOT_PERSON_WORDS or _NOT_COMPANY_HEAD.match(v) or _NOT_COMPANY_BODY.search(v) \
+            or _NOT_COMPANY_TAIL.search(v) or _PERSON_HEADER.search(v) or _COMPANY_HEADER.search(v):
+        return ""
+    return v
+
+
+def _customer_label_candidates(text: str) -> list[str]:
+    """文字の並びから「客先：トーワ」「客先　瑞穂野」「客先(改行)瑞穂野」の名前を取り出す"""
+    out = []
+    for m in _CUSTOMER_AFTER_COLON.finditer(text):
+        v = m.group(1)
+        if text[m.end(1):m.end(1) + 1] in ("：", ":"):  # 「客先：トーワ 担当：霧島」の『担当』は次の見出し
+            v = re.sub(r"[ 　]+[^ 　]*$", "", v) if re.search(r"[ 　]", v) else ""
+        v = _customer_name_ok(v)
+        if v and v not in out:
+            out.append(v)
+    for m in _CUSTOMER_AFTER_SPACE.finditer(text):
+        v = _customer_name_ok(m.group(1))
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
 def table_column_candidates(rows: list[list[str]]) -> list[dict]:
     """表（Excelのシート・Wordの表）の見出しが「担当」「客先」の列に入った値を候補にする。
     台帳では名前に敬称も「担当:」も付かず、辞書に無い姓（霧島）や略した社名（東邦エンジ）は他では拾えない"""
@@ -4234,6 +4304,18 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
                         and v not in _MAKER_NAMES and v not in seen:
                     seen.add(v)
                     out.append({"value": v, "label": "会社名(客先の列)"})
+    # 見出しが左、値が右の並び（「客先 | トーワ」。表題欄・申込書）。結合セルで空いた所は飛ばす。
+    # 右隣も見出しの語（「客先 | 品名 | 数量」の見出しの行）なら名前ではない
+    for row in rows:
+        for col, h in enumerate(row):
+            h = h.strip() if isinstance(h, str) else ""
+            if not h or len(h) > 12 or not _COMPANY_HEADER.search(h):
+                continue
+            right = next((c for c in row[col + 1:] if isinstance(c, str) and c.strip()), None)
+            v = _customer_name_ok(right) if right and "\n" not in right.strip() else ""
+            if v and v not in _MAKER_NAMES and v not in seen:
+                seen.add(v)
+                out.append({"value": v, "label": "会社名(客先の欄)"})
     return out
 
 
@@ -4294,6 +4376,12 @@ def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) ->
                     results.append({"value": val, "label": label})
         except re.error:
             pass
+
+    # 「客先」「納入先」等の見出しの隣に書いた会社名（「客先：トーワ」「客先　瑞穂野」）
+    for val in _customer_label_candidates(text):
+        if val not in seen:
+            seen.add(val)
+            results.append({"value": val, "label": "会社名(客先の欄)"})
 
     # 出席者・参加者・cc 等の欄に並べた名前（「出席者: 霧島課長、綾瀬主任、真壁」「当社 高橋、伊藤、森」）
     for val in _listed_names(text):
