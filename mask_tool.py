@@ -4203,12 +4203,19 @@ def _listed_names(text: str) -> list[str]:
 # 表の見出しから、その列に入るのが人の名前・会社名だと分かるもの（台帳の「客先担当」「当社担当」「客先」）
 _PERSON_HEADER = re.compile(r"(?:担当者?|氏名|名前|作成者?|承認者?|確認者?|照査者?|検図者?|責任者|設計者?|依頼者|発注者"
                             r"|記入者|点検者|作業者|立会者?|窓口|連絡先|営業)(?:名)?[ 　]*$")
-_COMPANY_HEADER = re.compile(r"(?:客先|顧客|取引先|得意先|発注元|発注者|納入先|納品先|ユーザー|お客様|施主|元請)(?:名|会社名?)?[ 　]*$")
+_COMPANY_HEADER = re.compile(r"(?:客先|顧客|取引先|得意先|発注元|発注者|注文主|依頼主|依頼元|納入先|納品先|ユーザー|お客様|施主|元請)"
+                             r"(?:名称?|会社名?|様名?)?[ 　]*$")
 
 
 # 「客先」「納入先」等の見出しの隣（同じ行の右・次の行・コロンの後ろ）に書いた会社名。
 # 会社の種類（株式会社）も業種の語尾（〜ケミカル）も付かない名前（トーワ・瑞穂野）は、ほかの決まりでは拾えない
-_CUSTOMER_LABEL = r"(?:客先|顧客|お客様|得意先|取引先|納入先|納品先|発注元|発注者|施主|元請)(?:名|会社名?|様名?)?"
+# 見出しは字間を空けて書くことが多い（「客　先」「納 入 先」）。「御客先」「客先名称」も同じ見出し
+_SP = "[ 　]{0,3}"
+_CUSTOMER_WORDS = "客先 顧客 お客様 得意先 取引先 納入先 納品先 発注元 発注者 注文主 依頼主 依頼元 施主 元請".split()
+_CUSTOMER_LABEL = ("(?:[御ごお]" + _SP + ")?(?:" + "|".join(_SP.join(w) for w in _CUSTOMER_WORDS) + ")"
+                   + "(?:" + _SP + "(?:名" + _SP + "称|名|会" + _SP + "社" + _SP + "名|会" + _SP + "社|様" + _SP + "名|様))?")
+# 字間の空白を除いた文字が、見出しだけでできているか（PDF の文字のまとまり・表のセル）
+_CUSTOMER_LABEL_ONLY = re.compile("(?:[御ごお])?(?:" + "|".join(_CUSTOMER_WORDS) + ")(?:名称?|会社名?|様名?)?[：:]?")
 _CUSTOMER_AFTER_COLON = re.compile(
     rf"{_CUSTOMER_LABEL}[ 　]*[：:】\]］〕][ 　\t]*((?:(?![ 　]{{2,}})[^\n\r\t、。：:]){{2,40}})")
 _CUSTOMER_AFTER_SPACE = re.compile(
@@ -4237,12 +4244,17 @@ PLC HMI PC CAD OK NG LAN CPU IO DCS SCADA""".split()
 _GENERIC_ONLY = re.compile(
     "(?:(?:" + "|".join(sorted(map(re.escape, set(_GENERIC_NOUNS) | {w for w in _NOT_PERSON_WORDS if len(w) > 1}),
                                key=len, reverse=True)) + r")[の・／/ 　]?){1,5}")
-_NOT_COMPANY_TAIL = re.compile(r"(?:書|図|表|日|番号|名|欄|先|等|他|済|中|用|時|後|前|[0-9０-９]+)$")
+# 「田中」「松前」のような名前を落とさないよう、語尾で見るのは見出し・書類の語だけ
+_NOT_COMPANY_TAIL = re.compile(r"(?:書|図|表|番号|名|欄|[0-9０-９]+)$")
 
 
 def _customer_name_ok(v: str) -> str:
     """見出し（客先 等）の隣の文字が会社の名前らしければ、敬称を除いた名前を返す。そうでなければ空"""
     v = (v or "").strip(" 　\t「」『』\"'")
+    d = re.sub(r"[ 　]", "", v)  # 字間を空けた見出し（「件　名」）も見出しとして見る
+    if _CUSTOMER_LABEL_ONLY.fullmatch(d) or d in _NOT_PERSON_WORDS or _NOT_COMPANY_HEAD.match(d) \
+            or _PERSON_HEADER.search(d) or _COMPANY_HEADER.search(d) or _NOT_COMPANY_TAIL.search(d):
+        return ""
     if _GENERIC_ONLY.fullmatch(v):  # 敬称を外す前に見る（「システム仕様」の『様』を敬称と取り違えない）
         return ""
     v = re.sub(r"[ 　]*(?:御中|様|殿|さん)$", "", v).strip(" 　")
@@ -4276,6 +4288,72 @@ def _customer_label_candidates(text: str) -> list[str]:
     return out
 
 
+def _is_customer_header(h) -> bool:
+    """セル・文字のまとまりが、客先の見出しだけか。「客先：」「【客先】」「■客先」「１．客　先」「客先（社名）」も見出し"""
+    if not isinstance(h, str) or not h.strip() or len(h) > 20:
+        return False
+    d = re.sub(r"\s+", "", h)
+    d = re.sub(r"^(?:[0-9０-９①-⑳]{1,2}[.．、)）]?)?[■●◆□○◎◇・※*＊\-－（(【\[［〔<＜「]*", "", d)
+    d = re.sub(r"[（(][^（()）]{1,8}[）)]$", "", d)       # 「客先（社名）」「客先(納入先)」
+    d = re.sub(r"[】\]］〕)）>＞」：:]+$", "", d)
+    return bool(_CUSTOMER_LABEL_ONLY.fullmatch(d)) or bool(_COMPANY_HEADER.fullmatch(d))
+
+
+def _pdf_customer_neighbours(page) -> list[str]:
+    """PDF のページで、見出し（客先 等）だけの文字のまとまりの右隣・すぐ下にある文字を取り出す。
+    PDF は文字が位置ごとにばらばらに入っていて、ファイルの中の並びでは見出しの次に名前が来るとは限らない
+    （見出しの列を先に、値の列を後に書いた表題欄・注文書）。隣かどうかは位置で見る"""
+    items = []
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            text = "".join(sp.get("text", "") for sp in line.get("spans", []))
+            if text.strip():
+                x0, y0, x1, y1 = line["bbox"]
+                items.append({"t": text.strip(), "x0": x0, "y0": y0, "x1": x1, "y1": y1})
+    rows: list[list[dict]] = []   # 上下の位置が重なるものを同じ行にまとめ、左から並べる
+    for it in sorted(items, key=lambda i: (i["y0"] + i["y1"]) / 2):
+        for row in rows:
+            r = row[0]
+            if min(it["y1"], r["y1"]) - max(it["y0"], r["y0"]) > 0.5 * min(it["y1"] - it["y0"], r["y1"] - r["y0"]):
+                row.append(it)
+                break
+        else:
+            rows.append([it])
+    out = []
+    for row in rows:
+        row.sort(key=lambda i: i["x0"])
+        i = 0
+        while i < len(row):
+            # 1字ずつ離して置いた見出し（「客」「先」）は、つないで見る
+            hit = next((j for j in range(min(len(row), i + 5) - 1, i - 1, -1)
+                        if _CUSTOMER_LABEL_ONLY.fullmatch(re.sub(r"[ 　]", "", "".join(c["t"] for c in row[i:j + 1])))), None)
+            if hit is None:
+                i += 1
+                continue
+            lab = {"x0": row[i]["x0"], "x1": row[hit]["x1"], "y0": min(c["y0"] for c in row[i:hit + 1]),
+                   "y1": max(c["y1"] for c in row[i:hit + 1])}
+            h = max(lab["y1"] - lab["y0"], 1.0)
+            name = ""
+            if hit + 1 < len(row):     # 右隣。すぐ続く文字（「瑞穂野ケミカル」「株式会社」）はつなぐ
+                parts = [row[hit + 1]]
+                for c in row[hit + 2:]:
+                    if c["x0"] - parts[-1]["x1"] > 1.5 * h:
+                        break
+                    parts.append(c)
+                name = _customer_name_ok(" ".join(c["t"] for c in parts)) or _customer_name_ok(parts[0]["t"])
+            if not name:               # 右が無い・見出しの語（見出しの行）なら、すぐ下
+                below = [c for c in items if c["y0"] >= lab["y1"] - 0.3 * h and c["y0"] - lab["y1"] < 2.5 * h
+                         and c["x0"] < lab["x1"] and c["x1"] > lab["x0"] - h]
+                if below:
+                    name = _customer_name_ok(min(below, key=lambda c: c["y0"])["t"])
+            if name and name not in out:
+                out.append(name)
+            i = hit + 1
+    return out
+
+
 def table_column_candidates(rows: list[list[str]]) -> list[dict]:
     """表（Excelのシート・Wordの表）の見出しが「担当」「客先」の列に入った値を候補にする。
     台帳では名前に敬称も「担当:」も付かず、辞書に無い姓（霧島）や略した社名（東邦エンジ）は他では拾えない"""
@@ -4285,7 +4363,9 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
             h = (h or "").strip() if isinstance(h, str) else ""
             if not h or len(h) > 12:
                 continue
-            kind = "person" if _PERSON_HEADER.search(h) else "company" if _COMPANY_HEADER.search(h) else None
+            hd = re.sub(r"[ 　]", "", h)  # 「客　先」
+            kind = "person" if _PERSON_HEADER.search(h) else "company" \
+                if _COMPANY_HEADER.search(hd) or _is_customer_header(h) else None
             if not kind:
                 continue
             for row in rows[hi + 1:]:
@@ -4301,18 +4381,24 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
                             seen.add(tok)
                             out.append({"value": tok, "label": "個人名(担当の列)"})
                 elif 2 <= len(v) <= 40 and not re.fullmatch(r"[\d\W_]+", v) and v not in _NOT_PERSON_WORDS \
+                        and re.sub(r"[ 　]", "", v) not in _NOT_PERSON_WORDS and not _GENERIC_ONLY.fullmatch(v) \
+                        and not _is_customer_header(v) \
                         and v not in _MAKER_NAMES and v not in seen:
                     seen.add(v)
                     out.append({"value": v, "label": "会社名(客先の列)"})
     # 見出しが左、値が右の並び（「客先 | トーワ」。表題欄・申込書）。結合セルで空いた所は飛ばす。
-    # 右隣も見出しの語（「客先 | 品名 | 数量」の見出しの行）なら名前ではない
-    for row in rows:
+    # 右隣が無い・見出しの語（「客先 | 品名 | 数量」の見出しの行）なら、すぐ下のセル（3行まで）を見る。
+    # 見出しは表のどこにあってもよい（上の列の決まりは先頭30行の見出しだけ）
+    for ri, row in enumerate(rows):
         for col, h in enumerate(row):
-            h = h.strip() if isinstance(h, str) else ""
-            if not h or len(h) > 12 or not _COMPANY_HEADER.search(h):
+            if not _is_customer_header(h):
                 continue
             right = next((c for c in row[col + 1:] if isinstance(c, str) and c.strip()), None)
             v = _customer_name_ok(right) if right and "\n" not in right.strip() else ""
+            if not v:
+                below = next((r[col] for r in rows[ri + 1:ri + 4]
+                              if col < len(r) and isinstance(r[col], str) and r[col].strip()), None)
+                v = _customer_name_ok(below) if below and "\n" not in below.strip() else ""
             if v and v not in _MAKER_NAMES and v not in seen:
                 seen.add(v)
                 out.append({"value": v, "label": "会社名(客先の欄)"})
@@ -4432,6 +4518,12 @@ def scan_pdf_candidates(pdf_bytes: bytes, extra_patterns: list[dict] | None = No
     # 罫線のある表は、見出しが「担当」「客先」の列の値も候補にする（表を探すのは1ページ0.1秒ほどかかるので、
     # 見出しになる語があるページだけ、先頭100ページまで）
     table_found = []
+    # 見出し（客先 等）の右隣・すぐ下にある文字（位置で見る）
+    for page in list(doc)[:300]:
+        try:
+            table_found += [{"value": v, "label": "会社名(客先の欄)"} for v in _pdf_customer_neighbours(page)]
+        except Exception:
+            pass
     header_hint = re.compile(r"担当|氏名|作成者|承認者|責任者|設計者|客先|顧客|取引先|得意先|発注|納入先|納品先|施主|窓口")
     for page, ptext in list(zip(doc, texts))[:100]:
         if not header_hint.search(ptext):  # 見出しになる語が無いページは表を探さない
