@@ -124,7 +124,7 @@ def test_screen_reports_removed_paths(tmp_path, secrets, secret_map):
     rewrite_zip(src, _add_rel("word/_rels/document.xml.rels",
                               _external_rel("rIdLocal1", f"{PATH}\\見積.xlsx")))
     c = app.test_client()
-    r = c.post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"), "val_0": secrets[0]},
+    r = c.post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"), "literal_values": secrets[0]},
                content_type="multipart/form-data")
     assert r.status_code == 200
     assert ooxml_leaks(r.data, LEAKS) == {}

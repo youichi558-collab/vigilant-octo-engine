@@ -33,7 +33,7 @@ def post(client, route, path, form):
 
 
 def _vals(secrets):
-    return {f"val_{i}": s for i, s in enumerate(secrets)}
+    return {"literal_values": "\n".join(secrets)}
 
 
 @pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_xlsx, "in.xlsx"), (make_pptx, "in.pptx")])

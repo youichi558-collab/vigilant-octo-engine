@@ -34,7 +34,7 @@ def build(path, gap, middle):
 
 
 # 値の渡し方ごとに黒塗りの範囲の作り方が違う: 入力欄＝文字の検索、PDF の候補（行）＝分かれた文字をつなぐ方（余白1つき）
-HOW = {"field": lambda: {"val_0": SECRET},
+HOW = {"field": lambda: {"literal_values": SECRET},
        "page_candidate": lambda: {"candidate_texts": json.dumps([SECRET])},
        "scan_candidate": lambda: {"auto_scan_candidates": json.dumps([{"value": SECRET, "label": "会社名"}])}}
 

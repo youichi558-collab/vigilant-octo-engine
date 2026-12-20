@@ -207,8 +207,8 @@ def test_settings_save_and_load(page, browser, server, tmp_path):
     saved = tmp_path / "saved.json"
     dl.value.save_as(saved)
     data = json.loads(saved.read_text(encoding="utf-8"))
-    expected = json.loads((SAMPLES / "サンプル値.json").read_text(encoding="utf-8"))["values"]
-    assert data["values"] == expected
+    expected = json.loads((SAMPLES / "サンプル値.json").read_text(encoding="utf-8"))["literal"]
+    assert data["version"] == 3 and data["literal"] == expected
     assert dropped not in [c["value"] for c in data["candidates"]]
 
     ctx = browser.new_context()
@@ -217,8 +217,7 @@ def test_settings_save_and_load(page, browser, server, tmp_path):
     p2.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
                                          "buffer": saved.read_bytes()})
     p2.wait_for_function("() => document.getElementById('configMsg').textContent.includes('読み込みました')")
-    values = p2.eval_on_selector_all("input[name^='val_']", "a => Object.fromEntries(a.filter(x => x.value).map(x => [x.dataset.key, x.value]))")
-    assert values == expected
+    assert p2.input_value("#literalValues").split("\n") == expected
     ctx.close()
 
 
@@ -292,9 +291,10 @@ def test_enter_in_value_field_does_not_run_mask(page):
     page.set_input_files("#fileInput", _payload(FILES / "01_納入仕様書.docx"))
     _wait_loaded(page)
     sent = _requests_to(page, "/process")
-    field = page.locator("input[name^='val_']").first
+    field = page.locator("#literalValues")
     field.fill("瑞穂野ケミカル株式会社")
-    field.press("Enter")
+    field.press("Enter")   # 「消したい文字」の欄では改行になる
+    assert field.input_value() == "瑞穂野ケミカル株式会社\n"
     cand = page.locator("#autoScanList .candidate-val-input").first
     cand.press("Enter")
     page.wait_for_timeout(800)

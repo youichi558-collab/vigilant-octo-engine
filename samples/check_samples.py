@@ -4,7 +4,7 @@
 （tests/leak_check.py）で調べる。
 
 画面で利用者がする操作を次のように真似る:
-  - 入力欄: samples/サンプル値.json の値（設定の読込と同じ）
+  - 「消したい文字」: samples/サンプル値.json の literal（設定の読込と同じ）
   - 自動パターン: すべてON
   - 検出候補: サンプル値.json の candidates をチェック
   - 画像: 一覧に出た画像をすべて選ぶ（ロゴ・スクリーンショットの中の文字は自動では見つからないため）
@@ -86,10 +86,7 @@ def main():
     use_libreoffice_for_legacy()
     settings = json.loads((HERE / "サンプル値.json").read_text(encoding="utf-8"))
     config = parse_config(CONFIG_PATH)
-    form_base = {}
-    for i, rule in enumerate(config["value_rules"]):
-        if rule["key"] in settings["values"]:
-            form_base[f"val_{i}"] = settings["values"][rule["key"]]
+    form_base = {"literal_values": "\n".join(settings["literal"])}
     for i, _ in enumerate(config["pattern_rules"]):
         form_base[f"pat_{i}"] = "on"
     form_base["auto_scan_candidates"] = json.dumps(settings["candidates"], ensure_ascii=False)

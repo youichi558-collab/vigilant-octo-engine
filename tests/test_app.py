@@ -35,7 +35,7 @@ def audit_of(resp):
 @pytest.mark.parametrize("maker,name", [(make_docx, "in.docx"), (make_xlsx, "in.xlsx"), (make_pptx, "in.pptx"), (make_pdf, "in.pdf")])
 def test_values_entered_in_form(client, tmp_path, secrets, secret_map, maker, name):
     src = maker(tmp_path / name, secret_map)
-    resp = post(client, src, {f"val_{i}": s for i, s in enumerate(secrets)})
+    resp = post(client, src, {"literal_values": "\n".join(secrets)})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     out = tmp_path / ("out_" + name)
     out.write_bytes(resp.data)
@@ -73,7 +73,7 @@ def test_xlsx_image_part_outside_media_ignored(client, tmp_path, secrets, secret
     """画像指定は xl/media/ 配下だけ受け付ける（任意パートの書き換え防止）"""
     import zipfile
     src = make_xlsx(tmp_path / "in.xlsx", secret_map)
-    resp = post(client, src, {"val_0": secrets[0], "img_part": "xl/workbook.xml"})
+    resp = post(client, src, {"literal_values": secrets[0], "img_part": "xl/workbook.xml"})
     assert resp.status_code == 200
     out = tmp_path / "out.xlsx"
     out.write_bytes(resp.data)
@@ -88,7 +88,7 @@ def test_pdf_selected_image(client, tmp_path, secrets, secret_map):
     with fitz.open(str(src)) as doc:
         xref = doc[0].get_images()[0][0]
         before = doc[0].get_pixmap(clip=fitz.Rect(300, 60, 380, 100)).samples
-    resp = post(client, src, {"val_0": secrets[0], "img_xref": str(xref)})
+    resp = post(client, src, {"literal_values": secrets[0], "img_xref": str(xref)})
     assert resp.status_code == 200
     out = tmp_path / "out.pdf"
     out.write_bytes(resp.data)
@@ -103,7 +103,7 @@ def test_unsupported_format_rejected(client, tmp_path, secrets, name):
     """非対応形式は原本を「マスク済み」として返さない（中身が丸ごと残るため）"""
     src = tmp_path / name
     src.write_bytes(f"{secrets[0]}".encode("utf-8"))
-    resp = post(client, src, {"val_0": secrets[0]})
+    resp = post(client, src, {"literal_values": secrets[0]})
     assert resp.status_code == 400
     assert secrets[0].encode() not in resp.data
     assert "対応していない" in resp.get_json()["error"]
@@ -121,7 +121,7 @@ def test_warnings_returned(client, tmp_path, secrets, secret_map):
     with zipfile.ZipFile(src, "w") as z:
         for n, d in items.items():
             z.writestr(n, d)
-    resp = post(client, src, {"val_0": secrets[0], "img_part": "xl/media/image1.png"})
+    resp = post(client, src, {"literal_values": secrets[0], "img_part": "xl/media/image1.png"})
     assert resp.status_code == 200
     warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
     assert any("image1.png" in w for w in warnings)
@@ -138,7 +138,7 @@ def test_pptx_scan_and_images(client, tmp_path, secret_map):
                        content_type="multipart/form-data")
     images = resp.get_json()["images"]
     assert images and all(i["part"].startswith("ppt/media/") for i in images)
-    resp = post(client, src, {"val_0": "山田工業株式会社", "img_part": images[0]["part"]})
+    resp = post(client, src, {"literal_values": "山田工業株式会社", "img_part": images[0]["part"]})
     assert resp.status_code == 200
 
 
@@ -149,7 +149,7 @@ def test_audit_error_is_reported(tmp_path, monkeypatch):
     src = tmp_path / "a.txt"
     src.write_text("山田工業株式会社", encoding="utf-8")
     client = app_module.app.test_client()
-    resp = post(client, src, {"val_0": "山田工業株式会社"})
+    resp = post(client, src, {"literal_values": "山田工業株式会社"})
     assert resp.status_code == 200
     assert "X-Mask-Audit" not in resp.headers
     assert "boom" in base64.b64decode(resp.headers["X-Mask-Audit-Error"]).decode()
@@ -182,7 +182,7 @@ def test_value_removed_from_download_name(client, tmp_path, secrets, secret_map,
     src = make_pdf(tmp_path / "x.pdf", secret_map)
     named = tmp_path / f"{company}様_納入仕様書(EQ-2024-0815).pdf"
     named.write_bytes(src.read_bytes())
-    form = {"entered": {"val_0": company, "val_1": secrets[3]},
+    form = {"entered": {"literal_values": company + "\n" + secrets[3]},
             "candidate": {"auto_scan_candidates": json.dumps(
                 [{"value": company, "label": "会社名"}, {"value": secrets[3], "label": "設備番号"}])},
             "pdf_line": {"candidate_texts": json.dumps([company, secrets[3]])}}[how]
@@ -197,7 +197,7 @@ def test_download_name_never_uses_original_name(client, tmp_path, secrets, secre
     """元のファイル名は使わない。入力欄に入れていない客先名・工事名・略称がファイル名に残ると、
     中身を消しても共有した時点で漏れる（《マスク》に置き換える方式は、書き方の違いが微妙に残った）"""
     src = make_docx(tmp_path / "瑞穂野ケミ_2号ライン改造_納入仕様書_改3.docx", secret_map)
-    resp = post(client, src, {"val_0": secrets[0]})
+    resp = post(client, src, {"literal_values": secrets[0]})
     name = _download_name(resp)
     assert re.fullmatch(r"マスク済み_\d{8}_\d{6}\.docx", name), name
 
@@ -305,7 +305,7 @@ def test_process_broken_file_is_reported_not_500(name, data):
     app.config["TESTING"] = False
     try:
         resp = app.test_client().post("/process", data={
-            "file": (io.BytesIO(data), name), "val_0": "山田工業株式会社",
+            "file": (io.BytesIO(data), name), "literal_values": "山田工業株式会社",
         }, content_type="multipart/form-data")
     finally:
         app.config["TESTING"] = True

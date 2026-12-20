@@ -8,8 +8,9 @@ from test_ui_browser import _dark_ratio, _hidden, _payload, _visible, _wait_prev
 from test_ui_scenarios import CUSTOMER, FILES, SAMPLES, _run, _wait_loaded, page  # noqa: F401
 
 
-def _value_field(page, key):
-    return page.locator(f"input[name^='val_'][data-key='{key}']")
+def _value_field(page, key=None):
+    """「消したい文字」の欄。以前は種類ごとに欄が分かれていた（key はその名残で、使わない）"""
+    return page.locator("#literalValues")
 
 
 # ---------- 5周目: 入力の表記ゆれ・タッチ・画像の選択 ----------
@@ -186,7 +187,8 @@ def test_load_network_abort_not_stuck(page):
 
 
 @pytest.mark.parametrize("text", ["null", "[]", "123", '"abc"', '{"values": null}',
-                                  '{"candidates": {"a": 1}}', '{"values": ["x"]}', '{"patterns": null}'])
+                                  '{"candidates": {"a": 1}}', '{"values": ["x"]}', '{"patterns": null}',
+                                  '{"literal": {"a": 1}}', '{"literal": "x"}'])
 def test_odd_settings_file_gives_message(page, text):
     """壊れた・別物の設定ファイルを読んでも、画面が固まらず理由が出る"""
     page.set_input_files("#importConfig", {"name": "s.json", "mimeType": "application/json",
@@ -202,6 +204,28 @@ def test_settings_with_bom(page):
     msg = _settings(page, body)
     assert "読み込みました" in msg, msg
     assert _value_field(page, "customer_full").input_value() == CUSTOMER
+
+
+def test_settings_version3_and_old_version2_both_load(page):
+    """いまの設定ファイル（literal）も、欄が種類ごとに分かれていた頃のもの（values）も、「消したい文字」に1行ずつ入る"""
+    msg = _settings(page, {"version": 3, "literal": [CUSTOMER, "霧島 遥人"]})
+    assert "入力値 2件" in msg, msg
+    assert _value_field(page).input_value() == CUSTOMER + "\n霧島 遥人"
+    # 読み込むと欄を置き換える（前の客先の値が混ざらない）
+    msg = _settings(page, {"version": 2, "values": {"customer_full": "北斗制御サービス", "customer_person1": "綾瀬 真琴",
+                                                    "drawing_no": "DWG-MZ25-0117"}})
+    assert "入力値 3件" in msg, msg
+    assert _value_field(page).input_value() == "北斗制御サービス\n綾瀬 真琴\nDWG-MZ25-0117"
+
+
+def test_one_box_takes_several_lines(page, tmp_path):
+    """「消したい文字」に1行ずつ入れた値が、それぞれ消える"""
+    page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
+    _wait_loaded(page)
+    page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
+    _value_field(page).fill("霧島 遥人\n綾瀬 真琴\n" + CUSTOMER)
+    text = _run(page, tmp_path).read_text(encoding="utf-8")
+    assert "霧島 遥人" not in text and "綾瀬 真琴" not in text and CUSTOMER not in text
 
 
 def test_settings_shift_jis(page):
@@ -361,11 +385,11 @@ def test_text_line_check_on_rotated_page(page, tmp_path):
 # ---------- 8周目: 入力の仕方 ----------
 
 def test_several_names_in_one_field_via_screen(page, tmp_path):
-    """画面の1つの欄に「、」区切りで2人入れると、どちらも消える"""
+    """「消したい文字」の1行に「、」区切りで2人入れると、どちらも消える"""
     page.set_input_files("#fileInput", _payload(FILES / "07_打合せメモ.txt"))
     _wait_loaded(page)
     page.click("#autoScanPanel .btn-bulk:has-text('すべて解除')")
-    page.locator("input[name^='val_']").first.fill("霧島 遥人、綾瀬 真琴")
+    _value_field(page).fill("霧島 遥人、綾瀬 真琴")
     text = _run(page, tmp_path).read_text(encoding="utf-8")
     assert "霧島" not in text and "綾瀬" not in text
 

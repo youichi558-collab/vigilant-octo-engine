@@ -95,7 +95,7 @@ def test_app_legacy_flow(tmp_path, secrets, legacy_files, converter_calls):
     assert any(secrets[0] in v for v in values)
     images = send("/extract_images").get_json()["images"]
     assert images and images[0]["part"].startswith("ppt/media/")
-    resp = send("/process", {f"val_{i}": s for i, s in enumerate(secrets)} | {"img_part": images[0]["part"]})
+    resp = send("/process", {"literal_values": "\n".join(secrets)} | {"img_part": images[0]["part"]})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert resp.headers["Content-Disposition"].rstrip('"').endswith(".pptx")
     out = tmp_path / "out.pptx"
@@ -118,7 +118,7 @@ def test_app_reports_conversion_failure(tmp_path):
     previous = legacy_office.set_converter(failing)
     try:
         resp = app.test_client().post("/process", data={
-            "file": (io.BytesIO(b"\xd0\xcf\x11\xe0 dummy"), "old.doc"), "val_0": "山田工業株式会社"},
+            "file": (io.BytesIO(b"\xd0\xcf\x11\xe0 dummy"), "old.doc"), "literal_values": "山田工業株式会社"},
             content_type="multipart/form-data")
     finally:
         legacy_office.set_converter(previous)

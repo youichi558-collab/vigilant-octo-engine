@@ -64,7 +64,7 @@ def left(root):
 def test_process_leaves_no_temp_files(tmp_path, tmp_root, secrets, secret_map, maker, name):
     """/process は、原本の写し（input.*）とマスク済みファイル（output.*）を残さない。検査も済んでいる"""
     src = maker(tmp_path / name, secret_map)
-    resp = post("/process", src, {"val_0": secrets[0]})
+    resp = post("/process", src, {"literal_values": secrets[0]})
     assert resp.status_code == 200 and len(resp.data) > 0
     assert "X-Mask-Audit" in resp.headers and "X-Mask-Audit-Error" not in resp.headers
     assert left(tmp_root) == []
@@ -78,7 +78,7 @@ def test_process_error_leaves_no_temp_files(tmp_path, tmp_root, monkeypatch, sec
         raise error
     monkeypatch.setattr(app_module, "process_file", fail)
     src = make_docx(tmp_path / "in.docx", secret_map)
-    resp = post("/process", src, {"val_0": secrets[0]})
+    resp = post("/process", src, {"literal_values": secrets[0]})
     assert resp.status_code == status
     assert tmp_root.made, "原本を保存する前に返っている（この確かめになっていない）"
     assert left(tmp_root) == []
@@ -92,7 +92,7 @@ def test_process_audit_error_leaves_no_temp_files(tmp_path, tmp_root, monkeypatc
     monkeypatch.setattr(app_module, target, fail)
     maker = make_pdf if name.endswith(".pdf") else make_docx
     src = maker(tmp_path / name, secret_map)
-    resp = post("/process", src, {"val_0": secrets[0]})
+    resp = post("/process", src, {"literal_values": secrets[0]})
     assert resp.status_code == 200 and len(resp.data) > 0
     assert "X-Mask-Audit-Error" in resp.headers
     assert left(tmp_root) == []
@@ -102,7 +102,7 @@ def test_process_rejected_before_saving_leaves_no_temp_files(tmp_path, tmp_root,
     """非対応の形式・ルールなしで早く返る経路でも残さない"""
     odt = tmp_path / "a.odt"
     odt.write_bytes(secrets[0].encode("utf-8"))
-    assert post("/process", odt, {"val_0": secrets[0]}).status_code == 400
+    assert post("/process", odt, {"literal_values": secrets[0]}).status_code == 400
     txt = tmp_path / "a.txt"
     txt.write_text(secrets[0], encoding="utf-8")
     assert post("/process", txt).status_code == 400

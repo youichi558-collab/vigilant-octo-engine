@@ -94,7 +94,7 @@ def test_screen_flow_removes_authors(tmp_path):
     src = tmp_path / "in.docx"
     doc.save(src)
     r = app.test_client().post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"),
-                                                 "val_0": "本文"}, content_type="multipart/form-data")
+                                                 "literal_values": "本文"}, content_type="multipart/form-data")
     assert r.status_code == 200
     assert ooxml_leaks(r.data, NAMES) == {}
     audit = json.loads(base64.b64decode(r.headers["X-Mask-Audit"]).decode())

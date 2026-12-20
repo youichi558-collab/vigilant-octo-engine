@@ -1,4 +1,6 @@
-"""社名・工事名・氏名の頭文字・連絡先の書き方の違い（普段の使い方での素通り）
+"""チェックした検出候補の社名・工事名・氏名の頭文字と、連絡先の書き方の違い（普段の使い方での素通り）
+
+「消したい文字」の欄に入れた値は、入れた文字のまま消す（tests/test_literal_input.py）。ここは検出候補の動き。
 
 - 社名: 正式名（瑞穂野ケミカル株式会社）を入れても、文書には ㈱瑞穂野ケミカル・株式会社瑞穂野ケミカル（前後の取り違え）・
   瑞穂野ケミカルさん のように、会社の種類の位置や有無を変えて書かれる
@@ -11,6 +13,8 @@ import io
 
 import pytest
 
+from form_helpers import typed
+
 
 @pytest.fixture
 def client():
@@ -22,8 +26,7 @@ def client():
 def post_text(client, text, fields):
     import app
     cfg = app.parse_config(app.CONFIG_PATH)
-    keys = [r["key"] for r in cfg["value_rules"]]
-    form = {f"val_{keys.index(k)}": v for k, v in fields.items()}
+    form = typed(fields)
     for i, _ in enumerate(cfg["pattern_rules"]):
         form[f"pat_{i}"] = "on"
     form["file"] = (io.BytesIO(text.encode()), "a.txt")
@@ -49,10 +52,8 @@ def test_company_core_does_not_erase_general_words(client):
     """頭の語が一般の語・地名の会社（東京株式会社）は、種類を除いた名前だけの所は消さず、知らせる"""
     import base64, json
     import app
-    cfg = app.parse_config(app.CONFIG_PATH)
-    keys = [r["key"] for r in cfg["value_rules"]]
     text = "東京都の東京駅\n東京株式会社 御中"
-    resp = client.post("/process", data={f"val_{keys.index('customer_full')}": "東京株式会社",
+    resp = client.post("/process", data={**typed({"customer_full": "東京株式会社"}),
                                          "file": (io.BytesIO(text.encode()), "a.txt")},
                        content_type="multipart/form-data")
     out = resp.data.decode()
@@ -88,7 +89,7 @@ NAME_LINES = ["鈴木(一)", "鈴木（一）", "I.Suzuki", "I. Suzuki", "Ｉ．
 def test_given_name_initial_with_surname(client):
     out = post_text(client, "\n".join(NAME_LINES), {"customer_person1": "鈴木一郎"})
     for line in out.splitlines():
-        assert line.replace("《マスク》", "").strip(" ,") == "", out
+        assert line.replace("《個人名》", "").strip(" ,") == "", out
 
 
 def test_initial_patterns_do_not_erase_other_text(client):
@@ -125,7 +126,7 @@ def test_new_pattern_rules_are_appended():
 
 
 # ---- Word・Excel・PDF でも同じ（マスク後のファイルを独立した方法で調べる） ----
-from test_name_address_forms import SUFFIXES, field_index, leaks, make, run  # noqa: E402
+from test_name_address_forms import SUFFIXES, leaks, make, run  # noqa: E402
 
 FILE_LINES = ["㈱瑞穂野ケミカル 御中", "株式会社瑞穂野ケミカル 大宮工場", "瑞穂野ケミカルさん向け", "件名: 第2ライン更新工事",
               "No.2ライン更新の見積", "担当: 鈴木(一)", "I.Suzuki", "Tel:0312345678", "登録番号 T1234567890123",
@@ -135,9 +136,8 @@ FILE_LINES = ["㈱瑞穂野ケミカル 御中", "株式会社瑞穂野ケミカ
 @pytest.mark.parametrize("name", SUFFIXES)
 def test_forms_in_office_and_pdf_files(client, tmp_path, name):
     import app
-    form = {f"val_{field_index('customer_full')}": "瑞穂野ケミカル株式会社",
-            f"val_{field_index('project_name')}": "2号ライン更新工事",
-            f"val_{field_index('customer_person1')}": "鈴木一郎"}
+    form = typed({"customer_full": "瑞穂野ケミカル株式会社", "project_name": "2号ライン更新工事",
+                  "customer_person1": "鈴木一郎"})
     for i, _ in enumerate(app.parse_config(app.CONFIG_PATH)["pattern_rules"]):
         form[f"pat_{i}"] = "on"
     out = run(client, tmp_path, name, FILE_LINES, form)

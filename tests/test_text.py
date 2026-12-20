@@ -101,10 +101,10 @@ def test_space_in_value_is_optional(entered, written):
 
 @pytest.mark.parametrize("entered", ["霧島 遥人、綾瀬 真琴", "霧島 遥人,綾瀬 真琴", "霧島 遥人／綾瀬 真琴"])
 def test_several_values_in_one_field(entered):
-    """1つの欄に複数の名前を区切って入れても、それぞれが消える（欄の数が足りないとこうする）"""
+    """1行に複数の名前を区切って入れても、それぞれが消える（1行に1つと書いてあっても、こう入れる人がいる）"""
     from app import build_literal_rules, collect_entered_values
     from mask_tool import apply_rules
-    entries = collect_entered_values({"val_0": entered}, [{"label": "《マスク》"}])
+    entries = collect_entered_values({"literal_values": entered})
     out, _ = apply_rules("担当: 霧島 遥人 様\n副担当: 綾瀬 真琴 様", build_literal_rules(entries))
     assert "霧島" not in out and "綾瀬" not in out, out
 
@@ -112,7 +112,7 @@ def test_several_values_in_one_field(entered):
 def test_separator_inside_number_does_not_split_off_digits():
     """「PO-1,234」のような値は、区切った後の数字だけ（234）を対象にしない"""
     from app import collect_entered_values
-    values = [v for v, _ in collect_entered_values({"val_0": "PO-1,234"}, [{"label": "x"}])]
+    values = [v for v, _ in collect_entered_values({"literal_values": "PO-1,234"})]
     assert "234" not in values and "PO-1,234" in values
 
 

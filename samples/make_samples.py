@@ -841,8 +841,8 @@ def make_legacy(folder: Path, sources: dict):
 
 
 def write_settings(folder: Path):
-    """画面の「設定の読込」で読み込める形（version 2）。入力欄に架空の値が入る"""
-    data = {"version": 2, "values": SAMPLE_VALUES, "patterns": {}, "candidates": [
+    """画面の「設定の読込」で読み込める形（version 3）。「消したい文字」に架空の値が1行ずつ入る"""
+    data = {"version": 3, "literal": list(SAMPLE_VALUES.values()), "patterns": {}, "candidates": [
         {"value": P1_FAMILY, "label": "検出候補"}]}
     (folder.parent / "サンプル値.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -27,7 +27,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import SCAN_TEXT_TAP, _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, code_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
+from mask_tool import SCAN_TEXT_TAP, _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
 from preview_diff import list_changes
 import ner_candidates
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
@@ -53,49 +53,43 @@ def no_cache(response):
 
 
 def parse_config(config_path: Path) -> dict:
-    """YAMLを読み込み、value規則とpattern規則に分けて返す"""
+    """YAMLを読み込み、自動検出パターン（pattern規則）を返す"""
     data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    value_rules = []
     pattern_rules = []
     for i, m in enumerate(data.get("masks", [])):
-        label = m.get("label", "《MASKED》")
-        if "value" in m:
-            # key は設定の保存・読込で欄を対応付ける識別子。同じラベルの欄が
-            # 複数あるため label では区別できない。未指定なら通し番号で代用する。
-            value_rules.append({
-                "key": str(m.get("key") or f"value_{i}"),
-                # 入力欄の上に出す項目名（「客先名(正式)」等）。置き換え後のラベルは
-                # どの欄も《マスク》で区別にならないため、何を入れる欄かはこれで示す
-                "name": str(m.get("value") or ""),
-                "placeholder": "マスクする値を入力",
-                "label": label,
-                "value": "",
-            })
-        elif "pattern" in m:
+        if "pattern" in m:
             pattern_rules.append({
                 "key": str(m.get("key") or f"pattern_{i}"),
                 "pattern": m["pattern"],
-                "label": label,
+                "label": m.get("label", "《MASKED》"),
             })
-    return {"value_rules": value_rules, "pattern_rules": pattern_rules}
+    return {"pattern_rules": pattern_rules}
 
 
-def collect_entered_values(form: dict, value_rules: list) -> list[tuple[str, str]]:
-    """置き換えリストに入力された (値, ラベル) を集める"""
+MASK_LABEL = "《マスク》"
+
+
+def collect_entered_values(form: dict) -> list[tuple[str, str]]:
+    """「消したい文字」の欄（1行に1つ）に入力された (値, ラベル) を集める。
+
+    入れた文字をそのまま消す（利用者の決定 2026-12-20）。氏名を姓と名に分ける・読みを推測する・
+    会社の種類の有無を変える等の「別の書き方」は作らない。消したい書き方は、それぞれ入れてもらう。
+    全角と半角・空白の有無・ハイフンの種類・㈱と株式会社の違いは、同じ文字として消える（tolerant_pattern）。
+    """
     entered = []
-    for i, rule in enumerate(value_rules):
-        val = form.get(f"val_{i}", "").strip()
+    for line in str(form.get("literal_values", "")).splitlines():
+        val = line.strip()
         if not val:
             continue
-        entered.append((val, rule["label"]))
-        # 欄が足りないと「霧島 遥人、綾瀬 真琴」のように1つの欄へ区切って入れる。
-        # 全体のままだと一致する所が無く、どちらの名前も残る。区切った一つずつも対象にする
+        entered.append((val, MASK_LABEL))
+        # 1行に「霧島 遥人、綾瀬 真琴」と区切って入れる人がいる。全体のままだと一致する所が無く、
+        # どちらの名前も残る。区切った一つずつも対象にする
         # 「・」（外国人名・社名）と半角の「/」（図番 A/B 等）は値の一部なので区切りにしない。
         # 区切った後が1文字・数字だけ（「1,234」の 234 等）になるものは、関係ない所まで
         # 消えるので対象にしない（全体のままのルールは残る）
         parts = [p.strip() for p in VALUE_SEPARATORS.split(val)]
         if len(parts) > 1:
-            entered.extend((p, rule["label"]) for p in parts
+            entered.extend((p, MASK_LABEL) for p in parts
                            if len(p) >= 2 and not re.fullmatch(r"[\d\W_]+", p))
     return entered
 
@@ -118,15 +112,10 @@ def build_pattern_rules(form: dict, pattern_rules: list) -> list[MaskRule]:
     return rules
 
 
-# 氏名・住所を入れる欄（mask_config.yaml の key）と、検出候補の種類
-PERSON_KEYS = ("customer_person", "own_person")
-ADDRESS_KEYS = ("customer_address",)
+# 検出候補の種類（候補のラベルで決まる）。チェックした候補は、種類に応じて別の書き方も消す
 PERSON_LABELS = ("個人名", "担当者名", "会社名/個人名")
 ADDRESS_LABELS = ("住所",)
-COMPANY_KEYS = ("customer_full", "customer_short", "customer_abbrev", "own_company", "vendor")
 COMPANY_LABELS = ("会社名",)
-CODE_KEYS = ("equipment_no", "machine_no", "drawing_no", "order_no", "serial_no")
-PROJECT_KEYS = ("project_name",)
 PROJECT_LABELS = ("プロジェクト名",)
 
 
@@ -139,12 +128,12 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
     戻り値は (追加の値, 正規表現 (値, ラベル, 正規表現), 画面に出す警告)。
     1文字の姓・名は名前として書かれた所だけに一致する正規表現にする。"""
     extra, regexes, warnings, guessed = [], [], [], []
-    person_values = [v for v, _, k in entries if k in ("person", "person_candidate")]
+    person_values = [v for v, _, k in entries if k == "person_candidate"]
     for val, label, kind in entries:
-        if kind in ("person", "person_candidate"):
-            # 入力欄の氏名は分けられなければ知らせる。候補は氏名とは限らないので推測しない
-            parts = person_name_split(val, guess=(kind == "person"))
-            if parts == [] and kind == "person_candidate":
+        if kind == "person_candidate":
+            # 候補は氏名とは限らないので、辞書に無い姓の区切りは推測しない
+            parts = person_name_split(val, guess=False)
+            if parts == []:
                 # 辞書に無い姓でも、文書に姓だけの書き方（「霧島様」）が別の候補として
                 # あれば、それで区切れる（「霧島遥人」→ 霧島・遥人）
                 parts = _split_by_other(val, person_values)
@@ -174,9 +163,6 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
             if len(parts or []) == 2:
                 # 「鈴木(一)」「I.Suzuki」のように名・姓を頭文字にした書き方
                 regexes += [(shown, label, pat) for shown, pat in name_initial_patterns(*parts)]
-        elif kind == "code":
-            for shown, pat in code_patterns(val):
-                regexes.append((shown, label, pat))
         elif kind == "project":
             found = project_pattern(val)
             if found:
@@ -190,7 +176,7 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
                 regexes.append((val, label, found[1]))
             elif company_core(val) != val.strip(" 　"):
                 warnings.append(f"「{val}」は、会社の種類（株式会社等）を除いた「{company_core(val)}」が一般の語・地名のため、"
-                                f"種類を付けずに書かれた所は消していません。消す場合は、その書き方も入力欄に入れてください")
+                                f"種類を付けずに書かれた所は消していません。消す場合は、その書き方も「消したい文字」に入れてください")
             for f in company_short_forms(val):
                 extra.append((f, label))
                 guessed.append(f)
@@ -211,8 +197,8 @@ def expand_name_address(entries: list[tuple[str, str, str]]) -> tuple[list[tuple
         # 読みや略し方は推測なので外れることがある。何を消したかを見せて、違えば入力欄に正しい書き方を入れてもらう
         shown = "、".join(guessed[:30]) + (f" ほか{len(guessed) - 30}件" if len(guessed) > 30 else "")
         warnings.append(f"入れた・選んだ氏名・会社名から推測した読み・略し方も消しました: {shown}。"
-                        f"推測は外れることがあります。違う読み・略し方で書かれていれば、その書き方も入力欄に入れてください")
-    if not reading_available() and any(k in ("person", "person_candidate", "company") for _, _, k in entries):
+                        f"推測は外れることがあります。違う読み・略し方で書かれていれば、その書き方も「消したい文字」に入れてください")
+    if not reading_available() and any(k in ("person_candidate", "company") for _, _, k in entries):
         warnings.append("読みの辞書（pykakasi）が入っていないため、氏名・会社名の読み（すずき・SUZUKI 等）を推測できませんでした。"
                         "起動.bat で起動し直すと入ります")
     return extra, regexes, warnings
@@ -230,18 +216,14 @@ def _split_by_other(val: str, others: list[str]) -> list[str]:
     return []
 
 
-def entry_kind(key: str = "", label: str = "") -> str:
-    if key.startswith(PERSON_KEYS):
-        return "person"
-    if key.startswith(COMPANY_KEYS) or label in COMPANY_LABELS:
+def entry_kind(label: str = "") -> str:
+    if label in COMPANY_LABELS:
         return "company"
-    if key.startswith(CODE_KEYS):
-        return "code"
-    if key.startswith(PROJECT_KEYS) or label in PROJECT_LABELS:
+    if label in PROJECT_LABELS:
         return "project"
     if label in PERSON_LABELS:
         return "person_candidate"
-    if key.startswith(ADDRESS_KEYS) or label in ADDRESS_LABELS:
+    if label in ADDRESS_LABELS:
         return "address"
     return ""
 
@@ -477,6 +459,12 @@ def process():
 
     config = parse_config(CONFIG_PATH)
 
+    # 更新前の画面（入力欄が種類ごとに分かれていた頃）を開いたまま実行すると、値が val_0… で送られてくる。
+    # 今は読まないので、黙って通すと入れた値が残ったファイルができる。止めて、画面の読み込み直しを求める
+    if any(k.startswith("val_") and str(v).strip() for k, v in request.form.items()):
+        return jsonify({"error": "画面が古いままです。ブラウザでページを読み込み直してから（F5）、"
+                                 "もう一度「消したい文字」を入れて実行してください"}), 400
+
     # 自動検出候補パネルでチェックされた値。種別ラベル(会社名/電話番号/個人名など)を
     # 引き継ぎ、マスク後の置換文字列にも反映する（一律「検出候補」にすると何の情報が
     # 隠されたのか分からなくなるため）。"(略記)"/"(推定)"/"(ラベル)" 等の検出方式を示す
@@ -488,11 +476,10 @@ def process():
 
     auto_scan_vals = []
     address_regexes_pre = []
-    literal_entries = collect_entered_values(request.form, config["value_rules"])
-    kinded = [(part.strip(), r["label"], entry_kind(key=r["key"]))
-              for i, r in enumerate(config["value_rules"])
-              for part in {request.form.get(f"val_{i}", ""),
-                           *VALUE_SEPARATORS.split(request.form.get(f"val_{i}", ""))}]
+    literal_entries = collect_entered_values(request.form)
+    # 別の書き方（姓だけ・名だけ・会社の種類の有無・住所の書き方）を足すのは、チェックした検出候補だけ。
+    # 入力欄の値は入れた文字のまま消す
+    kinded = []
     for item in auto_scan_candidates:
         val = str(item.get("value", "")).strip()
         if not val:

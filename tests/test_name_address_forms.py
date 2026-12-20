@@ -1,4 +1,7 @@
-"""氏名・住所が、入れた値と違う書き方で文書にあっても消えること（普段の使い方での素通り）
+"""チェックした検出候補の氏名・住所が、違う書き方で文書にあっても消えること（普段の使い方での素通り）
+
+「消したい文字」の欄に入れた値は、入れた文字のまま消す（別の書き方は作らない。tests/test_literal_input.py）。
+ここは検出候補（種類が 個人名・住所・会社名 のもの）にチェックを付けたときの動き。
 
 - 氏名: 「鈴木一郎」を入れても、文書には「鈴木様」「一郎さん」のように姓だけ・名だけで書かれる
 - 住所: 「1丁目2番3号」と「1-2-3」、都道府県・市の省略、全角・漢数字、ビル名だけの記載
@@ -12,6 +15,7 @@ import pytest
 from docx import Document
 from openpyxl import Workbook
 
+from form_helpers import typed
 from leak_check import ooxml_leaks, pdf_leaks
 
 LINES = [
@@ -43,10 +47,6 @@ def client():
     return app.test_client()
 
 
-def field_index(key):
-    import app
-    keys = [r["key"] for r in app.parse_config(app.CONFIG_PATH)["value_rules"]]
-    return keys.index(key)
 
 
 def make(path, lines):
@@ -97,8 +97,8 @@ SUFFIXES = ["in.docx", "in.xlsx", "in.pdf", "in.txt"]
 
 @pytest.mark.parametrize("name", SUFFIXES)
 def test_entered_name_and_address_other_forms(client, tmp_path, name):
-    form = {f"val_{field_index('customer_person1')}": "鈴木一郎",
-            f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"}
+    form = typed({"customer_person1": "鈴木一郎",
+            "customer_address": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"})
     out = run(client, tmp_path, name, LINES, form)
     found = leaks(out, ["鈴木", "一郎", "丸の内", "千代田区"])
     assert not found, found
@@ -135,19 +135,18 @@ def test_address_numbers_do_not_match_longer_numbers():
     assert re.search(p, "丸の内1-2-35").group(0) == "丸の内1-2"
 
 
-# 姓・名の両方が、それぞれ単独で書かれた所でも消えること（1文字の姓・名、辞書に無い姓も）
+# 姓・名の両方が、それぞれ単独で書かれた所でも消えること（1文字の姓・名も）。
+# 辞書に無い姓を空白なしで続けた氏名（霧島遥人）は、候補では推測で分けない（tests/test_literal_input.py）
 BOTH_CASES = [
     ("林 太郎", ["林様よりご連絡。", "太郎さんに確認。", "担当: 林"], ["林", "太郎"]),
     ("長谷川 誠", ["長谷川課長に送付。", "誠さんへ。", "誠様"], ["長谷川", "誠"]),
-    ("霧島遥人", ["霧島様へ送付。", "遥人さんに確認。"], ["霧島", "遥人"]),
-    ("東山紀之", ["東山様へ。", "紀之さんに確認。"], ["東山", "紀之"]),
 ]
 
 
 @pytest.mark.parametrize("name", SUFFIXES)
 @pytest.mark.parametrize("full,lines,secrets", BOTH_CASES, ids=[c[0] for c in BOTH_CASES])
 def test_surname_and_given_name_both_masked(client, tmp_path, name, full, lines, secrets):
-    form = {f"val_{field_index('customer_person1')}": full}
+    form = typed({"customer_person1": full})
     out = run(client, tmp_path, name, lines, form)
     found = leaks(out, secrets + [full.replace(" ", "")])
     assert not found, found
@@ -156,22 +155,10 @@ def test_surname_and_given_name_both_masked(client, tmp_path, name, full, lines,
 @pytest.mark.parametrize("full", ["林 太郎", "長谷川 誠"])
 def test_single_char_name_does_not_erase_common_words(client, tmp_path, full):
     """1文字の姓・名を消すとき、一般の語（「誠に」「竹林」）まで消さない"""
-    form = {f"val_{field_index('customer_person1')}": full}
+    form = typed({"customer_person1": full})
     out = run(client, tmp_path, "in.txt", ["誠にありがとうございます。竹林の整備。"], form)
     text = out.read_text(encoding="utf-8")
     assert "誠にありがとうございます。竹林の整備。" in text, text
-
-
-def test_name_that_cannot_be_split_is_reported(client, tmp_path):
-    """姓と名に分けられない氏名は、黙って通さず画面に知らせる"""
-    import base64
-    form = {f"val_{field_index('customer_person1')}": "霧島遥"}
-    src = make(tmp_path / "in.txt", ["霧島遥様"])
-    data = dict(form)
-    data["file"] = (io.BytesIO(src.read_bytes()), "in.txt")
-    resp = client.post("/process", data=data, content_type="multipart/form-data")
-    warnings = json.loads(base64.b64decode(resp.headers["X-Mask-Warnings"]).decode())
-    assert any("姓と名に分けられませんでした" in w for w in warnings), warnings
 
 
 MORE_LINES = [
@@ -186,7 +173,7 @@ MORE_LINES = [
 @pytest.mark.parametrize("name", SUFFIXES)
 def test_address_split_over_lines_partial_and_floor(client, tmp_path, name):
     """改行で分かれた番地、途中までの住所（〇丁目）、階の書き方の違い（5F⇔5階）"""
-    form = {f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"}
+    form = typed({"customer_address": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"})
     out = run(client, tmp_path, name, MORE_LINES, form)
     found = leaks(out, ["丸の内", "1-2-3", "千代田区"])
     assert not found, found
@@ -241,7 +228,7 @@ def test_address_split_into_ledger_columns(client, tmp_path, name):
             for j, v in enumerate(r):
                 page.insert_text((30 + 100 * j, 60 + 24 * i), v, fontname="japan", fontsize=10)
         doc.save(src)
-    data = {f"val_{field_index('customer_address')}": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F",
+    data = {**typed({"customer_address": "東京都千代田区丸の内1丁目2番3号 丸の内ビル5F"}),
             "file": (io.BytesIO(src.read_bytes()), name)}
     resp = client.post("/process", data=data, content_type="multipart/form-data")
     out = tmp_path / ("out_" + name)
@@ -252,7 +239,7 @@ def test_address_split_into_ledger_columns(client, tmp_path, name):
 
 def test_short_ward_and_town_names_are_not_erased_everywhere(client, tmp_path):
     """2文字の区・町名（北区・本町）は一般の語（東北区域・本町通り以外の語）まで消さない"""
-    form = {f"val_{field_index('customer_address')}": "大阪府大阪市北区本町1-2-3"}
+    form = typed({"customer_address": "大阪府大阪市北区本町1-2-3"})
     out = run(client, tmp_path, "in.txt", ["東北区域の本町通り"], form)
     assert out.read_text(encoding="utf-8") == "東北区域の本町通り"
 
@@ -264,9 +251,9 @@ READING_LINES = ["すずき様へ", "SUZUKI Ichiro", "Ichiro Suzuki", "スズキ
 @pytest.mark.parametrize("name", SUFFIXES)
 def test_readings_and_company_short_forms_are_guessed(client, tmp_path, name):
     """入れた漢字の氏名・会社名から、読み（かな・ローマ字）と略し方を推測して消す"""
-    form = {f"val_{field_index('customer_person1')}": "鈴木一郎",
-            f"val_{field_index('customer_person2')}": "長谷川 誠",
-            f"val_{field_index('customer_full')}": "瑞穂野ケミカル株式会社"}
+    form = typed({"customer_person1": "鈴木一郎",
+            "customer_person2": "長谷川 誠",
+            "customer_full": "瑞穂野ケミカル株式会社"})
     out = run(client, tmp_path, name, READING_LINES, form)
     found = leaks(out, ["すずき", "スズキ", "SUZUKI", "Ichiro", "イチロウ", "いちろう", "マコト", "Makoto",
                         "Hasegawa", "瑞穂野", "ミズホノ", "mizuhono"])
@@ -276,9 +263,9 @@ def test_readings_and_company_short_forms_are_guessed(client, tmp_path, name):
 def test_guessed_forms_are_shown_and_common_words_kept(client, tmp_path):
     """推測した書き方は画面に出す。読みが一般の語（まことに）や、地名・大きな企業名の頭（日本・三菱）は消さない"""
     import base64
-    form = {f"val_{field_index('customer_person1')}": "長谷川 誠",
-            f"val_{field_index('customer_full')}": "日本ケミカル株式会社",
-            f"val_{field_index('customer_short')}": "三菱ケミカル"}
+    form = typed({"customer_person1": "長谷川 誠",
+            "customer_full": "日本ケミカル株式会社",
+            "customer_short": "三菱ケミカル"})
     src = make(tmp_path / "in.txt", ["まことにありがとうございます。日本の工場で三菱電機の盤を使用。"])
     resp = client.post("/process", data={**form, "file": (io.BytesIO(src.read_bytes()), "in.txt")},
                        content_type="multipart/form-data")

@@ -123,7 +123,7 @@ def test_app_docx_images(tmp_path, secrets):
     parts = [i["part"] for i in resp.get_json()["images"]]
     assert len(parts) == 2
     resp = client.post("/process", data={"file": (io.BytesIO(src.read_bytes()), "in.docx"),
-                                         "img_part": parts, "val_0": secrets[0]},
+                                         "img_part": parts, "literal_values": secrets[0]},
                        content_type="multipart/form-data")
     assert resp.status_code == 200, resp.get_data(as_text=True)
     out = tmp_path / "out.docx"

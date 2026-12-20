@@ -18,11 +18,11 @@
   .panel-title { padding: 18px 24px 0; font-size: 12px; font-weight: 700; color: #5b6570; letter-spacing: .06em; }
   .section { padding: 18px 24px; border-bottom: 1px solid #eef0f3; }
   .section-label { font-size: 15px; font-weight: 700; color: #1b1f24; margin-bottom: 10px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
-  .field-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 10px; }
-  .field-group { grid-column: 1 / -1; font-size: 12px; font-weight: 700; color: #5b6570; margin-top: 10px; }
-  .field-group:first-child { margin-top: 0; }
   .field-wrap { display: block; position: relative; }
-  .field-name { display: block; font-size: 11px; color: #5b6570; margin-bottom: 2px; }
+  .field-wrap textarea { width: 100%; padding: 7px 9px; border: 1px solid #b9c1ca; border-radius: 5px; font-size: 13px; font-family: inherit; color: inherit; line-height: 1.6; resize: vertical; min-height: 120px; }
+  .field-wrap textarea::placeholder { color: #8a939d; }
+  .field-wrap textarea:focus { outline: none; border-color: #1f6f78; box-shadow: 0 0 0 2px rgba(31,111,120,.18); }
+  .field-wrap textarea.has-value { border-color: #1f6f78; }
   .field-wrap input { width: 100%; padding: 7px 9px; border: 1px solid #b9c1ca; border-radius: 5px; font-size: 13px; font-family: inherit; color: inherit; transition: border-color .15s; background: #fff; }
   .field-wrap input::placeholder { color: #8a939d; }
   .field-wrap input:focus { outline: none; border-color: #1f6f78; box-shadow: 0 0 0 2px rgba(31,111,120,.18); }
@@ -126,7 +126,7 @@
 
 <header>
   <h1>マスクツール</h1>
-  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v39 (2026-12-20)</span>
+  <span style="font-size:12px;color:#b6bec7;margin-left:auto;white-space:nowrap;">v40 (2026-12-20)</span>
 </header>
 
 <form id="mainForm" method="POST" action="/process" enctype="multipart/form-data">
@@ -152,29 +152,15 @@
     </div>
 
     <div class="section">
-      <div class="section-label">置き換えリスト（実際の値を入力）<span style="font-size:12px;font-weight:400;color:#5b6570;">すべて《マスク》に置換</span></div>
-      <div style="font-size:12px;color:#5b6570;margin:-4px 0 12px;">1つの欄に複数入れるときは「、」で区切る（例: 霧島 遥人、綾瀬 真琴）</div>
-      {# 欄のまとまりの見出し。そのまとまりの最初の欄の key で出す #}
-      {% set field_groups = {'customer_full': '客先情報', 'project_name': '案件・設備情報', 'customer_person1': '担当者名', 'own_company': '自社・取引先'} %}
-      <div class="field-grid">
-      {% for rule in value_rules %}
-      {% if rule.key in field_groups %}<div class="field-group">{{ field_groups[rule.key] }}</div>{% endif %}
-      <div class="field-row">
-        <label class="field-wrap">
-          {% if rule.name %}<span class="field-name">{{ rule.name }}</span>{% endif %}
-          <input
-            type="text"
-            name="val_{{ loop.index0 }}"
-            data-key="{{ rule.key }}"
-            data-label="{{ rule.label }}"
-            placeholder="{{ rule.placeholder }}"
-            autocomplete="off"
-            spellcheck="false"
-            oninput="onValueInput(this)"
-          >
-        </label>
-      </div>
-      {% endfor %}
+      <div class="section-label">消したい文字<span style="font-size:12px;font-weight:400;color:#5b6570;">1行に1つ。すべて《マスク》に置換</span></div>
+      <label class="field-wrap">
+        <textarea id="literalValues" name="literal_values" rows="9" autocomplete="off" spellcheck="false"
+                  placeholder="例:&#10;瑞穂野ケミカル株式会社&#10;瑞穂野ケミカル&#10;霧島 遥人&#10;霧島&#10;MZ-L3-0425"
+                  oninput="onValueInput(this)"></textarea>
+      </label>
+      <div style="font-size:12px;color:#5b6570;margin-top:6px;line-height:1.6;">
+        入れた文字をそのまま消します。姓だけ・略称など別の書き方で書かれた所は、その書き方も入れてください。<br>
+        全角と半角、空白の有無の違いは、同じ文字として消えます。
       </div>
     </div>
 
@@ -342,8 +328,7 @@
 
     <div class="tips">
       <b>使い方のヒント</b><br>
-      • 左の「置き換えリスト」に客先名・設備番号など<b>実際の値</b>を入力してください<br>
-      • 入力しない項目はスキップされます（空欄OK）<br>
+      • 左の「消したい文字」に客先名・氏名・設備番号など<b>実際の値</b>を1行に1つ入力してください<br>
       • 自動検出パターンは不要なものをOFFにできます<br>
       • <b>PDF</b> は黒塗り、<b>DOCX/XLSX/PPTX/TXT/MD</b> は《》ラベルに置換されます（旧形式 DOC/XLS/PPT は新形式に変換して出力）<br>• 画像（PNG/JPEG等）は、隠す範囲をドラッグで囲んで黒塗りします。撮影日時・位置情報などの埋め込み情報は自動で取り除きます
     </div>
@@ -476,8 +461,13 @@ function syncSavedCandidates() {
 }
 
 // ---------- 設定の保存・読込 ----------
-// 入力欄の並び順ではなく key で対応付ける。mask_config.yaml に項目を
-// 足したり順番を変えたりしても、保存済み設定が別の欄に入らないようにするため。
+// 「消したい文字」は literal（行の一覧）で持つ（version 3）。欄が種類ごとに分かれていた頃の
+// 設定ファイル（version 2 以前の values）は、入っていた値を1行ずつ「消したい文字」に入れる。
+function literalLines() {
+  const seen = new Set();
+  return document.getElementById('literalValues').value.split(/\r?\n/)
+    .map(v => v.trim()).filter(v => v && !seen.has(v) && seen.add(v));
+}
 function configMsg(text, color) {
   const el = document.getElementById('configMsg');
   el.textContent = text;
@@ -485,10 +475,7 @@ function configMsg(text, color) {
 }
 
 function exportSettings() {
-  const data = { version: 2, values: {}, patterns: {}, candidates: [] };
-  document.querySelectorAll('input[name^="val_"]').forEach(el => {
-    if (el.value.trim()) data.values[el.dataset.key] = el.value.trim();
-  });
+  const data = { version: 3, literal: literalLines(), patterns: {}, candidates: [] };
   document.querySelectorAll('input[name^="pat_"]').forEach(el => {
     data.patterns[el.dataset.key] = el.checked;
   });
@@ -514,7 +501,7 @@ function exportSettings() {
   a.download = 'マスク設定.json';
   a.click();
   URL.revokeObjectURL(url);
-  configMsg('保存しました（入力値 ' + Object.keys(data.values).length +
+  configMsg('保存しました（入力値 ' + data.literal.length +
             '件／検出候補 ' + data.candidates.length + '件）', '#1f7a4d');
 }
 
@@ -540,29 +527,22 @@ function importSettings(input) {
     }
     const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
     if (!isObj(data) || ('values' in data && !isObj(data.values)) ||
+        ('literal' in data && !Array.isArray(data.literal)) ||
         ('patterns' in data && !isObj(data.patterns)) ||
         ('candidates' in data && !Array.isArray(data.candidates))) {
       configMsg('読み込めませんでした（このツールの設定ファイルの形ではありません）', '#a52a23');
       input.value = '';
       return;
     }
-    let applied = 0, missing = [];
-    const values = data.values || {};
-    const byKey = {};
-    document.querySelectorAll('input[name^="val_"]').forEach(el => {
-      byKey[el.dataset.key] = el;
-    });
-    Object.keys(values).forEach(key => {
-      const el = byKey[key];
-      if (el) {
-        el.value = values[key];
-        onValueInput(el);
-        applied++;
-      } else {
-        // 設定ファイルにしか無い項目は捨てずに知らせる
-        missing.push(key);
-      }
-    });
+    // 読み込んだ値で欄を置き換える（前の客先の値が残って混ざらないように）
+    const lines = [];
+    const add = v => { v = String(v == null ? '' : v).trim(); if (v && !lines.includes(v)) lines.push(v); };
+    (data.literal || []).forEach(v => String(v == null ? '' : v).split(/\r?\n/).forEach(add));
+    Object.keys(data.values || {}).forEach(key => String(data.values[key] == null ? '' : data.values[key]).split(/\r?\n/).forEach(add));
+    const box = document.getElementById('literalValues');
+    box.value = lines.join('\n');
+    onValueInput(box);
+    const applied = lines.length;
     const patterns = data.patterns || {};
     document.querySelectorAll('input[name^="pat_"]').forEach(el => {
       if (Object.prototype.hasOwnProperty.call(patterns, el.dataset.key)) {
@@ -578,9 +558,7 @@ function importSettings(input) {
       .filter(c => c.value && !seen.has(c.value) && seen.add(c.value));
     renderAutoScanList();
 
-    let msg = '読み込みました（入力値 ' + applied + '件／検出候補 ' + savedCandidates.length + '件）';
-    if (missing.length) msg += ' ／ 該当欄なし: ' + missing.join('、');
-    configMsg(msg, missing.length ? '#6b4a00' : '#1f7a4d');
+    configMsg('読み込みました（入力値 ' + applied + '件／検出候補 ' + savedCandidates.length + '件）', '#1f7a4d');
     input.value = '';
   };
   reader.readAsText(file, 'utf-8');
@@ -954,7 +932,7 @@ function onFileSelect(input) {
         document.getElementById('autoScanList').innerHTML =
           '<span style="font-size:12px;color:#a52a23;">検出エラー</span>';
         // 候補が出ないまま実行すると、検出されるはずの値が残る。パネルの隅だけにしない
-        showError('候補を自動検出できませんでした。検出されるはずの値は塗られません。入力欄に値を入れるか、ファイルを選び直してください: ' + e.message);
+        showError('候補を自動検出できませんでした。検出されるはずの値は塗られません。「消したい文字」に値を入れるか、ファイルを選び直してください: ' + e.message);
       } finally {
         endLoad(gen);
       }
