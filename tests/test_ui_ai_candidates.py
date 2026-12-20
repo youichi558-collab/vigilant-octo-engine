@@ -40,7 +40,8 @@ def test_ai_candidate_is_listed_and_masked(server, browser, monkeypatch, tmp_pat
         assert "AI候補: 1件を追加" in page.text_content("#aiCandNote")
         item = page.locator("#autoScanList .candidate-item", has_text="AI候補").first
         assert item.count() == 1
-        item.locator("input[type=checkbox]").check()
+        # AI候補も、ほかの候補と同じく最初からチェックが付いている（利用者の判断。漏れにくい方を取る）
+        assert item.locator("input[type=checkbox]").is_checked()
         page.click("#btnProcess")
         page.wait_for_function("() => document.getElementById('downloadLink').offsetParent !== null"
                                " || document.getElementById('errorBox').offsetParent !== null", timeout=60000)
