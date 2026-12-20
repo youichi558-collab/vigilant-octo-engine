@@ -637,4 +637,8 @@ if __name__ == "__main__":
     print(f"ブラウザで → {URL}（自動で開きます。閉じるときはこの黒い画面を閉じる）")
     if not os.environ.get("MASK_NO_BROWSER"):
         open_browser_when_ready(URL, 5000)
-    app.run(debug=False, port=5000)
+    # app.run() は立ち上げのたびに英語の「WARNING: This is a development server...」を出す。
+    # 自分の PC の中だけで使うツールには当てはまらず、不具合に見えるので、同じサーバーを注意書きなしで動かす
+    # （待ち受けは 127.0.0.1 だけ・複数の要求を並べて受ける、は app.run と同じ。操作の記録の行は今までどおり出る）
+    from werkzeug.serving import make_server
+    make_server("127.0.0.1", 5000, app, threaded=True).serve_forever()
