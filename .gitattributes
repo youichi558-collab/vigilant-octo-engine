@@ -1,0 +1,2 @@
+# Windows の .bat は CRLF で取り出す（LF のままだと、コマンドプロンプトが行を読み違えることがある）
+*.bat text eol=crlf
