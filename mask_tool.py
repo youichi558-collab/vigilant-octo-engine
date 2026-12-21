@@ -49,9 +49,69 @@ class MaskRule(NamedTuple):
     literal: bool = False
 
 
+class CountingPattern:
+    """正規表現（re.Pattern）の代わりに置いて、一致した回数を数える。
+
+    入力した値が文書の中に1か所も無かったとき（打ち間違い・書き方の違い）に、それを画面で知らせるために使う。
+    数えないと、何も消えていないのに「完了・残存なし」とだけ出る（検査は同じ値を探すので必ず「残存なし」になる）。
+    値から作り直した正規表現（タグ・列の区切りをまたぐ形）は derive で同じ数え場所につなぐ"""
+
+    def __init__(self, compiled, box=None):
+        self._p = compiled
+        self._box = box if box is not None else [0]
+
+    @property
+    def hits(self) -> int:
+        return self._box[0]
+
+    def derive(self, compiled):
+        return CountingPattern(compiled, self._box)
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
+
+    def subn(self, repl, string, count=0):
+        out = self._p.subn(repl, string, count)
+        self._box[0] += out[1]
+        return out
+
+    def sub(self, repl, string, count=0):
+        new, n = self._p.subn(repl, string, count)
+        self._box[0] += n
+        return new
+
+    def finditer(self, string, *args):
+        for m in self._p.finditer(string, *args):
+            self._box[0] += 1
+            yield m
+
+    def findall(self, string, *args):
+        out = self._p.findall(string, *args)
+        self._box[0] += len(out)
+        return out
+
+    def _one(self, m):
+        self._box[0] += 1 if m else 0
+        return m
+
+    def search(self, string, *args):
+        return self._one(self._p.search(string, *args))
+
+    def match(self, string, *args):
+        return self._one(self._p.match(string, *args))
+
+    def fullmatch(self, string, *args):
+        return self._one(self._p.fullmatch(string, *args))
+
+
+def _derived_pattern(parent, compiled):
+    """parent から作り直した正規表現。parent が数えているなら、同じ所に数える"""
+    return parent.derive(compiled) if isinstance(parent, CountingPattern) else compiled
+
+
 # ハイフン・ダッシュ類（全角/半角・長音記号を含む）。表記ゆれ許容パターンと
 # 監査用の文字正規化(_norm_char)の両方で同じ集合を使う。
-HYPHEN_CHARS = "‐‑‒–—―−ー－-"
+HYPHEN_CHARS = "‐‑‒–—―−ーｰ－-"  # 半角カナの長音「ｰ」も（トーワ ⇔ ﾄｰﾜ）
 _HYPHEN_ALT = "|".join(re.escape(ch) for ch in dict.fromkeys(HYPHEN_CHARS))
 # 全角/半角スペース（「姓　名」のように区切りに使われる。全角スペースは通常の
 # 空白文字とは別扱いされるため、単純な\sだけでは拾えない）
@@ -208,13 +268,16 @@ def tolerant_pattern(value: str) -> str:
 def _tolerant_char_parts(value: str) -> list[str]:
     parts = []
     for c in value:
+        if "\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef":
+            continue  # 値の側に付いた異体字の選択子（葛󠄀）。本文に無くても一致させる（字の後ろの選択子は別に許している）
         nc = unicodedata.normalize("NFKC", c)
         # 数字は同じ数字の全角/半角だけに一致させる（下の字幅の扱いと同じ）。以前は「どの数字でも」
         # 一致していて、20240815 と入れると同じ桁数の日付・金額まで消え、Officeの全パートの
         # 掃除では色の定義（00000000）まで書き換えてファイルを壊していた
         if c in HYPHEN_CHARS:
             parts.append(f"(?:{_HYPHEN_ALT})")
-        elif c in SPACE_CHARS:
+        elif c in SPACE_CHARS or c == "\t":
+            # 値の中の空白は、本文に無くてもよい。タブ（Excel の隣り合うセルを貼ると入る）も空白と同じ。
             # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
             parts.append(f"{_SPACE_CLASS}*")
         elif len(nc) == 1:
@@ -761,6 +824,104 @@ _OOXML_TEXT_SEGMENT = re.compile(r">([^<]+)<")
 _OOXML_ATTR_VALUE = re.compile(r'(\s[\w:.\-]+=)("([^"]*)"|\'([^\']*)\')')
 
 
+# ---- 全パートの掃除・検査で触れない「構造の値」 ----
+# 掃除は値そのものをどこでも消すが、ファイルの骨組み（セル番地・色・寸法・部品の番号・名前空間）まで書き換えると
+# 出力が開けなくなる（「A1」「11」「FF0000」と入れただけで起きていた）。骨組みの値は機密ではないので、掃除も検査も見ない。
+# 名前・説明のように自由に書ける属性は、数字だけでも必ず見る
+_XML_CELL = r"\$?[A-Za-z]{1,3}\$?[0-9]{1,7}"
+_XML_STRUCT_VALUE = re.compile(
+    r"[+\-]?[0-9]+(?:\.[0-9]+)?%?"                       # 数（寸法・番号・個数）
+    r"|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}"                      # 色
+    r"|r?Id[0-9]+"                                         # 部品の番号
+    rf"|{_XML_CELL}(?::{_XML_CELL})?(?: {_XML_CELL}(?::{_XML_CELL})?)*"   # セル番地・範囲
+    r"|(?:https?://(?:schemas\.|purl\.|www\.w3\.org)|urn:schemas)\S*"  # 名前空間
+    r"|application/[\w.+\-]+|image/[\w.+\-]+"             # 部品の種類
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+\-][0-9:]+)?"   # 保存日時（変更履歴・プロパティ）
+    r"|true|false|on|off")
+_XML_ISO_DATETIME = re.compile(r"\s*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+\-][0-9:]+)?\s*")
+_XML_FREE_ATTRS = {"name", "descr", "title", "display", "tooltip", "location", "author", "userId", "displayName",
+                   "caption", "alt", "text", "string", "label", "prompt", "error", "promptTitle", "errorTitle",
+                   "comment", "description", "summary", "uniqueName", "initials", "providerId", "altText",
+                   "lastModifiedBy", "creator", "ascii", "hAnsi", "eastAsia", "cs", "typeface", "codeName",
+                   "Target", "tgtFrame", "anchor", "docLocation", "address", "ref2"}
+# val 属性に自由な文字が入る要素（コンテンツコントロールの名前・タグ、文書変数 等）
+_XML_FREE_VAL_TAGS = {"tag", "alias", "docVar", "name", "aliases", "placeholder", "category", "description",
+                      "docPartGallery", "dataBinding", "lid", "listItem", "text", "result", "default", "statusText",
+                      "helpText", "entryMacro", "exitMacro", "format", "instrText", "pStyle", "rStyle", "tblStyle",
+                      "basedOn", "next", "link", "styleLink", "numStyleLink"}
+_XML_NUMERIC_TEXT_TAGS = {"v", "i1", "i2", "i4", "i8", "int", "uint", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "bool",
+                          "Pages", "Words", "Characters", "Lines", "Paragraphs", "TotalTime", "CharactersWithSpaces",
+                          "Slides", "Notes", "HiddenSlides", "MMClips", "DocSecurity", "AppVersion", "revision",
+                          "ScaleCrop", "LinksUpToDate", "SharedDoc", "HyperlinksChanged", "idx", "ptCount",
+                          "formatCode", "xdr:col", "col", "colOff", "row", "rowOff", "x", "y"}
+_XML_FORMULA_TAGS = {"f", "formula", "formula1", "formula2", "definedName", "oddHeader_", "sqref"}
+# 数式の中のセル番地・数（引用符の外）。「B2」「100」と入れても数式を壊さない
+_FORMULA_QUOTED = re.compile(r'"(?:[^"]|"")*"|\'(?:[^\']|\'\')*\'')
+_FORMULA_TOKEN = re.compile(rf"(?<![A-Za-z0-9_.\u3040-\u9fff]){_XML_CELL}(?![A-Za-z0-9_(\u3040-\u9fff])"
+                            r"|(?<![A-Za-z0-9_.\u3040-\u9fff\-])[0-9]+(?:\.[0-9]+)?(?![A-Za-z0-9_\u3040-\u9fff\-])")
+
+
+def _xml_local(name: str) -> str:
+    return name.rsplit(":", 1)[-1]
+
+
+def _xml_attr_is_structural(tag: str, attr: str, value: str) -> bool:
+    """属性の値が骨組み（機密の入らない決まった形）か。tag・attr は接頭辞つきの名前"""
+    if attr == "xmlns" or attr.startswith("xmlns:") or attr.startswith("xml:") or attr.startswith("mc:"):
+        return True
+    a = _xml_local(attr)
+    if a in _XML_FREE_ATTRS or (a == "val" and _xml_local(tag) in _XML_FREE_VAL_TAGS):
+        return False
+    return bool(_XML_STRUCT_VALUE.fullmatch(value))
+
+
+def _xml_text_is_structural(tag: str, value: str) -> bool:
+    """要素の文字が骨組みか（数値のセルの中身・共有文字列の番号・個数のプロパティ）"""
+    if _XML_ISO_DATETIME.fullmatch(value):
+        return True  # 作成日時・更新日時（「12」と入れてプロパティの日時を壊さない）
+    return _xml_local(tag) in _XML_NUMERIC_TEXT_TAGS and bool(re.fullmatch(r"\s*[+\-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?\s*", value))
+
+
+def _formula_free_parts(formula: str) -> list[tuple[str, bool]]:
+    """数式を (文字, 触れてよいか) に分ける。引用符の中（文字列・シート名）は触れてよい。外のセル番地・数は触れない"""
+    out, pos = [], 0
+    for q in _FORMULA_QUOTED.finditer(formula):
+        for chunk, lo in ((formula[pos:q.start()], pos),):
+            last = 0
+            for t in _FORMULA_TOKEN.finditer(chunk):
+                out.append((chunk[last:t.start()], True))
+                out.append((t.group(0), False))
+                last = t.end()
+            out.append((chunk[last:], True))
+        out.append((q.group(0), True))
+        pos = q.end()
+    chunk, last = formula[pos:], 0
+    for t in _FORMULA_TOKEN.finditer(chunk):
+        out.append((chunk[last:t.start()], True))
+        out.append((t.group(0), False))
+        last = t.end()
+    out.append((chunk[last:], True))
+    return [(c, ok) for c, ok in out if c]
+
+
+def apply_rules_formula(formula: str, rules: list) -> tuple[str, int]:
+    """数式にルールを当てる。引用符の外のセル番地・数には触れない（「B2」と入れて =B2+B3 を壊さない）"""
+    new, n = "", 0
+    for chunk, ok in _formula_free_parts(formula):
+        if ok:
+            chunk, k = apply_rules(chunk, rules)
+            n += k
+        new += chunk
+    return new, n
+
+
+def _xml_tag_before(xml: str, pos: int) -> str:
+    """pos の直前にあるタグの名前（閉じタグなら空）"""
+    lt = xml.rfind("<", 0, pos)
+    m = re.match(r"<([\w:.\-]+)", xml[lt:lt + 80]) if lt >= 0 else None
+    return m.group(1) if m else ""
+
+
 def _is_ooxml_text_part(name: str) -> bool:
     return name.lower().endswith((".xml", ".rels", ".vml"))
 
@@ -823,24 +984,45 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
     def text_repl(m):
         nonlocal total
         raw = m.group(1)
-        new, n = apply_rules(html.unescape(raw), rules)
+        tag = _xml_tag_before(xml, m.start() + 1)
+        plain = html.unescape(raw)
+        if _xml_text_is_structural(tag, plain):
+            return m.group(0)   # 数値のセルの中身・共有文字列の番号（「11」と入れても壊さない）
+        if _xml_local(tag) in _XML_FORMULA_TAGS:
+            new, n = apply_rules_formula(plain, rules)  # 数式: 引用符の外のセル番地・数には触れない
+        else:
+            new, n = apply_rules(plain, rules)
         if not n:
             return m.group(0)
         total += n
         return ">" + escape(new) + "<"
 
+    cur_tag = [""]
+
     def attr_repl(m):
         nonlocal total
         quote = m.group(2)[0]
         raw = m.group(3) if m.group(3) is not None else m.group(4)
-        new, n = apply_rules(html.unescape(raw), rules)
+        plain = html.unescape(raw)
+        attr = m.group(1).strip()[:-1]
+        if _xml_attr_is_structural(cur_tag[0], attr, plain):
+            return m.group(0)   # セル番地・色・寸法・部品の番号・名前空間
+        new, n = apply_rules(plain, rules)
         if not n:
+            return m.group(0)
+        # 決まった語を入れる属性（w:val="auto" t="s"）: 英数字だけの1語は、語の全体が値のときだけ書き換える
+        # （「a」と入れて auto の a を消すと開けなくなる）。自由に書ける属性はいつでも書き換える
+        a = _xml_local(attr)
+        free = a in _XML_FREE_ATTRS or (a == "val" and _xml_local(cur_tag[0]) in _XML_FREE_VAL_TAGS)
+        if not free and re.fullmatch(r"[A-Za-z0-9_]+", plain) and (len(plain) < 3 or re.search(r"[A-Za-z0-9]", new)):
             return m.group(0)
         total += n
         return m.group(1) + quote + escape(new, {'"': "&quot;", "'": "&apos;"}) + quote
 
     # 属性はタグの中だけを対象にする（文字の中の「x="..."」に誤って反応しない）
     def tag_repl(m):
+        t = re.match(r"<([\w:.\-]+)", m.group(0))
+        cur_tag[0] = t.group(1) if t else ""
         return _OOXML_ATTR_VALUE.sub(attr_repl, m.group(0))
 
     xml = re.sub(r"<[^<>!?][^<>]*>", tag_repl, xml)
@@ -2313,17 +2495,33 @@ def _iter_ooxml_all_part_texts(source):
                 raw = z.read(name)
                 decoded = _decode_xml_part(raw)
                 xml = decoded[0] if decoded else raw.decode("utf-8", "replace")
-                texts = [html.unescape(t) for t in _OOXML_TEXT_SEGMENT.findall(xml)]
+                # 骨組みの値（セル番地・色・寸法・数値のセルの中身・数式の中のセル番地）は見ない（掃除と同じ決まり）
+                texts, joined_segments = [], []
+                for sm in _OOXML_TEXT_SEGMENT.finditer(xml):
+                    tname = _xml_tag_before(xml, sm.start() + 1)
+                    plain = html.unescape(sm.group(1))
+                    if _xml_text_is_structural(tname, plain):
+                        continue
+                    if _xml_local(tname) in _XML_FORMULA_TAGS:
+                        plain = " ".join(c for c, ok in _formula_free_parts(plain) if ok)
+                        texts.append(plain)
+                        continue
+                    texts.append(plain)
+                    joined_segments.append(sm.group(1))
                 for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
+                    tm = re.match(r"<([\w:.\-]+)", tag)
+                    tname = tm.group(1) if tm else ""
                     for m in _OOXML_ATTR_VALUE.finditer(tag):
-                        texts.append(html.unescape(m.group(3) if m.group(3) is not None else m.group(4)))
+                        aval = html.unescape(m.group(3) if m.group(3) is not None else m.group(4))
+                        if not _xml_attr_is_structural(tname, m.group(1).strip()[:-1], aval):
+                            texts.append(aval)
                 # Base64 の形で入った値（vt:blob・o:gfxdata 等）も戻して調べる
                 texts += _xml_b64_readings(xml)
                 # タグで分割された値も見つかるよう、文字は連結しても調べる
                 # 文字の要素（w:t・a:t・t 等）だけをつないだ形も（図形の位置など数字の要素が間に入ると、2つの
                 # テキストボックス・図形に分けた「鈴木」「一郎」がつながらない。128周目）
                 runs = html.unescape("".join(_OOXML_RUN_TEXT.findall(xml)))
-                yield name, "\n".join(texts) + "\n" + "".join(_OOXML_TEXT_SEGMENT.findall(xml)) + "\n" + runs
+                yield name, "\n".join(texts) + "\n" + "".join(joined_segments) + "\n" + runs
     except (zipfile.BadZipFile, OSError):
         return
 
@@ -2903,7 +3101,7 @@ def _apply_markup_rules(text: str, rules: list[MaskRule], markdown: bool = False
             .replace(re.escape("&"), "(?:&amp;|&)")
         if not markdown:  # 最後の文字の後ろのルビの読み（<ruby>一郎<rt>いちろう</rt>）も一緒に消す
             src = f"(?:{src})(?:{_RUBY_READING_RE.pattern})*"
-        pat = re.compile(src, re.S)
+        pat = _derived_pattern(rule.pattern, re.compile(src, re.S))
 
         def repl(m, label=rule.label):
             out, placed = [], False
@@ -3274,7 +3472,7 @@ def _csv_split_rules(rules: list[MaskRule], sep: str = _CSV_SEP) -> list[MaskRul
             continue
         pat = r.pattern.pattern.replace(joiner, f"{_VS_OPT}(?:{sep}|{_SPACE_CLASS}*)")
         try:
-            out.append(MaskRule(pattern=re.compile(pat), label=r.label, literal=True))
+            out.append(MaskRule(pattern=_derived_pattern(r.pattern, re.compile(pat)), label=r.label, literal=True))
         except re.error:
             continue
     return out
@@ -4219,12 +4417,19 @@ _CUSTOMER_LABEL_ONLY = re.compile("(?:[御ごお])?(?:" + "|".join(_CUSTOMER_WOR
 _CUSTOMER_AFTER_COLON = re.compile(
     rf"{_CUSTOMER_LABEL}[ 　]*[：:】\]］〕][ 　\t]*((?:(?![ 　]{{2,}})[^\n\r\t、。：:]){{2,40}})")
 _CUSTOMER_AFTER_SPACE = re.compile(
-    rf"(?m)(?:^|[ 　]{{2,}}|\t|[|｜])[ 　]*{_CUSTOMER_LABEL}(?:[ 　\t]+|[ 　]*\n[ 　]*)([^\s　、。：:,，|｜]{{2,30}})(?=[ 　\t]|$)")
+    # 見出しの前は、行の先頭・タブ・縦線か、2つ以上の空白。空白の並びを取り直さないよう、直前の2字だけを見る
+    # （以前は「[ 　]{2,}…[ 　]*」で、空白が長く続くと並びの長さの3乗の時間がかかった）
+    rf"(?m)(?:^|(?<=[\t|｜])|(?<=[ 　\t|｜][ 　])|(?<=^[ 　])){_CUSTOMER_LABEL}"
+    rf"(?:[ 　\t]{{1,40}}|[ 　]{{0,40}}\n[ 　]{{0,40}})([^\s　、。：:,，|｜]{{2,30}})(?=[ 　\t]|$)")
 # 見出しの後ろに続いても会社の名前ではない語（別の見出し・文の続き）
 _NOT_COMPANY_HEAD = re.compile(
     r"(?:支給|仕様|承認|立会|検収|都合|指定|手配|情報|図面|資料|対応|訪問|打合|提出|納入|納品|確認|要求|要望|希望|コード|番号"
     r"|住所|所在|担当|連絡|一覧|リスト|工場|現場|未定|同上|同左|別紙|各社|複数|不明|案件|件名|工事|納期|数量|品名|型式|形式"
     r"|金額|単価|備考|日付|向け|都道府県|名称|区分|種別|分類|業種|略称|部署|役職|氏名|電話|郵便|ＴＥＬ|ＦＡＸ|TEL|FAX|No|NO|ｎｏ"
+    # 台帳・一覧表の見出しによく並ぶ語（「客先 | 機種 | 台数 | 納期」）
+    r"|見積|有効期限|期限|機種|機番|製番|工番|型番|品番|品目|用途|地区|地域|台数|個数|員数|単位|材質|規格|寸法|重量|価格"
+    r"|合計|小計|総計|税込|税抜|消費税|値引|摘要|記事|状態|進捗|年度|年月|月日|日時|時刻|種類|メール|ＵＲＬ|URL|url|Email|E-mail"
+    r"|図番|注番|受注|発注|出荷|請求|支払|入金|検査|決裁|宛先|送付|回答|質問|目的|理由|原因|対策|結果|評価|判定|優先|改訂|版数"
     r"|にて|より|から|まで|への|での|との|および|及び|または|又は|の[一-龥ぁ-ん])")
 _NOT_COMPANY_BODY = re.compile(r"により|について|として|ください|します|しました|する|した|です|ます|であ|の件|のため|こと"
                                # 語と語をつなぐ助詞（「標準仕様に準拠」「既設設備との取り合い」）。「あけぼの食品」の『の』は見ない
@@ -4283,6 +4488,16 @@ def _customer_label_candidates(text: str) -> list[str]:
             out.append(v)
     for m in _CUSTOMER_AFTER_SPACE.finditer(text):
         v = _customer_name_ok(m.group(1))
+        if v and "\n" not in m.group(0):
+            # 見出しの行（「客先 機種 台数」の下に「トーワ A-100 2」）: 同じ位置の下の語が名前で、右隣の下にも語があるなら、
+            # 右隣は別の見出し。下の語を採る（表・PDF の位置での決まりと同じ）
+            ls = text.rfind("\n", 0, m.start()) + 1
+            le = text.find("\n", m.end())
+            le = len(text) if le < 0 else le
+            k = len(text[ls:m.start(1)].split())          # 右隣の語が、行の何番目か
+            nxt = text[le + 1:le + 400].split("\n", 1)[0].split()
+            if k >= 1 and len(nxt) > k and _customer_name_ok(nxt[k - 1]):
+                v = _customer_name_ok(nxt[k - 1])
         if v and v not in out:
             out.append(v)
     return out
@@ -4335,19 +4550,26 @@ def _pdf_customer_neighbours(page) -> list[str]:
             lab = {"x0": row[i]["x0"], "x1": row[hit]["x1"], "y0": min(c["y0"] for c in row[i:hit + 1]),
                    "y1": max(c["y1"] for c in row[i:hit + 1])}
             h = max(lab["y1"] - lab["y0"], 1.0)
-            name = ""
-            if hit + 1 < len(row):     # 右隣。すぐ続く文字（「瑞穂野ケミカル」「株式会社」）はつなぐ
+            def under(box):  # すぐ下（見出しの高さの2.5倍まで）で、左右が重なる文字のうち一番上
+                found = [c for c in items if c["y0"] >= box["y1"] - 0.3 * h and c["y0"] - box["y1"] < 2.5 * h
+                         and c["x0"] < box["x1"] and c["x1"] > box["x0"] - h]
+                return min(found, key=lambda c: c["y0"]) if found else None
+
+            name, parts = "", []
+            # 右隣。見出しの高さの15倍より離れた文字は隣ではない。すぐ続く文字（「瑞穂野ケミカル」「株式会社」）はつなぐ
+            if hit + 1 < len(row) and row[hit + 1]["x0"] - lab["x1"] <= 15 * h:
                 parts = [row[hit + 1]]
                 for c in row[hit + 2:]:
                     if c["x0"] - parts[-1]["x1"] > 1.5 * h:
                         break
                     parts.append(c)
+            b = under(lab)
+            below = _customer_name_ok(b["t"]) if b else ""
+            if below and parts and under(parts[0]):
+                name = below           # 見出しの行（「客先 機種 台数」の下に値が並ぶ）: 右隣は別の見出し
+            elif parts:
                 name = _customer_name_ok(" ".join(c["t"] for c in parts)) or _customer_name_ok(parts[0]["t"])
-            if not name:               # 右が無い・見出しの語（見出しの行）なら、すぐ下
-                below = [c for c in items if c["y0"] >= lab["y1"] - 0.3 * h and c["y0"] - lab["y1"] < 2.5 * h
-                         and c["x0"] < lab["x1"] and c["x1"] > lab["x0"] - h]
-                if below:
-                    name = _customer_name_ok(min(below, key=lambda c: c["y0"])["t"])
+            name = name or below       # 右が無い・右が見出しの語なら、すぐ下
             if name and name not in out:
                 out.append(name)
             i = hit + 1
@@ -4382,7 +4604,7 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
                             out.append({"value": tok, "label": "個人名(担当の列)"})
                 elif 2 <= len(v) <= 40 and not re.fullmatch(r"[\d\W_]+", v) and v not in _NOT_PERSON_WORDS \
                         and re.sub(r"[ 　]", "", v) not in _NOT_PERSON_WORDS and not _GENERIC_ONLY.fullmatch(v) \
-                        and not _is_customer_header(v) \
+                        and not _is_customer_header(v) and _customer_name_ok(v) \
                         and v not in _MAKER_NAMES and v not in seen:
                     seen.add(v)
                     out.append({"value": v, "label": "会社名(客先の列)"})
@@ -4393,12 +4615,16 @@ def table_column_candidates(rows: list[list[str]]) -> list[dict]:
         for col, h in enumerate(row):
             if not _is_customer_header(h):
                 continue
-            right = next((c for c in row[col + 1:] if isinstance(c, str) and c.strip()), None)
-            v = _customer_name_ok(right) if right and "\n" not in right.strip() else ""
-            if not v:
-                below = next((r[col] for r in rows[ri + 1:ri + 4]
-                              if col < len(r) and isinstance(r[col], str) and r[col].strip()), None)
-                v = _customer_name_ok(below) if below and "\n" not in below.strip() else ""
+            rcol = next((k for k in range(col + 1, len(row)) if isinstance(row[k], str) and row[k].strip()), None)
+            right = row[rcol] if rcol is not None else None
+            brow = next((r for r in rows[ri + 1:ri + 4]
+                         if col < len(r) and isinstance(r[col], str) and r[col].strip()), None)
+            below = _customer_name_ok(brow[col]) if brow is not None and "\n" not in brow[col].strip() else ""
+            # 見出しの行（「客先 | 機種 | 台数」）: すぐ下が名前で、右隣の下にも値がある。右隣は別の見出しなので下を採る
+            if below and rcol is not None and rcol < len(brow) and brow[rcol] not in (None, ""):
+                v = below
+            else:
+                v = (_customer_name_ok(right) if right and "\n" not in right.strip() else "") or below
             if v and v not in _MAKER_NAMES and v not in seen:
                 seen.add(v)
                 out.append({"value": v, "label": "会社名(客先の欄)"})
@@ -4976,6 +5202,14 @@ def audit_file(filename: str, raw: bytes, literal_texts: list[str] | None = None
     elif suffix in IMAGE_SUFFIXES:
         return audit_image(raw, literal_texts)
     return []
+
+
+def _pdf_search(page, needle: str, drop_flags: int = 0) -> list:
+    """ページの文字の検索。行末のハイフンをつなぐ既定の動き（TEXT_DEHYPHENATE）は使わない。
+    使うと、行末が半角「-」の行（表の空欄の「-」・型式の途中）より後ろで、返る位置が数文字ずれ、
+    値の一部が塗られずに見えたまま残る（マスク後検査は文字が欠けているので気づかない）"""
+    import fitz
+    return page.search_for(needle, flags=fitz.TEXTFLAGS_SEARCH & ~fitz.TEXT_DEHYPHENATE & ~drop_flags)
 
 
 def _redact_text_occurrences(page, targets: list[str], generalize: bool = False) -> int:
@@ -6968,7 +7202,7 @@ def mask_pdf(
         matched_strings.update(_encoded_tokens_matching(page_text, rules))
         page_chars = _page_char_rects(page) if matched_strings else []
         for s in matched_strings:
-            for rect in page.search_for(s):
+            for rect in _pdf_search(page, s):
                 # 行間が詰まっていると、文字の枠どおりの範囲では上下の行の文字まで取り除く
                 page.add_redact_annot(_fit_redact_rect(rect, page_chars), fill=(0, 0, 0))
                 total += 1
@@ -6977,7 +7211,7 @@ def mask_pdf(
         sorted_text = page.get_text(sort=True)
         if sorted_text != page_text:
             visual_only = {m.group() for rule in rules for m in rule.pattern.finditer(sorted_text)}
-            visual_only = {v for v in visual_only if v.strip() and not page.search_for(v)}
+            visual_only = {v for v in visual_only if v.strip() and not _pdf_search(page, v)}
             if visual_only:
                 total += _redact_text_occurrences(page, sorted(visual_only))
         # 切り抜きの形（クリップ）の外に置かれて見えない文字。既定の取り出しでは出てこない。
@@ -6988,9 +7222,9 @@ def mask_pdf(
             for rule in rules:
                 for m in rule.pattern.finditer(hidden_text):
                     hidden_strings.add(m.group())
-            shown = [r for s in matched_strings for r in page.search_for(s)]
+            shown = [r for s in matched_strings for r in _pdf_search(page, s)]
             for s in hidden_strings:
-                for rect in page.search_for(s, flags=fitz.TEXTFLAGS_SEARCH & ~fitz.TEXT_MEDIABOX_CLIP):
+                for rect in _pdf_search(page, s, fitz.TEXT_MEDIABOX_CLIP):
                     if any(abs(rect & v) > 0.5 * abs(rect) for v in shown if v.intersects(rect)):
                         continue
                     page.add_redact_annot(rect, fill=False)
@@ -7311,11 +7545,59 @@ def _drop_masked_ruby_readings(nodes: list) -> None:
                 t.text = ""
 
 
+def _tracked_kind(node) -> str:
+    """文字要素が変更履歴のどちらか: "del"（削除・移動元。最終版には無い）/ "ins"（挿入・移動先。元の版には無い）/ ""。"""
+    tag = getattr(node, "tag", None)
+    if not isinstance(tag, str):
+        return ""  # XML の要素ではない（Excel のセルを文字要素の代わりに渡す場合）
+    tag = tag.rsplit("}", 1)[-1]
+    if tag == "delText":
+        return "del"
+    parent = node.getparent()
+    while parent is not None:
+        t = parent.tag.rsplit("}", 1)[-1] if isinstance(parent.tag, str) else ""
+        if t in ("del", "moveFrom"):
+            return "del"
+        if t in ("ins", "moveTo"):
+            return "ins"
+        if t in ("p", "txbxContent", "body"):
+            break
+        parent = parent.getparent()
+    return ""
+
+
+def _tracked_views(nodes: list) -> list[list]:
+    """変更履歴のある文字の並びを、最終版（削除を除く）と元の版（挿入を除く）に分けて返す。履歴が無ければ空。
+    全部をつないだ並びは「霧島興工業」のようにどちらの版にも無い文字になり、名前の途中に履歴があると一致しない"""
+    kinds = [_tracked_kind(n) for n in nodes]
+    if not any(kinds):
+        return []
+    views = []
+    if "del" in kinds:
+        views.append([n for n, k in zip(nodes, kinds) if k != "del"])
+    if "ins" in kinds:
+        views.append([n for n, k in zip(nodes, kinds) if k != "ins"])
+    return [v for v in views if v]
+
+
 def _paragraph_text(p_element) -> str:
-    return "".join(n.text or "" for n in _paragraph_text_nodes(p_element))
+    nodes = _paragraph_text_nodes(p_element)
+    text = "".join(n.text or "" for n in nodes)
+    # 変更履歴があれば、最終版・元の版の並びも（検査・候補が、画面に見える並びで値を見つけられるように）
+    for view in _tracked_views(nodes):
+        text += "\n" + "".join(n.text or "" for n in view)
+    return text
 
 
 def _replace_in_text_nodes(nodes: list, rules: list[MaskRule], preserve_space: bool = True) -> int:
+    """文字要素の並びにルールを当てる。変更履歴（挿入・削除）があれば、最終版・元の版の並びにも当てる"""
+    total = _replace_in_text_nodes_1(nodes, rules, preserve_space)
+    for view in _tracked_views(nodes):
+        total += _replace_in_text_nodes_1(view, rules, preserve_space)
+    return total
+
+
+def _replace_in_text_nodes_1(nodes: list, rules: list[MaskRule], preserve_space: bool = True) -> int:
     """文字要素の並びを1つの文字列とみなしてルールを適用し、変わった部分だけを書き戻す。
 
     一致した値は「値の先頭がある要素」に1つのラベルとして入れ、後続の要素からは
@@ -8580,7 +8862,9 @@ def _iter_xlsx_all_texts(source):
                         # 数式の文字そのものと、文字列定数を連結したもの
                         # （キャッシュが無くても数式の中に書かれた値は見つかる）
                         if isinstance(cell.value, str):
-                            yield ws.title, cell.coordinate, cell.value, True
+                            # セル番地・数（=B2+B3 の B2）は値ではないので、検査・候補には出さない
+                            yield ws.title, cell.coordinate, \
+                                " ".join(c for c, ok in _formula_free_parts(cell.value) if ok), True
                             joined = _formula_string_literals(cell.value)
                             if joined.strip():
                                 yield ws.title, cell.coordinate, joined, True
@@ -8589,8 +8873,12 @@ def _iter_xlsx_all_texts(source):
                         if isinstance(val, str) and val.strip():
                             yield ws.title, cell.coordinate, val, False
                         elif _xlsx_number_text(val):  # 数値のセル（表示形式を付けた表示も）
-                            shown = _xlsx_display_number(val, cell.number_format)
-                            yield ws.title, cell.coordinate, _xlsx_number_text(val) + (f"\n{shown}" if shown else ""), False
+                            shown, more = _xlsx_shown_texts(val, cell.number_format)
+                            yield ws.title, cell.coordinate, "\n".join([_xlsx_number_text(val)] + shown + more), False
+                        elif val is not None and not isinstance(val, (str, bool)):  # 日付・時刻のセル
+                            shown, more = _xlsx_shown_texts(val, cell.number_format)
+                            if shown or more:
+                                yield ws.title, cell.coordinate, "\n".join(shown + more), False
                     # セルのメモ（コメント）。セル値とは別に保持されるため
                     # セルだけ見ていると氏名が残る。
                     comment = getattr(cell, "comment", None)
@@ -8670,7 +8958,7 @@ def _mask_formula_cell(cell, ws_cached, rules: list[MaskRule]) -> int:
     if formula is None:
         return 0
     joined = _formula_string_literals(formula)
-    new_formula, n = apply_rules(formula, rules)
+    new_formula, n = apply_rules_formula(formula, rules)
     if n:
         cell.value = new_formula
         return n
@@ -8954,6 +9242,238 @@ def _xlsx_display_number(val, fmt) -> str:
     return "".join(out)
 
 
+# ---- 表示形式つきの日付・数値（セルの中身は数で、画面には 1985/4/12・1,234,567・¥1,234,567 と出る）----
+# 利用者は画面に見えるとおりに入れるので、見える形にして照合する。以前は桁区切り・小数・％・日付を扱わず、
+# 生年月日や契約金額が素通りして「残存なし」になっていた
+
+_ERAS = ((2019, 5, 1, "令和", "令", "R"), (1989, 1, 8, "平成", "平", "H"), (1926, 12, 25, "昭和", "昭", "S"),
+         (1912, 7, 30, "大正", "大", "T"), (1868, 1, 25, "明治", "明", "M"))
+_WEEK_JA = "月火水木金土日"
+_WEEK_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_MONTH_EN = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+             "November", "December")
+
+
+def _era_of(y: int, mo: int, d: int):
+    for ey, em, ed, name, short, letter in _ERAS:
+        if (y, mo, d) >= (ey, em, ed):
+            return name, short, letter, y - ey + 1
+    return None
+
+
+def _xlsx_format_date(val, fmt) -> str:
+    """日付・時刻のセルを、表示形式どおりの文字にする（yyyy/m/d・yyyy"年"m"月"d"日"・ggge"年"…・h:mm 等）。作れなければ空"""
+    import datetime as _dt
+    if not isinstance(fmt, str) or fmt in ("General", "@"):
+        return ""
+    y = getattr(val, "year", None)
+    mo, d = getattr(val, "month", None), getattr(val, "day", None)
+    h, mi, sec = getattr(val, "hour", 0), getattr(val, "minute", 0), getattr(val, "second", 0)
+    toks, i, sect = [], 0, fmt.split(";")[0]
+    low = sect.lower()
+    while i < len(sect):
+        c = sect[i]
+        if c == '"':
+            j = sect.find('"', i + 1)
+            if j < 0:
+                return ""
+            toks.append(("lit", sect[i + 1:j]))
+            i = j + 1
+        elif c == "\\" and i + 1 < len(sect):
+            toks.append(("lit", sect[i + 1]))
+            i += 2
+        elif c == "[":
+            j = sect.find("]", i)
+            if j < 0:
+                return ""
+            i = j + 1
+        elif c in "_*":
+            i += 2
+        elif low.startswith("am/pm", i):
+            toks.append(("ampm", "AM/PM"))
+            i += 5
+        elif c.lower() in "ymdhsgea":
+            j = i
+            while j < len(sect) and sect[j].lower() == c.lower():
+                j += 1
+            toks.append((c.lower(), j - i))
+            i = j
+        elif c in "0#?" or c == "%":
+            return ""  # 数の形式
+        else:
+            toks.append(("lit", c))
+            i += 1
+    if not any(k in "ymdhsge" for k, _ in toks if k not in ("lit", "ampm")):
+        return ""
+    has_ampm = any(k == "ampm" for k, _ in toks)
+    era = _era_of(y, mo, d) if y is not None else None
+    out = []
+    for n, (k, v) in enumerate(toks):
+        if k == "lit":
+            out.append(v)
+        elif k == "ampm":
+            out.append("AM" if h < 12 else "PM")
+        elif k == "y" and y is not None:
+            out.append(f"{y % 100:02d}" if v <= 2 else str(y))
+        elif k == "m":
+            # 「h:mm」「mm:ss」の m は分
+            prev = next((t for t in reversed(toks[:n]) if t[0] != "lit"), None)
+            nxt = next((t for t in toks[n + 1:] if t[0] != "lit"), None)
+            if (prev and prev[0] == "h") or (nxt and nxt[0] == "s"):
+                out.append(f"{mi:02d}" if v >= 2 else str(mi))
+            elif mo is None:
+                return ""
+            elif v >= 4:
+                out.append(_MONTH_EN[mo - 1])
+            elif v == 3:
+                out.append(_MONTH_EN[mo - 1][:3])
+            else:
+                out.append(f"{mo:02d}" if v == 2 else str(mo))
+        elif k == "d" and d is not None:
+            wd = _dt.date(y, mo, d).weekday()
+            out.append(_WEEK_EN[wd] if v >= 4 else _WEEK_EN[wd][:3] if v == 3 else f"{d:02d}" if v == 2 else str(d))
+        elif k == "a" and y is not None:
+            wd = _dt.date(y, mo, d).weekday()
+            out.append(_WEEK_JA[wd] + ("曜日" if v >= 4 else ""))
+        elif k == "h":
+            hh = (h % 12 or 12) if has_ampm else h
+            out.append(f"{hh:02d}" if v >= 2 else str(hh))
+        elif k == "s":
+            out.append(f"{sec:02d}" if v >= 2 else str(sec))
+        elif k == "g" and era:
+            out.append(era[0] if v >= 3 else era[1] if v == 2 else era[2])
+        elif k == "e" and era:
+            out.append(f"{era[3]:02d}" if v >= 2 else str(era[3]))
+        else:
+            return ""
+    return "".join(out)
+
+
+def _xlsx_date_variants(val) -> list[str]:
+    """日付のセルの、よくある見え方。表示形式が「既定の日付」（PC の設定で見え方が変わる）でも照合できるように並べる"""
+    y, mo, d = getattr(val, "year", None), getattr(val, "month", None), getattr(val, "day", None)
+    if y is None:
+        h, mi, sec = val.hour, val.minute, val.second
+        return [f"{h}:{mi:02d}", f"{h:02d}:{mi:02d}", f"{h}:{mi:02d}:{sec:02d}", f"{h:02d}:{mi:02d}:{sec:02d}"]
+    out = [f"{y}/{mo}/{d}", f"{y}/{mo:02d}/{d:02d}", f"{y}-{mo:02d}-{d:02d}", f"{y}-{mo}-{d}", f"{y}年{mo}月{d}日",
+           f"{y}.{mo}.{d}", f"{y}.{mo:02d}.{d:02d}", f"{y % 100:02d}/{mo}/{d}", f"{y % 100:02d}/{mo:02d}/{d:02d}",
+           f"{mo}/{d}/{y}", f"{mo:02d}/{d:02d}/{y}", f"{mo}月{d}日", f"{mo}/{d}", f"{y}年{mo}月"]
+    era = _era_of(y, mo, d)
+    if era:
+        name, _short, letter, n = era
+        ny = "元" if n == 1 else str(n)
+        out += [f"{name}{ny}年{mo}月{d}日", f"{name}{n}年{mo}月{d}日", f"{letter}{n}.{mo}.{d}", f"{letter}{n}/{mo}/{d}",
+                f"{letter}{n:02d}.{mo:02d}.{d:02d}"]
+    h, mi, sec = getattr(val, "hour", 0), getattr(val, "minute", 0), getattr(val, "second", 0)
+    if h or mi or sec:
+        out = [f"{o} {t}" for o in out[:5] for t in (f"{h}:{mi:02d}", f"{h:02d}:{mi:02d}", f"{h}:{mi:02d}:{sec:02d}")] + out
+    return list(dict.fromkeys(out))
+
+
+def _xlsx_format_number(val, fmt) -> str:
+    """数値のセルを、桁区切り・小数・通貨・％の表示形式どおりの文字にする（#,##0・"¥"#,##0・0.0%・#,##0"円"）。
+    数字の間に文字が入る形式（000-0000）は _xlsx_display_number が扱う。作れなければ空"""
+    from decimal import ROUND_HALF_UP, Decimal
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not isinstance(fmt, str) or fmt in ("General", "@"):
+        return ""
+    sect, i = fmt.split(";")[0], 0
+    pre, post, digits, seen_digit, closed = [], [], "", False, False
+    while i < len(sect):
+        c = sect[i]
+        lit = None
+        if c == '"':
+            j = sect.find('"', i + 1)
+            if j < 0:
+                return ""
+            lit, i = sect[i + 1:j], j + 1
+        elif c == "\\" and i + 1 < len(sect):
+            lit, i = sect[i + 1], i + 2
+        elif c == "[":
+            j = sect.find("]", i)
+            if j < 0:
+                return ""
+            cur = re.match(r"\[\$([^\-\]]*)", sect[i:j + 1])   # [$¥-411] の通貨記号
+            lit, i = (cur.group(1) if cur else ""), j + 1
+        elif c in "_*":
+            i += 2
+            continue
+        elif c in "0#?.,":
+            if closed:
+                return ""  # 数字の間に文字が入る形式
+            digits += c
+            seen_digit = True
+            i += 1
+            continue
+        elif c in "Ee" or c.lower() in "ymdhs" or c == "/":
+            return ""
+        else:
+            lit, i = c, i + 1
+        if lit:
+            if seen_digit:
+                closed = True
+                post.append(lit)
+            else:
+                pre.append(lit)
+    if not re.search(r"[0#?]", digits):
+        return ""
+    scale = len(digits) - len(digits.rstrip(","))          # 末尾の「,」は千単位
+    digits = digits.rstrip(",")
+    int_part, _, dec_part = digits.partition(".")
+    grouping = "," in int_part
+    decimals = len(re.findall(r"[0#?]", dec_part))
+    num = Decimal(str(val))
+    if "%" in "".join(pre + post):
+        num *= 100
+    num /= Decimal(1000) ** scale
+    q = abs(num).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    text = f"{q:,.{decimals}f}" if grouping else f"{q:.{decimals}f}"
+    min_int = int_part.count("0")
+    whole, dot, frac = text.partition(".")
+    if len(whole.replace(",", "")) < min_int:
+        whole = whole.replace(",", "").rjust(min_int, "0")
+    return ("-" if num < 0 else "") + "".join(pre) + whole + dot + frac + "".join(post)
+
+
+def _xlsx_shown_texts(val, fmt) -> tuple[list[str], list[str]]:
+    """セルの値の見え方を (表示形式どおりの文字, そのほかのよくある見え方) で返す。文字のセル・空のセルは ([], [])。
+    前者には形式ルール（電話番号の形 等）も当てる。後者は入力した値・チェックした候補だけを照合する"""
+    import datetime as _dt
+    if isinstance(val, (_dt.datetime, _dt.date, _dt.time)):
+        try:
+            shown = _xlsx_format_date(val, fmt)
+            return ([shown] if shown else []), [v for v in _xlsx_date_variants(val) if v != shown]
+        except (ValueError, TypeError):
+            return [], []
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return [], []
+    shown = [t for t in (_xlsx_display_number(val, fmt), _xlsx_format_number(val, fmt)) if t]
+    more = []
+    try:
+        if isinstance(val, int) or (isinstance(val, float) and val.is_integer() and abs(val) < 1e16):
+            if abs(val) >= 1000:
+                more.append(f"{int(val):,}")
+        elif isinstance(val, float) and abs(val) < 1e16:
+            more += [f"{val:,}"] if abs(val) >= 1000 else []
+    except (ValueError, OverflowError):
+        pass
+    return list(dict.fromkeys(shown)), [v for v in more if v not in shown]
+
+
+def _mask_shown_cell(val, fmt, rules: list) -> tuple[str, int]:
+    """日付・数値のセルを、見え方のどれかがルールに一致したらマスク後の文字にする。一致しなければ ("", 0)"""
+    shown, more = _xlsx_shown_texts(val, fmt)
+    for text in shown:
+        new, n = apply_rules(text, rules)
+        if n:
+            return new, n
+    literal_rules = [r for r in rules if r.literal]
+    for text in more:
+        new, n = apply_rules(text, literal_rules)
+        if n:
+            return new, n
+    return "", 0
+
+
 def _xlsx_number_text(val) -> str:
     """数値のセルを、表示に近い文字（4500012345.0 → 4500012345）にする。数値でなければ空"""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -9216,14 +9736,20 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
                         # 発注番号・製造番号を数値として入れたセル。一致したら文字列のセルにする
                         # （数値の欄に《マスク》を書くと Excel が開けなくなる）
                         new_val, n = apply_rules(_xlsx_number_text(val), rules)
-                        # 表示形式で区切りを付けた数値（郵便番号 000-0000・電話番号）は、表示の形でも照合する
-                        shown = _xlsx_display_number(val, cell.number_format)
-                        if not n and shown:
-                            new_val, n = apply_rules(shown, rules)
+                        # 表示形式で区切り・通貨・％を付けた数値（郵便番号 000-0000・1,234,567・¥1,234,567）は、
+                        # 表示の形でも照合する
+                        if not n:
+                            new_val, n = _mask_shown_cell(val, cell.number_format, rules)
                         if n:
                             cell.value = new_val
-                            if shown:
-                                cell.number_format = "General"
+                            cell.number_format = "General"
+                            total += n
+                    elif val is not None and not isinstance(val, (str, bool)):
+                        # 日付・時刻のセル（生年月日・契約日）。見える形（1985/4/12・昭和60年4月12日）で照合する
+                        new_val, n = _mask_shown_cell(val, cell.number_format, rules)
+                        if n:
+                            cell.value = new_val
+                            cell.number_format = "General"
                             total += n
 
                 # セルのメモ（コメント）はセル値とは別に保存されるため個別に処理する

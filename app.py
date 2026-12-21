@@ -27,7 +27,7 @@ from pathlib import Path
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
-from mask_tool import SCAN_TEXT_TAP, _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
+from mask_tool import CountingPattern, SCAN_TEXT_TAP, _literal_rules, apply_rules, OOXML_MEDIA_PREFIXES, SUPPORTED_LABEL, MaskRule, UnsupportedFormatError, as_modern, audit_file, is_supported, output_suffix, audit_pdf, extract_page_text_candidates, extract_pdf_images, extract_xlsx_images, process_file, render_pdf_pages, reject_locked, scan_text_candidates, scan_file_candidates, tolerant_pattern, address_pattern, address_extra_values, address_number_after_mask, person_name_split, single_char_name_pattern, reading_patterns, reading_available, company_short_forms, company_reading_patterns, company_core, company_core_pattern, project_pattern, name_initial_patterns
 from preview_diff import list_changes
 import ner_candidates
 from image_mask import IMAGE_SUFFIXES, ImageNotSupported, render_image_preview
@@ -229,7 +229,7 @@ def entry_kind(label: str = "") -> str:
 
 
 def build_literal_rules(entries: list[tuple[str, str]],
-                        regexes: list[tuple[str, str, str]] = ()) -> list[MaskRule]:
+                        regexes: list[tuple[str, str, str]] = (), counters: dict | None = None) -> list[MaskRule]:
     """値そのものを消すルールを、長い値から順に適用されるよう並べて返す。
 
     ルールは上から順に置換されるため、短い値が先だと長い値の一部しか消えない
@@ -245,8 +245,27 @@ def build_literal_rules(entries: list[tuple[str, str]],
         if pat is None and val in seen:
             continue
         seen.add(val)
-        rules.append(MaskRule(pattern=re.compile(pat or tolerant_pattern(val)), label=label, literal=True))
+        compiled = re.compile(pat or tolerant_pattern(val))
+        if counters is not None and pat is None:
+            # 値ごとに一致した回数を数える（1か所も無かった値を画面で知らせる。missing_values）
+            compiled = counters[val] = CountingPattern(compiled)
+        rules.append(MaskRule(pattern=compiled, label=label, literal=True))
     return rules
+
+
+def missing_values(form: dict, counters: dict) -> list[str]:
+    """「消したい文字」に入れた行のうち、文書の中に1か所も見つからなかったもの。
+    1行に区切って入れた値は、そのどれかが見つかっていれば知らせない"""
+    missing = []
+    for line in str(form.get("literal_values", "")).splitlines():
+        val = line.strip()
+        if not val or val in missing:
+            continue
+        parts = [val] + [p.strip() for p in VALUE_SEPARATORS.split(val)]
+        known = [counters[p] for p in parts if p in counters]
+        if known and not any(c.hits for c in known):
+            missing.append(val)
+    return missing
 
 
 @app.route("/")
@@ -505,7 +524,8 @@ def process():
     address_regexes = address_regexes_pre + address_regexes
 
     # 値そのものを消すルールを先に（長い値から）、書式パターンは設定順で後に適用する
-    rules = build_literal_rules(literal_entries, address_regexes) + build_pattern_rules(
+    counters: dict = {}
+    rules = build_literal_rules(literal_entries, address_regexes, counters) + build_pattern_rules(
         request.form, config["pattern_rules"])
 
     image_xrefs = [int(x) for x in request.form.getlist("img_xref") if x.isdigit()]
@@ -546,7 +566,11 @@ def process():
     suffix = Path(file.filename).suffix.lower()
     is_image = suffix in IMAGE_SUFFIXES
     # 画像は範囲が無くても埋め込み情報を取り除いて返す（その旨は警告で表示する）
-    if not is_image and not rules and not image_xrefs and not image_parts and not regions and not candidate_texts:
+    # その形式で使わない選択（PDF で選んだ画像が、テキストに選び直した後も送られる等）は数えない
+    is_office = suffix in (".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt")
+    usable = [rules, image_xrefs if suffix == ".pdf" else None, image_parts if is_office else None,
+              regions if suffix == ".pdf" else None, candidate_texts if suffix == ".pdf" else None]
+    if not is_image and not any(usable):
         return jsonify({"error": "有効なマスクルールがありません。値を入力するか自動パターンをONにしてください"}), 400
 
     out_suffix = output_suffix(file.filename)  # 旧形式は新形式で出力する
@@ -571,6 +595,8 @@ def process():
                      image_parts=image_parts if out_suffix in (".xlsx", ".pptx", ".docx") else None)
         output_bytes = tmp_out.read_bytes()
         input_bytes = tmp_in.read_bytes() if preview else b""
+        # 入れた文字が1か所も無かった（打ち間違い・書き方の違い）。黙って「完了・残存なし」にしない
+        not_found = [] if is_image else missing_values(request.form, counters)
 
         # マスク後検査: 対象がまだ残っている箇所を特定してヘッダーで返す
         try:
@@ -595,6 +621,10 @@ def process():
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     warnings = name_warnings + list(warnings or [])
+    if not_found:
+        shown = "".join(f"「{v[:40]}」" for v in not_found[:20]) + (f" ほか{len(not_found) - 20}件" if len(not_found) > 20 else "")
+        warnings.insert(0, f"次の文字は、このファイルの中に見つかりませんでした（この文字では何も消していません）: {shown}。"
+                           "打ち間違いや、略称・読み・表記の違いが無いか確認してください")
 
     if preview:
         return jsonify(_preview_payload(file.filename, suffix, out_suffix, is_image, input_bytes, output_bytes,
