@@ -34,9 +34,20 @@ def build(path, gap, middle):
 
 
 # 値の渡し方ごとに黒塗りの範囲の作り方が違う: 入力欄＝文字の検索、PDF の候補（行）＝分かれた文字をつなぐ方（余白1つき）
-HOW = {"field": lambda: {"literal_values": SECRET},
-       "page_candidate": lambda: {"candidate_texts": json.dumps([SECRET])},
-       "scan_candidate": lambda: {"auto_scan_candidates": json.dumps([{"value": SECRET, "label": "会社名"}])}}
+def page_line(raw):
+    """画面で PDF の行にチェックを付けたときに送られる形: 行の文字と、行の範囲（candidate_regions）。
+    以前のテストは candidate_texts だけを送っていて、範囲の経路（囲んだ範囲と同じ塗り方）を通っていなかった"""
+    import mask_tool
+    line = [x for x in mask_tool.extract_page_text_candidates(raw, 0) if SECRET in x["text"]][0]
+    x0, y0, x1, y1 = line["bbox"]
+    return {"candidate_texts": json.dumps([line["text"]]),
+            "candidate_regions": json.dumps([{"page": 0, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "allPages": False}])}
+
+
+HOW = {"field": lambda raw: {"literal_values": SECRET},
+       "page_candidate": lambda raw: {"candidate_texts": json.dumps([SECRET])},
+       "page_line": page_line,
+       "scan_candidate": lambda raw: {"auto_scan_candidates": json.dumps([{"value": SECRET, "label": "会社名"}])}}
 
 
 @pytest.mark.parametrize("how", list(HOW))
@@ -45,7 +56,7 @@ HOW = {"field": lambda: {"literal_values": SECRET},
                          ids=["part_of_line", "whole_line"])
 def test_neighbor_lines_are_kept(client, tmp_path, gap, middle, how):
     src = build(tmp_path / "in.pdf", gap, middle)
-    resp = client.post("/process", data={**HOW[how](), "file": (io.BytesIO(src.read_bytes()), "in.pdf")},
+    resp = client.post("/process", data={**HOW[how](src.read_bytes()), "file": (io.BytesIO(src.read_bytes()), "in.pdf")},
                        content_type="multipart/form-data")
     assert resp.status_code == 200, resp.get_data(as_text=True)
     out = tmp_path / "out.pdf"

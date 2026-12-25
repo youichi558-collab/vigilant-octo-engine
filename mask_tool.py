@@ -3929,7 +3929,8 @@ SCAN_PATTERNS = [
     # 「鈴木一郎様」の『様』まで名前に取り込んでしまうため。
     ("個人名(推定)",
      rf"(?<![一-龥々])(?:{_SURNAME_ALT})[ 　]?(?:(?!(?:{_TITLE_ALT}))[一-龥ァ-ヶー]){{1,3}}"
-     rf"(?:(?=[ 　]?(?:{_TITLE_ALT}))|(?![一-龥ァ-ヶ]))"),
+     # 名の後ろに長音が続くなら、名ではなくカタカナの語の途中（千葉センター → 「センタ」＋「ー」）
+     rf"(?:(?=[ 　]?(?:{_TITLE_ALT}))|(?![一-龥ァ-ヶー]))"),
 
     # 姓のみの記載（管理台帳の担当者欄など、名を伴わず姓だけ書かれるケース）。
     # 上の「姓+名」パターンは名が最低1文字必要なため、姓だけのセルは候補に出ない。
@@ -4110,7 +4111,15 @@ def address_extra_values(value: str) -> list[str]:
 _PERSON_PART = r"[一-龥々ァ-ヶーぁ-ん]"
 # 姓の後ろに続いても名ではない語（「山田工業」「鈴木建設」は社名）
 _NOT_GIVEN_NAME = ("工業|電機|電気|製作|工作|鉄工|精機|機械|産業|技研|工機|製鋼|化成|化学|商会|商事|樹脂|金属"
-                   "|建設|工務|設計|設備|興業|組|店|社|屋|園|堂|会|館|局|課|部|係|室|所|科|班|工場|事務")
+                   "|建設|工務|設計|設備|興業|組|店|社|屋|園|堂|会|館|局|課|部|係|室|所|科|班|工場|事務"
+                   # 姓に続く業種の語（山田運送・鈴木塗装）。名として分けると「運送」「塗装」がどこでも消える
+                   "|運送|運輸|通運|物流|倉庫|塗装|電設|電工|食品|薬品|印刷|製薬|製菓|酒造|農園|不動産|自動車|石油|水産"
+                   "|造園|板金|鈑金|溶接|交通|観光|薬局|医院|病院|歯科|建材|木材|鋼材|紙業|運搬|重機|建機|電器|電子|精工"
+                   "|製缶|鍍金|鋳造|技建|土木|開発|測量|興産|物産|商工|通商|貿易|工芸|製材|鉄筋|解体|清掃|警備|設計")
+# 姓の後ろに続いても名ではないカタカナの語（森田ポンプ・小林モーター）
+_KATAKANA_NOUNS = ("ポンプ|モータ|バルブ|タンク|ライン|センサ|ケーブル|ベルト|ファン|ヒータ|ガス|ビル|ホーム|ストア|ハウス"
+                   "|パーツ|フーズ|テック|リース|ゴム|メッキ|ネジ|バネ|ガラス|タイヤ|ホテル|ビルド|サービス|センター"
+                   "|プラント|システム|モーター|マシン|ツール|パック|フード|ケア|ラボ|オート|エナジー|カンパニー")
 
 
 def person_name_split(value: str, guess: bool = True) -> list[str] | None:
@@ -4407,13 +4416,25 @@ _MAKER_NAMES = set("""三菱電機 富士電機 安川電機 横河電機 日立
 _NOT_FACILITY_HEADS = set("当社 弊社 貴社 御社 本社 自社 他社 各 全 新 旧 同 当 既設 新設 主要 国内 海外 地方 第一 第二 第三".split())
 
 
+# 敬称を付けて呼ぶ相手の立場の語（「ユーザー様」「メーカー様」「お世話様」）
+_ROLE_WORDS = set("""ユーザー ユーザ エンドユーザー エンドユーザ メーカー メーカ ベンダー ベンダ オペレーター オペレータ サプライヤー
+サプライヤ クライアント オーナー パートナー カスタマー バイヤー ディーラー スタッフ メンバー マネージャー マネジャー リーダー ゲスト
+ドライバー エンジニア テナント ユーザー各位 世話 利用 来場 来客 取引 協力 関係 お疲れ ご苦労 ご馳走 お互い お陰 おかげ お蔭 お世話
+""".split())
+
+
 def _generic_candidate(label: str, val: str) -> bool:
     """推定の候補のうち、一般の語で人・会社・拠点の名前ではないもの"""
     if label == "個人名(役職・敬称)":
         # 「仕様書」「同様」の『様』を敬称と取り違えない
-        return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL or val[-1] in _SAMA_EXCLUDE_TAIL
+        return val in _NOT_PERSON_WORDS or val in _ROLE_WORDS or val[-1] in _NOT_PERSON_TAIL or val[-1] in _SAMA_EXCLUDE_TAIL
     if label in ("会社名/個人名(様)", "会社名/個人名(御中)"):
-        return val in _NOT_PERSON_WORDS  # 「客先 御中」の『客先』は見出しの語で、名前ではない
+        # 「客先 御中」の『客先』は見出しの語で、名前ではない。「ユーザー様」「業者様」「製造部御中」も同じ
+        # （候補はチェック済みで出るので、そのまま実行すると文書中の「ユーザー」「製造部」が全部消える）
+        if val in _NOT_PERSON_WORDS or val in _ROLE_WORDS or val[-1] in "者員":
+            return True
+        dept = re.fullmatch(r"(.+?)(?:部|課|係|室|グループ|チーム|センター)", val)
+        return bool(dept and (dept.group(1) in _NOT_PERSON_WORDS or _GENERIC_ONLY.fullmatch(dept.group(1))))
     if label in ("個人名(敬称)", "個人名(氏名の欄)"):
         # 「技術部 設計課 様」「品質 管理 様」「氏名：変更」は名前ではない
         return any(w in _NOT_PERSON_WORDS or w[-1] in _NOT_PERSON_TAIL or _GENERIC_ONLY.fullmatch(w)
@@ -4421,8 +4442,8 @@ def _generic_candidate(label: str, val: str) -> bool:
     if label == "個人名(名乗り)":
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL
     if label == "個人名(推定)":
-        # 1文字の姓＋1文字の名（森林・林道・東西）は一般の語と見分けられない
-        return len(val) == 2
+        # 1文字の姓＋1文字の名（森林・林道・東西）は一般の語と見分けられない。姓＋カタカナの語（森田ポンプ）は名前ではない
+        return len(val) == 2 or bool(re.search(rf"(?:{_KATAKANA_NOUNS})$", val))
     if label == "会社名(業種語尾)":
         head = re.sub(r"(?:電設|電工|設備工業|建設|工務店|化学|製薬|電子|物産|エンジニアリング|ケミカル|テクノロジー|テクノ"
                       r"|システムズ|プラント|マシナリー|エレクトロニクス|インダストリー|ファクトリー|ソリューションズ)$", "", val)
@@ -4510,7 +4531,7 @@ _NOT_COMPANY_BODY = re.compile(r"により|について|として|ください|�
 _GENERIC_NOUNS = """会議 範囲 条件 事項 設備 機器 装置 仕様 標準 承認 検査 検収 反映 満足度 満足 工程 日程 予定 対応 手配 要求 要望
 指示 支給 支給品 所掌 担当 窓口 様式 規格 基準 情報 都合 事情 回答 質問 質疑 コメント クレーム ニーズ サイド マター 責任 負担
 判断 意向 了承 了解 合意 協議 調整 説明 報告 連絡 提出 返却 貸与 在庫 資産 所有 保管 作業 工事 施工 試験 試運転 運転 操作 保守
-点検 教育 訓練 監査 査察 来場 来社 訪問 出張 立会 立会い 立合 立合い 見学 名簿 一覧 リスト 図面 図書 資料 書類 データ システム
+点検 教育 訓練 監査 査察 保証 推進 統括 戦略 改善 革新 来場 来社 訪問 出張 立会 立会い 立合 立合い 見学 名簿 一覧 リスト 図面 図書 資料 書類 データ システム
 ネットワーク サーバ サーバー ライン ユーティリティ 電源 配線 配管 建屋 敷地 構内 場内 現地 現場 最終 最新 既設 新設 全体 一部
 詳細 概要 方針 計画 実績 結果 状況 内容 項目 課題 問題 懸案 変更 追加 削除 修正 更新 改造 改修 増設 移設 撤去 導入 納入 納品
 出荷 発注 受注 注文 見積 契約 請求 支払 検討 確定 決定 指定 希望 依頼 要請 打合せ 打合 会社 企業 各社 複数 向け 関係 関連
@@ -4751,13 +4772,18 @@ def scan_text_candidates(text: str, extra_patterns: list[dict] | None = None) ->
                 val = (m.group(1) if m.lastindex else m.group(0)).strip()
                 if _generic_candidate(label, val):
                     continue
+                out_label = label
+                if label == "個人名(推定)" and re.search(rf"(?:{_NOT_GIVEN_NAME})$", val):
+                    # 姓＋業種の語（山田運送・鈴木塗装）は会社の名前。個人名として選ぶと姓と名に分けて消すので、
+                    # 「運送」「塗装」だけの所まで消える
+                    out_label = "会社名(姓と業種)"
                 # マスク済みの置換ラベル(《客先名》等)を候補として出さない。
                 # 一度マスクしたファイルを再度かけたときに無意味な候補が並ぶため。
                 if "《" in val or "》" in val:
                     continue
                 if val and val not in seen:
                     seen.add(val)
-                    results.append({"value": val, "label": label})
+                    results.append({"value": val, "label": out_label})
         except re.error:
             pass
 
@@ -6279,7 +6305,11 @@ def _pdf_outside_view(doc, page):
         if rot:
             page.set_rotation(0)
         to_pdf = ~page.transformation_matrix
-        view_pdf = (page.cropbox & page.rect) * to_pdf  # 表示範囲をPDFの座標で
+        # 表示範囲をPDFの座標で。page.rect は切り抜き範囲（用紙からはみ出す分は MuPDF が除いてある）で、
+        # transformation_matrix はこの page.rect の座標と PDF の座標を対応させる。
+        # 以前は page.cropbox（用紙の左上が原点の別の座標）との重なりを取っていて、切り抜きの原点が (0,0) でない
+        # PDF（トリミングした PDF・原点のずれた用紙）で、見えている文字まで「表示範囲の外」として取り除いていた
+        view_pdf = fitz.Rect(page.rect) * to_pdf
         page.set_mediabox(fitz.Rect(*_PDF_WIDE))
         view = (view_pdf * page.transformation_matrix).normalize()
     except Exception:  # noqa: BLE001
@@ -7231,6 +7261,7 @@ def mask_pdf(
     # 範囲指定黒塗り: allPages=true の場合は全ページに展開
     # ページサイズが指定元と異なる場合(A4/A3混在等)は比率でスケーリングする
     region_map: dict[int, list] = {}
+    line_region_ids: set[int] = set()   # テキスト一覧の行（文字の枠そのまま）。上下の行に掛からない高さに縮めて塗る
     for r in (regions or []):
         targets = range(total_pages) if r.get("allPages") else [int(r["page"])]
         src_w = float(r.get("pdfW", 0)) or None
@@ -7245,6 +7276,8 @@ def mask_pdf(
                 # 座標で置くので戻す（戻さないと、回転したページでは別の場所が塗られ、
                 # 囲んだ文字が残っていた）。テキスト一覧の行（pdfW なし）は元から回転前の座標
                 rect = (rect * doc[pg].derotation_matrix).normalize()
+            else:
+                line_region_ids.add(id(rect))
             region_map.setdefault(pg, []).append(rect)
 
     # 画像のうち見えていない部分（切り抜き・用紙の外・重ねた図形の下）を画像のデータから消す
@@ -7348,7 +7381,14 @@ def mask_pdf(
                 total += 1
 
         # 範囲指定黒塗り
+        region_chars = None
         for rect in region_map.get(i, []):
+            if id(rect) in line_region_ids:
+                # 行の範囲は文字の枠（字体の高さ）で、行間が詰まっていると上下の行に重なる。囲んだ範囲と同じに塗ると
+                # 隣の行の文字まで取り除く（黒い四角は出ないので欠落に気づきにくい）。人が囲んだ範囲は縮めない
+                if region_chars is None:
+                    region_chars = _page_char_rects(page)
+                rect = _fit_redact_rect(rect, region_chars)
             page.add_redact_annot(rect, fill=(0, 0, 0))
             total += 1
 
@@ -9236,6 +9276,112 @@ def _valid_name_char(ch: str) -> bool:
     return unicodedata.category(ch)[0] in "LN" or ch in "_.\\"
 
 
+def _xlsx_uniquify_masked_names(wb, rules: list[MaskRule]) -> int:
+    """マスクで書き換わる「表の列の名前」と「名前の定義」を、先に重ならない名前に付け替える。
+    別々の名前（早乙女遥人・霧島太郎）がどちらも《マスク》になると、表の列名・名前の定義が重複し、
+    Excel が「問題が見つかりました」と修復を求める。数式（=SUM(表[早乙女遥人])）もどの列か分からなくなる。
+    2つ目からは連番を付け（《マスク》2）、見出しのセルと数式の参照も同じ名前に直す"""
+    col_map: dict[str, str] = {}
+    name_map: dict[str, str] = {}
+    total = 0
+    tables = [(ws, t) for ws in wb.worksheets for t in getattr(ws, "tables", {}).values()]
+    used = {c.name for _, t in tables for c in (t.tableColumns or []) if isinstance(c.name, str)}
+    for ws, t in tables:
+        try:
+            from openpyxl.utils.cell import range_boundaries
+            min_col, min_row, _, _ = range_boundaries(t.ref)
+        except Exception:  # noqa: BLE001
+            continue
+        for i, col in enumerate(t.tableColumns or []):
+            old = col.name
+            if not isinstance(old, str) or not old:
+                continue
+            if old not in col_map:
+                masked, n = apply_rules(old, rules)
+                if not n:
+                    continue
+                new, k = masked, 2
+                while new in used or new in col_map.values():
+                    new, k = f"{masked}{k}", k + 1
+                col_map[old] = new
+                total += n
+            col.name = col_map[old]
+            if t.headerRowCount is None or t.headerRowCount:
+                ws.cell(row=min_row, column=min_col + i).value = col_map[old]  # 見出しのセルは列の名前と同じでないと壊れる
+
+    scopes = [wb.defined_names] + [ws.defined_names for ws in wb.worksheets if getattr(ws, "defined_names", None)]
+    taken = {n for sc in scopes for n in sc} | {t.displayName for _, t in tables if t.displayName}
+    for sc in scopes:
+        for old in list(sc):
+            if old.startswith("_xlnm."):
+                continue
+            masked, n = apply_rules(old, rules)
+            if not n:
+                continue
+            if old not in name_map:
+                base = "".join(ch for ch in masked if _valid_name_char(ch)) or "名前"
+                if not (base[0] in "_\\" or base[0].isalpha()):
+                    base = "_" + base
+                if re.fullmatch(r"(?i)[a-z]{1,3}\d+|r\d*c\d*|[rc]", base):
+                    base = "_" + base
+                new, k = base, 2
+                while new in taken or new in name_map.values():
+                    new, k = f"{base}_{k}", k + 1
+                name_map[old] = new
+                total += n
+            dn = sc.pop(old)
+            dn.name = name_map[old]
+            sc[name_map[old]] = dn
+    if not col_map and not name_map:
+        return 0
+
+    names = sorted(name_map, key=len, reverse=True)
+
+    def swap(text: str) -> str:
+        for old, new in col_map.items():
+            text = text.replace(f"[{old}]", f"[{new}]")
+        for old in names:
+            text = text.replace(old, name_map[old])
+        return text
+
+    for ws in wb.worksheets:
+        for row in _xlsx_rows(ws):
+            for cell in row:
+                if _is_formula_cell(cell) and isinstance(cell.value, str):
+                    fixed = swap(cell.value)
+                    if fixed != cell.value:
+                        cell.value = fixed
+    for sc in scopes:
+        for dn in sc.values():
+            if isinstance(dn.attr_text, str):
+                dn.attr_text = swap(dn.attr_text)
+    return total
+
+
+def _warn_xlsx_lost_details(input_path: Path, output_path: Path) -> None:
+    """保存し直しで黙って変わるものを知らせる: セルの一部だけに付けた書式・シートの拡張部分（extLst）"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(input_path) as zi, zipfile.ZipFile(output_path) as zo:
+            sheets_in = [n for n in zi.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml")]
+            sheets_out = [n for n in zo.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml")]
+            rich_pat = re.compile(rb"<(?:\w+:)?r>\s*<(?:\w+:)?rPr\b")
+            rich = sum(len(rich_pat.findall(zi.read(n))) for n in sheets_in + [
+                n for n in zi.namelist() if n == "xl/sharedStrings.xml"])
+            rich_out = sum(len(rich_pat.findall(zo.read(n))) for n in sheets_out + [
+                n for n in zo.namelist() if n == "xl/sharedStrings.xml"])
+            ext_in = sum(zi.read(n).count(b"<extLst") for n in sheets_in)
+            ext_out = sum(zo.read(n).count(b"<extLst") for n in sheets_out)
+    except Exception:  # noqa: BLE001
+        return
+    if rich > rich_out:
+        _warn("セルの文字の一部だけに付けた書式（上付き・下付き・色・太字・取り消し線）は、出力では無くなり、"
+              "セル全体の書式になります（例: 「m²」の上付きが「m2」になります。文字は変わりません）")
+    if ext_in > ext_out:
+        _warn("シートの拡張部分（新しい形式の入力規則・条件付き書式・スパークライン等）が、保存し直すときに出力から"
+              "無くなりました（マスクではなく欠落です。必要なら元のファイルで確認してください）")
+
+
 def _fix_masked_defined_names(path: Path) -> int:
     """名前の定義（鈴木一郎_単価）の値を《マスク》にすると、《》は名前に使えない文字なので、
     その名前と、名前を使う数式（=《マスク》_単価*2）がエラーになる。使えない文字を除いた
@@ -9849,6 +9995,10 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     total = 0
     # シートの新しい名前を先に決め、数式の参照を新しい名前に付け替えてから数式をマスクする（107周目。
     # 後で付け替えると、同じ名前を避けて連番を付けたシートへの参照が、連番の無い別のシートを指していた）
+    try:
+        total += _xlsx_uniquify_masked_names(wb, rules)
+    except Exception as e:  # noqa: BLE001  付け替えに失敗しても、マスクは続ける（名前は後の掃除で消える）
+        print(f"  表の列名・名前の定義の付け替えに失敗: {e}")
     renamed_sheets, rename_count = _plan_xlsx_sheet_renames(wb, rules)
     ref_pats = [(_sheet_ref_pattern(o), "'" + n.replace("'", "''") + "'") for o, n in renamed_sheets.items()]
 
@@ -9985,6 +10135,7 @@ def mask_xlsx(input_path: Path, output_path: Path, rules: list[MaskRule],
     _fix_masked_defined_names(output_path)
     # Excelは読み込んで保存し直すので、ライブラリが扱えない部品は黙って落ちる。欠落を知らせる
     _warn_dropped_ooxml_parts(input_path, output_path)
+    _warn_xlsx_lost_details(input_path, output_path)
     return total
 
 
