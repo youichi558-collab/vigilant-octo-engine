@@ -97,6 +97,22 @@ def collect_entered_values(form: dict) -> list[tuple[str, str]]:
 VALUE_SEPARATORS = re.compile(r"[、,，／;；\n]")
 
 
+def dropped_value_parts(form: dict) -> list[str]:
+    """1行に区切って入れた値のうち、対象にしなかった部分（数字・記号だけ、1文字）。
+    「鈴木一郎、090-1234-5678」の電話番号は、区切った一つとしては消していない。黙って捨てずに画面で知らせる。
+    どの部分も数字・記号だけの行（「1,234」）は、区切って並べたのではなく1つの値なので知らせない"""
+    out = []
+    for line in str(form.get("literal_values", "")).splitlines():
+        parts = [p.strip() for p in VALUE_SEPARATORS.split(line.strip())]
+        parts = [p for p in parts if p]
+        if len(parts) < 2:
+            continue
+        dropped = [p for p in parts if len(p) < 2 or re.fullmatch(r"[\d\W_]+", p)]
+        if dropped and len(dropped) < len(parts):
+            out += [p for p in dropped if p not in out]
+    return out
+
+
 def build_pattern_rules(form: dict, pattern_rules: list) -> list[MaskRule]:
     """ONになっている自動検出パターンのルールを設定ファイルの順で返す。
 
@@ -621,6 +637,11 @@ def process():
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     warnings = name_warnings + list(warnings or [])
+    dropped = dropped_value_parts(request.form)
+    if dropped:
+        shown_d = "".join(f"「{v[:40]}」" for v in dropped[:20]) + (f" ほか{len(dropped) - 20}件" if len(dropped) > 20 else "")
+        warnings.insert(0, f"「、」や「,」で区切って入れた文字のうち、次の部分は消していません（数字・記号だけ、または1文字のため）: "
+                           f"{shown_d}。消したい場合は、別の行に1つずつ入れてください")
     if not_found:
         shown = "".join(f"「{v[:40]}」" for v in not_found[:20]) + (f" ほか{len(not_found) - 20}件" if len(not_found) > 20 else "")
         warnings.insert(0, f"次の文字は、このファイルの中に見つかりませんでした（この文字では何も消していません）: {shown}。"

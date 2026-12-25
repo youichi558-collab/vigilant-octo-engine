@@ -265,41 +265,95 @@ def tolerant_pattern(value: str) -> str:
     return f"{_VS_OPT}{_SPACE_CLASS}*".join(parts) + (_VS_OPT if parts else "")
 
 
+def _build_compat_maps():
+    """1字で書ける別の形（合字 ﬁ・ローマ数字 Ⅲ・№・℡・囲み数字 ①・単位 ㎏・上付き ²）。
+    戻り値: (同じ1字 → 別の形の字, 複数の字の並び → 1字で書いた形, 1字で書いた形 → 複数の字の並び)"""
+    single: dict[str, set[str]] = {}
+    multi: dict[str, set[str]] = {}
+    expand: dict[str, str] = {}
+    ranges = ((0xFB00, 0xFB07), (0x2160, 0x2180), (0x2100, 0x2150), (0x2460, 0x2500), (0x3300, 0x3400),
+              (0x2070, 0x209D), (0xB2, 0xB4), (0xB9, 0xBA))
+    for lo, hi in ranges:
+        for cp in range(lo, hi):
+            ch = chr(cp)
+            n = unicodedata.normalize("NFKC", ch)
+            if n == ch or not n.strip() or " " in n or len(n) > 6:
+                continue
+            if len(n) == 1:
+                single.setdefault(n, set()).add(ch)
+            else:
+                multi.setdefault(n.casefold(), set()).add(ch)
+                expand[ch] = n
+    return single, multi, expand
+
+
+_COMPAT_SINGLE, _COMPAT_MULTI, _COMPAT_EXPAND = _build_compat_maps()
+_COMPAT_MAX = max(len(k) for k in _COMPAT_MULTI)
+# 英語の行末のハイフネーション（「Chemi-」改行「cal」）。値の英字と英字の間だけで許す
+_HYPHEN_BREAK = "(?:[-\u2010\u2011]\\r?\\n)?"
+
+
 def _tolerant_char_parts(value: str) -> list[str]:
+    # 値の側が1字の形（Fujiﬁlm・Ⅲ号機）なら、普通の字の並びに直してから組み立てる（どちらの書き方にも一致させる）
+    if any(c in _COMPAT_EXPAND for c in value):
+        value = "".join(_COMPAT_EXPAND.get(c, c) for c in value)
+    value = "".join(c for c in value if not ("\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef"))
+    # 値の「fi」「III」「No」「10」の所に、本文が1字（ﬁ・Ⅲ・№・⑩）で書かれていてもよい。
+    # 並びの先頭の字は1字の形でもよく、残りの字は「直前がその1字なら無くてよい」とする
+    folded = [unicodedata.normalize("NFKC", c).casefold() for c in value]
+    starts: dict[int, set[str]] = {}
+    covered: dict[int, set[str]] = {}
+    for i in range(len(value) - 1):
+        for k in range(2, min(_COMPAT_MAX, len(value) - i) + 1):
+            cs = _COMPAT_MULTI.get("".join(folded[i:i + k]))
+            if cs:
+                starts.setdefault(i, set()).update(cs)
+                for j in range(i + 1, i + k):
+                    covered.setdefault(j, set()).update(cs)
     parts = []
-    for c in value:
-        if "\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef":
-            continue  # 値の側に付いた異体字の選択子（葛󠄀）。本文に無くても一致させる（字の後ろの選択子は別に許している）
-        nc = unicodedata.normalize("NFKC", c)
-        # 数字は同じ数字の全角/半角だけに一致させる（下の字幅の扱いと同じ）。以前は「どの数字でも」
-        # 一致していて、20240815 と入れると同じ桁数の日付・金額まで消え、Officeの全パートの
-        # 掃除では色の定義（00000000）まで書き換えてファイルを壊していた
-        if c in HYPHEN_CHARS:
-            parts.append(f"(?:{_HYPHEN_ALT})")
-        elif c in SPACE_CHARS or c == "\t":
-            # 値の中の空白は、本文に無くてもよい。タブ（Excel の隣り合うセルを貼ると入る）も空白と同じ。
-            # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
-            parts.append(f"{_SPACE_CLASS}*")
-        elif len(nc) == 1:
-            alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ()), *_KANJI_VARIANTS.get(nc, ())}
-            if nc in _KANJI_DIGIT_OF:  # 漢数字 → 数字（全角/半角）
-                d = _KANJI_DIGIT_OF[nc]
-                alts |= {d, *_WIDTH_VARIANTS.get(d, ())}
-            elif nc.isascii() and nc.isdigit():  # 数字 → 漢数字
-                alts.add(_KANJI_DIGITS[int(nc)])
-            # 濁点を別の文字で付けた書き方（ス＋゛）
-            alts |= {unicodedata.normalize("NFD", x) for x in list(alts)} - alts
-            if nc.isascii() and nc.isalpha():
-                # 英字は大文字/小文字を問わない（Mizuho ⇔ MIZUHO ⇔ ｍｉｚｕｈｏ）
-                for other in (nc.lower(), nc.upper()):
-                    alts |= {other, *_WIDTH_VARIANTS.get(other, ())}
-            if len(alts) == 1:
-                parts.append(re.escape(c))
-            else:  # 長いもの（半角カナ＋濁点）から試す
-                parts.append("(?:" + "|".join(re.escape(x) for x in sorted(alts, key=len, reverse=True)) + ")")
-        else:  # ㈱ のように複数文字に展開される文字は、そのままの形だけ
-            parts.append(re.escape(c))
+    for i, c in enumerate(value):
+        _tolerant_one_char(c, parts)
+        if i in starts or i in covered:
+            alts = [re.escape(x) for x in sorted(starts.get(i, ()))]
+            if i in covered:
+                alts.append("(?<=[" + "".join(re.escape(x) for x in sorted(covered[i])) + "])")
+            parts[-1] = "(?:" + "|".join(alts + [parts[-1]]) + ")"
+        if c.isascii() and c.isalpha() and i + 1 < len(value) and value[i + 1].isascii() and value[i + 1].isalpha():
+            parts[-1] += _HYPHEN_BREAK
     return parts
+
+
+def _tolerant_one_char(c: str, parts: list[str]) -> None:
+    nc = unicodedata.normalize("NFKC", c)
+    # 数字は同じ数字の全角/半角だけに一致させる（下の字幅の扱いと同じ）。以前は「どの数字でも」
+    # 一致していて、20240815 と入れると同じ桁数の日付・金額まで消え、Officeの全パートの
+    # 掃除では色の定義（00000000）まで書き換えてファイルを壊していた
+    if c in HYPHEN_CHARS:
+        parts.append(f"(?:{_HYPHEN_ALT})")
+    elif c in SPACE_CHARS or c == "\t":
+        # 値の中の空白は、本文に無くてもよい。タブ（Excel の隣り合うセルを貼ると入る）も空白と同じ。
+        # 値の中の空白は、本文に無くてもよい（「霧島 遥人」と入れて本文が「霧島遥人」）
+        parts.append(f"{_SPACE_CLASS}*")
+    elif len(nc) == 1:
+        alts = {c, nc, *_WIDTH_VARIANTS.get(nc, ()), *_KANJI_VARIANTS.get(nc, ())}
+        if nc in _KANJI_DIGIT_OF:  # 漢数字 → 数字（全角/半角）
+            d = _KANJI_DIGIT_OF[nc]
+            alts |= {d, *_WIDTH_VARIANTS.get(d, ())}
+        elif nc.isascii() and nc.isdigit():  # 数字 → 漢数字
+            alts.add(_KANJI_DIGITS[int(nc)])
+        # 濁点を別の文字で付けた書き方（ス＋゛）
+        alts |= {unicodedata.normalize("NFD", x) for x in list(alts)} - alts
+        if nc.isascii() and nc.isalpha():
+            # 英字は大文字/小文字を問わない（Mizuho ⇔ MIZUHO ⇔ ｍｉｚｕｈｏ）
+            for other in (nc.lower(), nc.upper()):
+                alts |= {other, *_WIDTH_VARIANTS.get(other, ()), *_COMPAT_SINGLE.get(other, ())}
+        alts |= _COMPAT_SINGLE.get(nc, set())  # 囲み数字・上付き（① ² Ⓐ）
+        if len(alts) == 1:
+            parts.append(re.escape(c))
+        else:  # 長いもの（半角カナ＋濁点）から試す
+            parts.append("(?:" + "|".join(re.escape(x) for x in sorted(alts, key=len, reverse=True)) + ")")
+    else:  # ㈱ のように複数文字に展開される文字は、そのままの形だけ
+        parts.append(re.escape(c))
 
 
 def _build_width_variants() -> dict[str, list[str]]:
@@ -990,6 +1044,8 @@ def _sweep_xml_text(xml: str, rules: list[MaskRule]) -> tuple[str, int]:
             return m.group(0)   # 数値のセルの中身・共有文字列の番号（「11」と入れても壊さない）
         if _xml_local(tag) in _XML_FORMULA_TAGS:
             new, n = apply_rules_formula(plain, rules)  # 数式: 引用符の外のセル番地・数には触れない
+        elif _xml_local(tag) in _HF_TAGS:
+            new, n = _mask_hf_text(plain, rules)        # 印刷ヘッダー/フッター: 文字の & は && と入っている
         else:
             new, n = apply_rules(plain, rules)
         if not n:
@@ -2506,6 +2562,8 @@ def _iter_ooxml_all_part_texts(source):
                         plain = " ".join(c for c, ok in _formula_free_parts(plain) if ok)
                         texts.append(plain)
                         continue
+                    if _xml_local(tname) in _HF_TAGS and "&" in plain:
+                        texts.append(_strip_hf_style_codes(plain))  # 見えるとおりの文字（&& → &、書式の記号なし）
                     texts.append(plain)
                     joined_segments.append(sm.group(1))
                 for tag in re.findall(r"<[^<>!?][^<>]*>", xml):
@@ -3844,6 +3902,14 @@ SCAN_PATTERNS = [
     ("担当者名(ラベル)",   rf"(?:担当者?|作成者|ご担当)[ 　]+([{_HONORIFIC_TARGET_CHARS}]{{1,4}})(?![{_HONORIFIC_TARGET_CHARS}ぁ-ん])"),
     ("担当者名(ラベル)",   rf"(?:担当者?名?|作成者|お客様担当|ご担当)[：:][ 　]*([{_HONORIFIC_TARGET_CHARS}]{{2,12}}(?:[ 　][{_HONORIFIC_TARGET_CHARS}]{{1,8}})?)"),
 
+    # 本文・申込書の「氏名：綾瀬 真琴」「お名前：真壁 涼」
+    ("個人名(氏名の欄)",
+     r"(?<![一-龥々ァ-ヶーA-Za-z])(?:氏[ 　]?名|お?名前|ご芳名)[ 　]*[：:][ 　]*"
+     r"([一-龥々ァ-ヶー・]{2,12}(?:[ 　][一-龥々ぁ-んァ-ヶー]{1,8})?)(?![一-龥々ァ-ヶー])"),
+    # 「霧島 遥人 様」: 下の敬称の決まりは敬称の直前の語（名）だけを取る。姓と名を空白で分けた書き方は、姓から取る
+    ("個人名(敬称)",
+     r"(?m)(?:^|(?<=[\s　、。:：（(「｜|]))([一-龥々]{2,4}[ 　][一-龥々ぁ-んァ-ヶー]{1,4})(?=[ 　]*(?:様|殿|氏|さん|先生)(?![々式子方邸相]))"),
+
     # 敬称一致（会社名・個人名どちらにも付く）。
     # 敬称の直前から「名前らしい文字」だけを遡って取る。文中の助詞等(ひらがな)で
     # 止めないと「タッチパネルについて〇〇様」から『タッチパネルについて〇〇』を
@@ -4348,6 +4414,10 @@ def _generic_candidate(label: str, val: str) -> bool:
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL or val[-1] in _SAMA_EXCLUDE_TAIL
     if label in ("会社名/個人名(様)", "会社名/個人名(御中)"):
         return val in _NOT_PERSON_WORDS  # 「客先 御中」の『客先』は見出しの語で、名前ではない
+    if label in ("個人名(敬称)", "個人名(氏名の欄)"):
+        # 「技術部 設計課 様」「品質 管理 様」「氏名：変更」は名前ではない
+        return any(w in _NOT_PERSON_WORDS or w[-1] in _NOT_PERSON_TAIL or _GENERIC_ONLY.fullmatch(w)
+                   for w in re.split(r"[ 　]+", val) if w)
     if label == "個人名(名乗り)":
         return val in _NOT_PERSON_WORDS or val[-1] in _NOT_PERSON_TAIL
     if label == "個人名(推定)":
@@ -4419,7 +4489,7 @@ _CUSTOMER_AFTER_COLON = re.compile(
 _CUSTOMER_AFTER_SPACE = re.compile(
     # 見出しの前は、行の先頭・タブ・縦線か、2つ以上の空白。空白の並びを取り直さないよう、直前の2字だけを見る
     # （以前は「[ 　]{2,}…[ 　]*」で、空白が長く続くと並びの長さの3乗の時間がかかった）
-    rf"(?m)(?:^|(?<=[\t|｜])|(?<=[ 　\t|｜][ 　])|(?<=^[ 　])){_CUSTOMER_LABEL}"
+    rf"(?m)(?:^[■●◆□○◎◇・※＊*]?|(?<=[\t|｜])|(?<=[ 　\t|｜][ 　])|(?<=^[ 　])){_CUSTOMER_LABEL}"
     rf"(?:[ 　\t]{{1,40}}|[ 　]{{0,40}}\n[ 　]{{0,40}})([^\s　、。：:,，|｜]{{2,30}})(?=[ 　\t]|$)")
 # 見出しの後ろに続いても会社の名前ではない語（別の見出し・文の続き）
 _NOT_COMPANY_HEAD = re.compile(
@@ -4465,7 +4535,7 @@ def _customer_name_ok(v: str) -> str:
     v = re.sub(r"[ 　]*(?:御中|様|殿|さん)$", "", v).strip(" 　")
     if not (2 <= len(v) <= 40) or "《" in v or "》" in v:
         return ""
-    if len(re.findall(r"[一-龥々ぁ-んァ-ヶーA-Za-zＡ-Ｚａ-ｚ]", v)) < 2 or re.match(r"[0-9０-９]", v):
+    if len(re.findall(r"[一-龥々ぁ-んァ-ヶーA-Za-zＡ-Ｚａ-ｚｦ-ﾟ]", v)) < 2 or re.match(r"[0-9０-９]", v):
         return ""
     v = re.sub(rf"(?:{_TITLE_ALT})$", "", v)  # 「客先 霧島課長」は名前だけにする
     if len(v) < 2 or _GENERIC_ONLY.fullmatch(v):
@@ -4482,7 +4552,9 @@ def _customer_label_candidates(text: str) -> list[str]:
     for m in _CUSTOMER_AFTER_COLON.finditer(text):
         v = m.group(1)
         if text[m.end(1):m.end(1) + 1] in ("：", ":"):  # 「客先：トーワ 担当：霧島」の『担当』は次の見出し
-            v = re.sub(r"[ 　]+[^ 　]*$", "", v) if re.search(r"[ 　]", v) else ""
+            # 空白のほか、かっこ・斜線・カンマで続けた書き方（「瑞穂野（担当：真壁）」「トーワ,担当:霧島」）も、前の名前は残す
+            cut = re.sub(r"(?:[ 　]+|[ 　]*[（(／/,，;；])[^ 　（(／/,，;；]*$", "", v)
+            v = cut if cut != v else ""
         v = _customer_name_ok(v)
         if v and v not in out:
             out.append(v)
@@ -5212,7 +5284,7 @@ def _pdf_search(page, needle: str, drop_flags: int = 0) -> list:
     return page.search_for(needle, flags=fitz.TEXTFLAGS_SEARCH & ~fitz.TEXT_DEHYPHENATE & ~drop_flags)
 
 
-def _redact_text_occurrences(page, targets: list[str], generalize: bool = False) -> int:
+def _redact_text_occurrences(page, targets: list[str], generalize: bool = False, skip_rects=None) -> int:
     """ページ内の全文字を空白無視で連結し、対象文字列に一致する箇所を黒塗りする。
 
     - テキストが複数のオブジェクトに分割されていても(例: '5'+'ABC-123'+'C')全体をカバー
@@ -5254,7 +5326,9 @@ def _redact_text_occurrences(page, targets: list[str], generalize: bool = False)
         orders.append(visual)
     count = 0
     for lines in orders:
-        count += _redact_in_line_order(page, lines, patterns)
+        count += _redact_in_line_order(page, lines, patterns, skip_rects=skip_rects)
+    # 英語の行末のハイフネーション（「Chemi-」改行「cal」）: ハイフンを除いてつないだ並びでも照合する
+    count += _redact_in_line_order(page, orders[-1], patterns, dehyphenate=True)
     return count
 
 
@@ -5287,7 +5361,7 @@ def _fit_redact_rect(rect, char_rects, margin: float = 0):
     return out
 
 
-def _redact_in_line_order(page, lines, patterns) -> int:
+def _redact_in_line_order(page, lines, patterns, dehyphenate: bool = False, skip_rects=None) -> int:
     import fitz
     items: list[tuple[str, "fitz.Rect | None", int]] = []  # (char, rect, line_id)
     line_bboxes: list["fitz.Rect"] = []
@@ -5312,12 +5386,21 @@ def _redact_in_line_order(page, lines, patterns) -> int:
     # 正規化ストリームと、各位置→itemsインデックスの対応表を作る
     stream_chars: list[str] = []
     stream_map: list[int] = []
-    for i, (c, rect, _) in enumerate(items):
-        if rect is None:
-            continue
+    joins: set[int] = set()   # 行末のハイフンを除いてつないだ位置（dehyphenate のとき）
+    visible = [i for i, it in enumerate(items) if it[1] is not None]
+    for k, i in enumerate(visible):
+        c = items[i][0]
+        if dehyphenate and c in "-\u2010\u2011" and 0 < k < len(visible) - 1:
+            prev_i, next_i = visible[k - 1], visible[k + 1]
+            if items[prev_i][2] == items[i][2] != items[next_i][2] and items[prev_i][0].isascii() \
+                    and items[prev_i][0].isalpha() and items[next_i][0].isascii() and items[next_i][0].islower():
+                joins.add(len(stream_chars))
+                continue
         for nc in _norm_char(c):
             stream_chars.append(nc)
             stream_map.append(i)
+    if dehyphenate and not joins:
+        return 0
     stream = "".join(stream_chars)
 
     def _adjacent(a, b):  # aがbの左隣か
@@ -5339,8 +5422,17 @@ def _redact_in_line_order(page, lines, patterns) -> int:
             mlen = m.end() - m.start()
             if mlen <= 0:
                 continue
+            if dehyphenate and not any(m.start() < j < m.end() for j in joins):
+                continue  # ハイフンをまたがない一致は、普通の照合で塗ってある
             lo = stream_map[idx]
             hi = stream_map[idx + mlen - 1]
+            if skip_rects:
+                # 検索で見つけて塗ってある所（普通の書き方）は、もう一度は塗らない。ここの塗り方は前後の字・行の
+                # 過半まで広げるので、塗り直すと消さなくてよい字まで消える
+                cs = [items[i][1] for i in range(lo, hi + 1) if items[i][1] is not None]
+                if cs and all(any(sr.contains(fitz.Point((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)) for sr in skip_rects)
+                              for c in cs):
+                    continue
 
             # 前後に密着している文字まで塗り広げる
             # (スペースで停止。テキストオブジェクトの境界は幾何的な隣接判定で越える)
@@ -7201,19 +7293,30 @@ def mask_pdf(
         # エンコードして書いた値（印刷したログ・URL の %E9%88…・\u9234・Base64・16進ダンプ等）は、その並びごと塗る
         matched_strings.update(_encoded_tokens_matching(page_text, rules))
         page_chars = _page_char_rects(page) if matched_strings else []
+        unfound, done_rects = [], []
         for s in matched_strings:
-            for rect in _pdf_search(page, s):
+            rects = _pdf_search(page, s)
+            done_rects += rects
+            if not rects and s.strip():
+                unfound.append(s)  # 一致したのに位置が取れない（行末のハイフンで分かれた語・合字）
+            for rect in rects:
                 # 行間が詰まっていると、文字の枠どおりの範囲では上下の行の文字まで取り除く
                 page.add_redact_annot(_fit_redact_rect(rect, page_chars), fill=(0, 0, 0))
                 total += 1
+        if unfound:  # 文字を1字ずつ照らして塗る（黙って残さない）
+            total += _redact_text_occurrences(page, sorted(unfound))
         # 画面の並び（上→下・左→右）でつながる値。描いた順が逆（「一郎」を先に、左に「鈴木」を後から）だと、
         # 取り出した文字も検索もつながらない（127周目）
         sorted_text = page.get_text(sort=True)
         if sorted_text != page_text:
-            visual_only = {m.group() for rule in rules for m in rule.pattern.finditer(sorted_text)}
-            visual_only = {v for v in visual_only if v.strip() and not _pdf_search(page, v)}
+            visual_hits = [m.group() for rule in rules for m in rule.pattern.finditer(sorted_text)]
+            plain_hits = [m.group() for rule in rules for m in rule.pattern.finditer(page_text)]
+            # 同じページに普通の書き方もあると、検索は普通の方だけを返す。画面の並びでの数の方が多ければ、
+            # 描いた順が逆の所が別にある（以前は検索で1つでも見つかると対象から外していて、逆順の所が残った）
+            visual_only = {v for v in visual_hits if v.strip() and (
+                not _pdf_search(page, v) or visual_hits.count(v) > plain_hits.count(v))}
             if visual_only:
-                total += _redact_text_occurrences(page, sorted(visual_only))
+                total += _redact_text_occurrences(page, sorted(visual_only), skip_rects=done_rects)
         # 切り抜きの形（クリップ）の外に置かれて見えない文字。既定の取り出しでは出てこない。
         # 見えていないので黒い四角は描かず、文字だけを取り除く
         hidden_text = page.get_text(flags=fitz.TEXTFLAGS_TEXT & ~fitz.TEXT_MEDIABOX_CLIP)
@@ -7517,6 +7620,15 @@ def _paragraph_text_nodes(p_element) -> list:
     txbx = qn("w:txbxContent")
     rt = qn("w:rt")
     tags = {qn(f"w:{t}") for t in _DOCX_TEXT_TAGS} | {_M_T}
+    # 「改行なしハイフン」（Ctrl+Shift+-）は文字ではなく専用の要素 w:noBreakHyphen で入る。そのままだと
+    # 「EQ」「2024」「0815」がハイフン無しでつながり、「EQ-2024-0815」に一致しない。見た目が同じ文字（U+2011）に直す
+    for el in list(p_element.iter(qn("w:noBreakHyphen"))):
+        holder = el.getparent()
+        if holder is None:
+            continue
+        new = holder.makeelement(qn("w:delText") if _tracked_kind(el) == "del" else qn("w:t"), {})
+        new.text, new.tail = "\u2011", el.tail
+        holder.replace(el, new)
     nodes = []
     for el in p_element.iter(*tags):
         parent = el.getparent()
@@ -8807,20 +8919,44 @@ _HF_PARTS = ("left", "center", "right")
 _HF_STYLE_CODE = re.compile(r'&&|&(?:[BIUESXY]|K(?:[0-9A-Fa-f]{6}|\d\d[+-]\d{3})|"[^"]*"|\d+)')
 
 
+# 書式以外の記号（&P ページ番号・&D 日付・&L/&C/&R 左中右 等）
+_HF_FIELD_CODE = re.compile(r"&[A-Za-z]")
+_HF_TAGS = ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter")
+
+
 def _strip_hf_style_codes(text: str) -> str:
-    return _HF_STYLE_CODE.sub(lambda m: m.group(0) if m.group(0) == "&&" else "", text)
+    """見えるとおりの文字にする: 書式の記号を除き、文字の「&」（Excel は && と保存する）を1つに戻す"""
+    return _HF_STYLE_CODE.sub(lambda m: "&" if m.group(0) == "&&" else "", text)
 
 
 def _mask_hf_text(text: str, rules: list[MaskRule]) -> tuple[str, int]:
     """ヘッダー/フッターの文字にルールを適用する。書式の記号を除くと一致が増えるなら、
-    記号を除いた形で置き換える（太字等の切り替えは失われるが、値を残さない方を優先する）"""
+    記号を除いた形で置き換える（太字等の切り替えは失われるが、値を残さない方を優先する）。
+    文字の「&」は && と保存されているので、1つに戻して照合する（「J&J商事」「R&Dセンター」）"""
     new, n = apply_rules(text, rules)
-    stripped = _strip_hf_style_codes(new)
-    if stripped != new:
-        new2, n2 = apply_rules(stripped, rules)
-        if n2:
-            return new2, n + n2
-    return new, n
+    if "&" not in new:
+        return new, n
+    # 書式の記号は除き、ページ番号等の記号は照合の間だけ別の字に置き換えておく（文字の & と取り違えない）
+    codes: list[str] = []
+
+    def hold(m):
+        g = m.group(0)
+        if g == "&&":
+            return "&"
+        if _HF_STYLE_CODE.fullmatch(g):
+            return ""   # 書式の記号（太字 &B 等）
+        if _HF_FIELD_CODE.fullmatch(g):
+            codes.append(g)
+            return chr(0xE000 + len(codes) - 1)
+        return ""
+    plain = re.sub(_HF_STYLE_CODE.pattern + "|" + _HF_FIELD_CODE.pattern, hold, new)
+    new2, n2 = apply_rules(plain, rules)
+    if not n2:
+        return new, n
+    new2 = new2.replace("&", "&&")
+    for i, code in enumerate(codes):
+        new2 = new2.replace(chr(0xE000 + i), code)
+    return new2, n + n2
 
 
 def _iter_xlsx_header_footer(ws):
